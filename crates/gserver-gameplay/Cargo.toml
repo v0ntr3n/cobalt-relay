@@ -1,17 +1,9 @@
 [package]
 name = "gserver-gameplay"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "Pure-Rust gameplay & GM command engine for GServer (vnsg2)"
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust gameplay & GM command engine for GServer (vnsg2)"
+license = "MIT"
 
 [dependencies]
-gserver-protocol = { workspace = true }
-gserver-rpc-catalog = { workspace = true }
-
-[dev-dependencies]
-gserver-player = { workspace = true }
-
-[lints]
-workspace = true
+gserver-data = { path = "../gserver-data" }

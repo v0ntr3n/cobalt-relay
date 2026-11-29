@@ -392,7 +392,7 @@ fn handle_client_connection(
         }
     };
 
-    world.on_disconnect(&session);
+    world.on_disconnect(&session, &writer);
     let _ = reader.shutdown(Shutdown::Write);
 
     let closed_at = Instant::now();
