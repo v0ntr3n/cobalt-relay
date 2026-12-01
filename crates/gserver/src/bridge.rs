@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gserver_gameplay::engine::GameplayEngine;
 use gserver_gameplay::player::{
     BagCategory, BagItem as GameplayBagItem, HeroInstance as GameplayHero,
     PlayerState as GameplayPlayer,
@@ -947,5 +948,91 @@ pub fn player_json_to_dto(val: &PlayerJson) -> DtoValue {
             }
             DtoValue::Map(m)
         }
+    }
+}
+
+/// Persists all non-empty per-player `GameplayEngine` subsystem snapshots (`Arena`, `Mail/Reward`,
+/// `Shop` + `trader_shop`/`babel_shop`/`activity_shop`, `Sign/Online`, `DailyTask`, `Achievements`,
+/// `EatChicken`) into `profile.raffle_state` for CRC32 WAL + JSON cold-restart durability.
+pub fn export_gameplay_engines_to_profile(
+    gameplay: &GameplayEngine,
+    uid: u64,
+    profile: &mut PlayerProfile,
+) {
+    let entries: [(&str, Option<DtoValue>); 10] = [
+        ("gp_arena", gameplay.arena.export_player_state(uid)),
+        ("gp_mail", gameplay.mail_center.export_player_state(uid)),
+        ("gp_shop", gameplay.shop.export_player_state(uid)),
+        ("gp_trader_shop", gameplay.trader_shop.export_player_state(uid)),
+        ("gp_babel_shop", gameplay.babel_shop.export_player_state(uid)),
+        ("gp_activity_shop", gameplay.activity_shop.export_player_state(uid)),
+        ("gp_sign_online", gameplay.sign_online.export_player_state(uid)),
+        ("gp_daily_task", gameplay.daily_task.export_player_state(uid)),
+        ("gp_achievements", gameplay.achievements.export_player_state(uid)),
+        ("gp_eat_chicken", gameplay.eat_chicken.export_player_state(uid)),
+    ];
+    for (key, val_opt) in entries {
+        if let Some(val) = val_opt {
+            profile
+                .raffle_state
+                .insert(key.to_owned(), dto_to_player_json(&val));
+        } else {
+            profile.raffle_state.remove(key);
+        }
+    }
+}
+
+/// Restores all persisted per-player `GameplayEngine` subsystem snapshots from `profile.raffle_state`
+/// during `ServerWorld::open`, `user.createUser`, or `user.userLogin`.
+pub fn import_gameplay_engines_from_profile(
+    gameplay: &mut GameplayEngine,
+    profile: &PlayerProfile,
+) {
+    let uid = profile.uid;
+    if let Some(v) = profile.raffle_state.get("gp_arena") {
+        gameplay.arena.import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_mail") {
+        gameplay
+            .mail_center
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_shop") {
+        gameplay.shop.import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_trader_shop") {
+        gameplay
+            .trader_shop
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_babel_shop") {
+        gameplay
+            .babel_shop
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_activity_shop") {
+        gameplay
+            .activity_shop
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_sign_online") {
+        gameplay
+            .sign_online
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_daily_task") {
+        gameplay
+            .daily_task
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_achievements") {
+        gameplay
+            .achievements
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_eat_chicken") {
+        gameplay
+            .eat_chicken
+            .import_player_state(uid, &player_json_to_dto(v));
     }
 }

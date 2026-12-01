@@ -26,6 +26,7 @@ pub mod bt_decrypt;
 pub mod bt_row;
 pub mod generated_consts;
 pub mod generated_hero_skills;
+pub mod generated_m3_tables;
 pub mod hero_skills;
 pub mod json;
 pub mod loader;
@@ -45,11 +46,16 @@ pub use generated_consts::{
     PROTAGONISTS, TOWNS,
 };
 pub use generated_hero_skills::{HERO_SKILL_ENTRIES, VALIDATED_SKILL_IDS};
+pub use generated_m3_tables::{
+    FUNCTION_NODE_RULES, MONSTER_SKILL_INDEX, MONSTER_SKILL_PAIRS, STAGE_EXTRA_MONSTERS,
+    TM_FUNCTION_NODE_RULES,
+};
 pub use hero_skills::{
     all_hero_skill_entries, all_validated_skill_ids, find_inherited_tier_skill_entry,
     hero_skill_entry_by_htid, hero_skill_fallback_slot_count, hero_skill_fallback_template_count,
-    is_validated_skill_id, monster_default_skill_unit_count, resolve_hero_battle_skills,
-    resolve_hero_battle_skills_with_awake, resolve_unit_or_monster_battle_skills,
+    is_validated_skill_id, monster_default_skill_unit_count, monster_skills_by_id,
+    resolve_hero_battle_skills, resolve_hero_battle_skills_with_awake,
+    resolve_unit_or_monster_battle_skills, stage_extra_monsters,
     validate_embedded_hero_skill_mappings, validate_raw_skill_id, validate_raw_skill_id_with_extra,
     HeroSkillEntry, HeroSkillFallbackReason, HeroSkillResolutionSource, HeroSkillValidationReport,
     InvalidHeroSkillDetail, ResolvedHeroBattleSkills, SkillIdValidationError,

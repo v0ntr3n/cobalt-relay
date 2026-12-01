@@ -977,3 +977,30 @@ fn test_29_runtime_game_data_store_hero_skill_loading_and_validation() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_30_m3_monster_skills_extra_monsters_and_switch_rules() {
+    use gserver_data::{
+        monster_skills_by_id, resolve_unit_or_monster_battle_skills, stage_extra_monsters,
+        FALLBACK_NORMAL_SKILL_ID, FALLBACK_RAGE_SKILL_ID, FUNCTION_NODE_RULES,
+        TM_FUNCTION_NODE_RULES,
+    };
+
+    assert_eq!((FALLBACK_NORMAL_SKILL_ID, FALLBACK_RAGE_SKILL_ID), (102, 101));
+    assert_eq!(monster_skills_by_id(1010111), Some((101502, 101501)));
+    assert_eq!(monster_skills_by_id(1010113), Some((101202, 101201)));
+    assert_eq!(monster_skills_by_id(10010292), Some((40302, 93)));
+    assert_eq!(
+        resolve_unit_or_monster_battle_skills(1010111),
+        (101502, 101501)
+    );
+    assert_eq!(
+        resolve_unit_or_monster_battle_skills(1010113),
+        (101202, 101201)
+    );
+    assert_eq!(stage_extra_monsters(100102), &[10010292, 10010293]);
+    assert_eq!(stage_extra_monsters(100101), &[1]);
+    assert!(FUNCTION_NODE_RULES.iter().any(|&(id, lv, _)| id == 46 && lv == 18));
+    assert!(FUNCTION_NODE_RULES.iter().any(|&(id, lv, _)| id == 133 && lv == 80));
+    assert!(!TM_FUNCTION_NODE_RULES.is_empty());
+}

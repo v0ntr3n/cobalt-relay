@@ -4022,6 +4022,189 @@ impl ShopEngine {
             now_ts,
         )
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let mut sheet_arr = Vec::new();
+        for (&(u, _), sheet) in &self.sheets {
+            if u != uid {
+                continue;
+            }
+            let offers: Vec<DtoValue> = sheet
+                .offers
+                .iter()
+                .map(|o| {
+                    let need_arr = o.need_item.map_or(DtoValue::Null, |n| {
+                        DtoValue::array([
+                            DtoValue::from(n.kind),
+                            DtoValue::from(n.tid),
+                            DtoValue::from(n.qty),
+                        ])
+                    });
+                    DtoValue::map([
+                        ("idx", DtoValue::from(o.idx)),
+                        ("id", DtoValue::from(o.id)),
+                        ("reward_type", DtoValue::from(o.reward_type)),
+                        ("item_tid", DtoValue::from(o.item_tid)),
+                        ("item_qty", DtoValue::from(o.item_qty)),
+                        ("price_type", DtoValue::from(o.currency.price_type_id())),
+                        ("unit_price", DtoValue::from(o.unit_price)),
+                        ("max_buy", DtoValue::from(o.max_buy)),
+                        ("bought", DtoValue::from(o.bought)),
+                        ("need_item", need_arr),
+                    ])
+                })
+                .collect();
+            sheet_arr.push(DtoValue::map([
+                ("shop_type", DtoValue::from(sheet.shop_type)),
+                ("is_tm", DtoValue::Bool(sheet.is_time_machine)),
+                ("goods_key_int", DtoValue::from(sheet.goods_key_int)),
+                ("goods_key", DtoValue::from(sheet.goods_key.as_str())),
+                ("refresh_epoch", DtoValue::from(sheet.refresh_epoch)),
+                ("free_num", DtoValue::from(sheet.free_num)),
+                ("refresh_free_num", DtoValue::from(sheet.refresh_free_num)),
+                ("refresh_num", DtoValue::from(sheet.refresh_num)),
+                ("refresh_item_num", DtoValue::from(sheet.refresh_item_num)),
+                ("last_free_num_time", DtoValue::from(sheet.last_free_num_time)),
+                ("is_multi", DtoValue::Bool(sheet.is_multi)),
+                (
+                    "normal_auto_buy_gold_limit",
+                    DtoValue::from(sheet.normal_auto_buy_gold_limit),
+                ),
+                (
+                    "quick_buy_items",
+                    DtoValue::Array(sheet.quick_buy_items.iter().copied().map(DtoValue::from).collect()),
+                ),
+                (
+                    "quick_buy_heroes",
+                    DtoValue::Array(sheet.quick_buy_heroes.iter().copied().map(DtoValue::from).collect()),
+                ),
+                ("offers", DtoValue::Array(offers)),
+            ]));
+        }
+        if sheet_arr.is_empty() {
+            return None;
+        }
+        Some(DtoValue::Array(sheet_arr))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(arr) = data.as_array() else {
+            return;
+        };
+        for item in arr {
+            let Some(m) = item.as_map() else {
+                continue;
+            };
+            let shop_type = m.get("shop_type").and_then(DtoValue::as_u32).unwrap_or(0);
+            if shop_type == 0 {
+                continue;
+            }
+            let is_tm = m.get("is_tm").and_then(DtoValue::as_bool).unwrap_or(false);
+            let gold_defaults = if shop_type == 8 {
+                build_gold_shop_offers()
+            } else {
+                Vec::new()
+            };
+            let static_pool = catalog_rows_for_shop(shop_type, is_tm);
+
+            let mut offers = Vec::new();
+            if let Some(off_arr) = m.get("offers").and_then(DtoValue::as_array) {
+                for ov in off_arr {
+                    let Some(om) = ov.as_map() else {
+                        continue;
+                    };
+                    let idx = om.get("idx").and_then(DtoValue::as_u32).unwrap_or(1);
+                    let id = om.get("id").and_then(DtoValue::as_u32).unwrap_or(0);
+                    let bought = om.get("bought").and_then(DtoValue::as_u32).unwrap_or(0);
+
+                    if let Some(mut base) = gold_defaults.iter().find(|o| o.id == id).cloned() {
+                        base.idx = idx;
+                        base.bought = bought;
+                        offers.push(base);
+                        continue;
+                    }
+                    if let Some(&row) = static_pool.iter().find(|r| r.0 == id) {
+                        let mut base = offer_from_static_row(idx, row);
+                        base.bought = bought;
+                        offers.push(base);
+                        continue;
+                    }
+                    let need_item = om
+                        .get("need_item")
+                        .and_then(DtoValue::as_array)
+                        .filter(|a| a.len() >= 3)
+                        .map(|a| ShopNeedItem {
+                            kind: a[0].as_u32().unwrap_or(4),
+                            tid: a[1].as_u32().unwrap_or(0),
+                            qty: a[2].as_u32().unwrap_or(0),
+                        });
+                    offers.push(ShopOffer {
+                        idx,
+                        id,
+                        reward_type: om.get("reward_type").and_then(DtoValue::as_u32).unwrap_or(4),
+                        item_tid: om.get("item_tid").and_then(DtoValue::as_u32).unwrap_or(0),
+                        item_qty: om.get("item_qty").and_then(DtoValue::as_u32).unwrap_or(1),
+                        currency: ShopCurrency::from_price_type(
+                            om.get("price_type").and_then(DtoValue::as_u32).unwrap_or(2),
+                        ),
+                        unit_price: om.get("unit_price").and_then(DtoValue::as_u64).unwrap_or(0),
+                        max_buy: om.get("max_buy").and_then(DtoValue::as_u32).unwrap_or(1),
+                        bought,
+                        need_item,
+                        increase_steps: &[],
+                        vip_lv_inc: 0,
+                        vip_buy_table: &[],
+                    });
+                }
+            }
+
+            let key = Self::sheet_map_key(shop_type, is_tm);
+            self.sheets.insert(
+                (uid, key),
+                PlayerShopSheet {
+                    shop_type,
+                    is_time_machine: is_tm,
+                    goods_key_int: m.get("goods_key_int").and_then(DtoValue::as_u32).unwrap_or(0),
+                    goods_key: m
+                        .get("goods_key")
+                        .and_then(DtoValue::as_str)
+                        .unwrap_or("0")
+                        .to_owned(),
+                    refresh_epoch: m.get("refresh_epoch").and_then(DtoValue::as_u64).unwrap_or(0),
+                    free_num: m.get("free_num").and_then(DtoValue::as_u32).unwrap_or(0),
+                    refresh_free_num: m
+                        .get("refresh_free_num")
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(0),
+                    refresh_num: m.get("refresh_num").and_then(DtoValue::as_u32).unwrap_or(0),
+                    refresh_item_num: m
+                        .get("refresh_item_num")
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(0),
+                    last_free_num_time: m
+                        .get("last_free_num_time")
+                        .and_then(DtoValue::as_u64)
+                        .unwrap_or(0),
+                    is_multi: m.get("is_multi").and_then(DtoValue::as_bool).unwrap_or(false),
+                    normal_auto_buy_gold_limit: m
+                        .get("normal_auto_buy_gold_limit")
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(0),
+                    quick_buy_items: m
+                        .get("quick_buy_items")
+                        .and_then(DtoValue::as_array)
+                        .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
+                        .unwrap_or_default(),
+                    quick_buy_heroes: m
+                        .get("quick_buy_heroes")
+                        .and_then(DtoValue::as_array)
+                        .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
+                        .unwrap_or_default(),
+                    offers,
+                },
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -4153,6 +4336,50 @@ impl TimeMachineTraderEngine {
         let pushes = grant_rewards_to_player(player, &entries, now_ts)?;
         Ok((DtoValue::from("ok"), pushes))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let st = self.states.get(&uid)?;
+        Some(DtoValue::map([
+            ("day_bucket", DtoValue::from(st.day_bucket)),
+            ("fund_exp", DtoValue::from(st.fund_exp)),
+            ("fund_high", DtoValue::Bool(st.fund_high)),
+            (
+                "claimed_normal",
+                DtoValue::Array(st.claimed_normal.iter().copied().map(DtoValue::from).collect()),
+            ),
+            (
+                "claimed_high",
+                DtoValue::Array(st.claimed_high.iter().copied().map(DtoValue::from).collect()),
+            ),
+            ("daily_free_bought", DtoValue::from(st.daily_free_bought)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        let st = PlayerTraderShopState {
+            day_bucket: m.get("day_bucket").and_then(DtoValue::as_u64).unwrap_or(0),
+            fund_exp: m.get("fund_exp").and_then(DtoValue::as_u32).unwrap_or(100),
+            fund_high: m.get("fund_high").and_then(DtoValue::as_bool).unwrap_or(false),
+            claimed_normal: m
+                .get("claimed_normal")
+                .and_then(DtoValue::as_array)
+                .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
+                .unwrap_or_default(),
+            claimed_high: m
+                .get("claimed_high")
+                .and_then(DtoValue::as_array)
+                .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
+                .unwrap_or_default(),
+            daily_free_bought: m
+                .get("daily_free_bought")
+                .and_then(DtoValue::as_u32)
+                .unwrap_or(0),
+        };
+        self.states.insert(uid, st);
+    }
 }
 
 /// Babel Tower Floor & Sweep Shop (`babeltowerShop.*` from `BabelTowerShopProxy.lua` & `babelTower_item.json`).
@@ -4251,6 +4478,48 @@ impl BabelTowerShopEngine {
         )];
         Ok((DtoValue::from("ok"), pushes))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let bought_map: BTreeMap<String, DtoValue> = self
+            .bought
+            .get(&uid)
+            .map(|m| {
+                m.iter()
+                    .map(|(&gid, &cnt)| (gid.to_string(), DtoValue::from(cnt)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let score = self.scores.get(&uid).copied().unwrap_or(0);
+        if bought_map.is_empty() && score == 0 {
+            return None;
+        }
+        Some(DtoValue::map([
+            ("bought", DtoValue::Map(bought_map)),
+            ("score", DtoValue::from(score)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        if let Some(bm) = m.get("bought").and_then(DtoValue::as_map) {
+            let mut map = BTreeMap::new();
+            for (k, v) in bm {
+                if let (Ok(gid), Some(cnt)) = (k.parse::<u32>(), v.as_u32()) {
+                    map.insert(gid, cnt);
+                }
+            }
+            if !map.is_empty() {
+                self.bought.insert(uid, map);
+            }
+        }
+        if let Some(v) = m.get("score").and_then(DtoValue::as_u64) {
+            if v > 0 {
+                self.scores.insert(uid, v);
+            }
+        }
+    }
 }
 
 /// Activity Limit / Merge / Daily Discount, Weekend Gift & Score Exchange Shop Engine
@@ -4324,6 +4593,48 @@ impl ActivityDiscountShopEngine {
             now_ts,
         ));
         Ok((DtoValue::from("ok"), pushes))
+    }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let mut by_cat: BTreeMap<String, BTreeMap<String, DtoValue>> = BTreeMap::new();
+        for (&(u, cat, pid), &cnt) in &self.purchases {
+            if u == uid {
+                by_cat
+                    .entry(cat.to_owned())
+                    .or_default()
+                    .insert(pid.to_string(), DtoValue::from(cnt));
+            }
+        }
+        if by_cat.is_empty() {
+            return None;
+        }
+        Some(DtoValue::Map(
+            by_cat
+                .into_iter()
+                .map(|(cat, m)| (cat, DtoValue::Map(m)))
+                .collect(),
+        ))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        for (cat, v) in m {
+            let cat_static: Option<&'static str> = match cat.as_str() {
+                "limit" => Some("limit"),
+                "weekend" => Some("weekend"),
+                "score" => Some("score"),
+                _ => None,
+            };
+            if let (Some(c), Some(pm)) = (cat_static, v.as_map()) {
+                for (pid_str, cnt_val) in pm {
+                    if let (Ok(pid), Some(cnt)) = (pid_str.parse::<u32>(), cnt_val.as_u32()) {
+                        self.purchases.insert((uid, c, pid), cnt);
+                    }
+                }
+            }
+        }
     }
 }
 

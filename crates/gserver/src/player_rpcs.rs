@@ -52,6 +52,15 @@ pub fn normalize_player_method(method: &str) -> (String, bool) {
         let first = chars.next().unwrap().to_ascii_lowercase();
         return (format!("{first}{}", chars.as_str()), true);
     }
+    if let Some(rest) = method.strip_prefix("tmSwitchFunc.") {
+        return (format!("switchfunc.{rest}"), true);
+    }
+    if let Some(rest) = method.strip_prefix("tmImperialCity.") {
+        return (format!("imperialcity.{rest}"), true);
+    }
+    if let Some(rest) = method.strip_prefix("imperialCity.") {
+        return (format!("imperialcity.{rest}"), false);
+    }
     if let Some(rest) = method.strip_prefix("tm") {
         let mut chars = rest.chars();
         if let Some(first) = chars.next() {
@@ -1610,6 +1619,7 @@ pub fn try_handle_player_rpc(
         | "exchange.composeCounsellorEquip"
         | "exchange.composeSoulStone"
         | "exchange.composeSoulJade"
+        | "exchange.composeHeroLegend"
         | "forge.composeSoulSkill" => {
             let raw_id = arg_i64(req, 0).unwrap_or(0);
             let count = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
@@ -1787,6 +1797,73 @@ pub fn try_handle_player_rpc(
                     ("ret", Value::String("ok".into())),
                     ("items", Value::dense_array(crafted_arr)),
                 ]),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "exchange.exchangeAwake" => {
+            let target_tid = arg_i64(req, 0).unwrap_or(0);
+            let universal_tid = arg_i64(req, 1).unwrap_or(0).max(0) as u32;
+            if target_tid <= 0 {
+                return Some(Err("invalid_awake_id".to_string()));
+            }
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                delta = p.exchange_awake_vnsg2(target_tid as u32, universal_tid, now_ts)?;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "exchange.quickComposeYanWuSoul" => {
+            let mut out_opt = None;
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let out =
+                    p.quick_compose_from_frag(Some(BagType::YanWuSoul), Some(data_store), now_ts)?;
+                out_opt = Some(out);
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let out = out_opt.expect("set above");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&out.bag_deltas, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            let mut counts: BTreeMap<u32, i32> = BTreeMap::new();
+            for it in &out.created_items {
+                *counts.entry(it.item_template_id).or_insert(0) += it.item_num.max(1) as i32;
+            }
+            let ret = if counts.is_empty() {
+                Value::empty_array()
+            } else {
+                Value::map(
+                    counts
+                        .into_iter()
+                        .map(|(tid, cnt)| (tid.to_string(), Value::Int(cnt))),
+                )
+            };
+            Some(Ok(PlayerRpcSuccess {
+                ret,
                 caller_pushes: pushes,
                 peer_pushes: Vec::new(),
                 refresh_roles_pid: None,
@@ -3380,20 +3457,73 @@ pub fn try_handle_player_rpc(
             }))
         }
 
+        "forge.armWashCancel" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                delta = p.arm_wash_cancel(item_id)?;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.armWashTransfer" => {
+            let raw_src = arg_i64(req, 0).unwrap_or(0);
+            let raw_dst = arg_i64(req, 1).unwrap_or(0);
+            let Some((src_id, dst_id)) = store.get_player(uid).and_then(|p| {
+                Some((
+                    resolve_any_item_id(p, raw_src as u64)?,
+                    resolve_any_item_id(p, raw_dst as u64)?,
+                ))
+            }) else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                delta = p.arm_wash_transfer(src_id, dst_id)?;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
         "forge.armWashRefresh"
         | "forge.armWashApply"
-        | "forge.armWashCancel"
         | "forge.armOneKeyWash"
-        | "forge.armWashTransfer"
         | "forge.wash" => {
-            if m == "forge.armWashCancel" || m == "forge.armWashTransfer" {
-                return Some(Ok(PlayerRpcSuccess {
-                    ret: Value::String("ok".into()),
-                    caller_pushes: Vec::new(),
-                    peer_pushes: Vec::new(),
-                    refresh_roles_pid: None,
-                }));
-            }
             let raw_target = arg_i64(req, 0).unwrap_or(0);
             let Some(item_id) = store
                 .get_player(uid)
@@ -3424,6 +3554,256 @@ pub fn try_handle_player_rpc(
             pushes.push(build_user_update_env(updated, is_tm, now_i64));
             Some(Ok(PlayerRpcSuccess {
                 ret: player_json_to_amf3(&wash_json),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.upgradeRune" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (_, d) = p.upgrade_rune_vnsg2(item_id, now_ts)?;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.reinforcePet" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let mut new_lv = 1u32;
+            let mut new_exp = 0u64;
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (lv, exp, d) = p.reinforce_pet_vnsg2(item_id, num, now_ts)?;
+                new_lv = lv;
+                new_exp = exp;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("newlv", Value::Int(new_lv as i32)),
+                    ("exp", u64_to_amf3(new_exp)),
+                ]),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.upgradePet" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut prog_lv = 1u32;
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (lv, d) = p.upgrade_pet_vnsg2(item_id, now_ts)?;
+                prog_lv = lv;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::Int(prog_lv as i32),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.breakPet" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (_, d) = p.break_pet_vnsg2(item_id, now_ts)?;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.reinforceGodAnimal" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let mut new_lv = 1u32;
+            let mut new_exp = 0u64;
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (lv, exp, d) = p.reinforce_god_animal_vnsg2(item_id, num, now_ts)?;
+                new_lv = lv;
+                new_exp = exp;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("newlv", Value::Int(new_lv as i32)),
+                    ("exp", u64_to_amf3(new_exp)),
+                ]),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.upgradeGodAnimal" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let mut new_lv = 1u32;
+            let mut new_exp = 0u64;
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (lv, exp, d) = p.upgrade_god_animal_vnsg2(item_id, num, now_ts)?;
+                new_lv = lv;
+                new_exp = exp;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("newlv", Value::Int(new_lv as i32)),
+                    ("exp", u64_to_amf3(new_exp)),
+                ]),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "forge.upgradeStarGodAnimal" => {
+            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let Some(item_id) = store
+                .get_player(uid)
+                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+            else {
+                return Some(Err("item_not_found".to_string()));
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let (_, d) = p.upgrade_star_god_animal_vnsg2(item_id, now_ts)?;
+                delta = d;
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::String("ok".into()),
                 caller_pushes: pushes,
                 peer_pushes: Vec::new(),
                 refresh_roles_pid: None,

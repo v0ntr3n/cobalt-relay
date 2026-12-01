@@ -358,20 +358,19 @@ impl CombatUnit {
                 ]),
             ),
             ("ImmuneIds", DtoValue::array(Vec::<DtoValue>::new())),
-            // PropertyKey numeric IDs (`1`=hpBase, `2`=meleeAtkBase, `3`=magicAtkBase,
-            // `4`=meleeDefBase, `5`=magicDefBase, `9`=generalAtkBase, `10`=speedBase,
-            // `27`=initRage(50), `28`=rageTop(100), `32`=critRate, `34`=hitRate(10000=100%))
-            ("1", DtoValue::from(self.max_hp.max(1))),
-            ("2", DtoValue::from(self.atk)),
-            ("3", DtoValue::from(self.atk)),
-            ("4", DtoValue::from(self.pdef)),
-            ("5", DtoValue::from(self.mdef)),
-            ("9", DtoValue::from(self.atk)),
-            ("10", DtoValue::from(self.speed)),
-            ("27", DtoValue::from(self.cur_rage)),
-            ("28", DtoValue::from(self.max_rage)),
-            ("32", DtoValue::from(500i32)),
-            ("34", DtoValue::from(10_000i32)),
+            // PropertyKey.map_config camelCase stat keys (`PropertyKey.lua` / `BaseUnit:init`)
+            ("hpBase", DtoValue::from(self.max_hp.max(1))),
+            ("meleeAtkBase", DtoValue::from(self.atk)),
+            ("magicAtkBase", DtoValue::from(self.atk)),
+            ("meleeDefBase", DtoValue::from(self.pdef)),
+            ("magicDefBase", DtoValue::from(self.mdef)),
+            ("generalAtkBase", DtoValue::from(self.atk)),
+            ("speedBase", DtoValue::from(self.speed)),
+            ("initRage", DtoValue::from(self.cur_rage)),
+            ("rageTop", DtoValue::from(self.max_rage)),
+            ("finalDamage", DtoValue::from((self.atk / 10).max(0))),
+            ("hit", DtoValue::from(10_000i32)),
+            ("crit", DtoValue::from(500i32)),
         ])
     }
 }
@@ -471,6 +470,30 @@ fn ensure_disjoint_team_hids(team1: &[CombatUnit], team2: &[CombatUnit]) -> Vec<
     fixed
 }
 
+/// Builds stage-specific `battleInfo.extraMonster` entries from `battle_event.monster_change`.
+pub fn build_stage_extra_monsters(
+    stage_id: u32,
+    team1_units: &[CombatUnit],
+    monster_lv: u32,
+) -> BTreeMap<String, DtoValue> {
+    let mut extra = BTreeMap::new();
+    for &mid in gserver_data::stage_extra_monsters(stage_id) {
+        if mid == 1 {
+            if let Some(hero) = team1_units
+                .iter()
+                .find(|u| gserver_data::is_protagonist_htid(u.htid))
+                .or_else(|| team1_units.first())
+            {
+                extra.insert(hero.hid.to_string(), hero.to_unit_dto());
+            }
+        } else {
+            let unit = CombatUnit::monster(u64::from(mid), mid, 1, monster_lv.max(1));
+            extra.insert(mid.to_string(), unit.to_unit_dto());
+        }
+    }
+    extra
+}
+
 /// Builds the crash-proof `*.attack` / `serverData` DTO verified from `FightProxy:parseBattleInfo`
 /// and `FightOperateLogic:startFight` (`brid`, `arrSeed`, `atkTurn`, `drop`, `battleInfo`,
 /// and string-keyed `userInfo = {"1": u1, "2": u2}`).
@@ -483,6 +506,29 @@ pub fn build_attack_server_dto(
     user1_dto: DtoValue,
     user2_dto: DtoValue,
     drops: &[RewardEntry],
+) -> DtoValue {
+    build_attack_server_dto_with_extra(
+        brid,
+        is_pvp,
+        team1_units,
+        team2_units,
+        user1_dto,
+        user2_dto,
+        drops,
+        BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_attack_server_dto_with_extra(
+    brid: u64,
+    is_pvp: bool,
+    team1_units: &[CombatUnit],
+    team2_units: &[CombatUnit],
+    user1_dto: DtoValue,
+    user2_dto: DtoValue,
+    drops: &[RewardEntry],
+    extra_monsters: BTreeMap<String, DtoValue>,
 ) -> DtoValue {
     let safe_team2 = ensure_disjoint_team_hids(team1_units, team2_units);
     let build_team_dto = |units: &[CombatUnit]| -> DtoValue {
@@ -516,7 +562,7 @@ pub fn build_attack_server_dto(
         ("replaceInfo", DtoValue::array([DtoValue::from(0u32)])),
         ("arrTeam1", DtoValue::array([build_team_dto(team1_units)])),
         ("arrTeam2", DtoValue::array([build_team_dto(&safe_team2)])),
-        ("extraMonster", DtoValue::Map(BTreeMap::new())),
+        ("extraMonster", DtoValue::Map(extra_monsters)),
         ("skillRate", DtoValue::Map(BTreeMap::new())),
     ]);
 
@@ -552,8 +598,31 @@ pub fn simulate_battle(
     user2_dto: DtoValue,
     drops: &[RewardEntry],
 ) -> SimulatedBattle {
+    simulate_battle_with_extra(
+        brid,
+        is_pvp,
+        initial_team1,
+        initial_team2,
+        user1_dto,
+        user2_dto,
+        drops,
+        BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_battle_with_extra(
+    brid: u64,
+    is_pvp: bool,
+    initial_team1: &[CombatUnit],
+    initial_team2: &[CombatUnit],
+    user1_dto: DtoValue,
+    user2_dto: DtoValue,
+    drops: &[RewardEntry],
+    extra_monsters: BTreeMap<String, DtoValue>,
+) -> SimulatedBattle {
     let safe_initial_t2 = ensure_disjoint_team_hids(initial_team1, initial_team2);
-    let server_attack_dto = build_attack_server_dto(
+    let server_attack_dto = build_attack_server_dto_with_extra(
         brid,
         is_pvp,
         initial_team1,
@@ -561,6 +630,7 @@ pub fn simulate_battle(
         user1_dto,
         user2_dto,
         drops,
+        extra_monsters,
     );
 
     let mut t1 = initial_team1.to_vec();
@@ -1272,7 +1342,17 @@ impl CopyCampaignEngine {
             0,
         );
 
-        let sim = simulate_battle(brid, false, &team1, &team2, u1, u2, &drops);
+        let extra_monsters = build_stage_extra_monsters(copy_id, &team1, monster_lv);
+        let sim = simulate_battle_with_extra(
+            brid,
+            false,
+            &team1,
+            &team2,
+            u1,
+            u2,
+            &drops,
+            extra_monsters,
+        );
         let mut attack_dto = sim.server_attack_dto.clone();
         if let DtoValue::Map(ref mut m) = attack_dto {
             m.insert("ret".to_owned(), DtoValue::from("ok"));
@@ -1814,6 +1894,22 @@ impl CopyCampaignEngine {
                 }
             }
         }
+    }
+
+    pub fn cleared_stage_ids(&self, uid: u64) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for copy_type in [1u32, 2] {
+            if let Some(chaps) = self.progress.get(&(uid, copy_type)) {
+                for chap in chaps.values() {
+                    for (&stage_id, rec) in &chap.stages {
+                        if rec.stars > 0 {
+                            out.insert(stage_id);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -4180,6 +4276,17 @@ impl ArenaEngine {
         DtoValue::Array(self.ladder.range(1..=50).map(|(_, c)| c.to_dto()).collect())
     }
 
+    pub fn refresh_player_list(&mut self, player: &PlayerState) -> DtoValue {
+        let my_pos = self.ensure_registered(player);
+        let (top10, opponents) = self.top10_and_opponents(my_pos);
+        DtoValue::map([
+            ("ret", DtoValue::from("ok")),
+            ("position", DtoValue::from(my_pos)),
+            ("top10", DtoValue::Array(top10)),
+            ("opponents", DtoValue::Array(opponents)),
+        ])
+    }
+
     /// Executes `arena.challenge`, swapping ranks on win and returning `brid`, `top10`, `opponents`,
     /// `draw` / `flop` (3-card flop), `reward`, `serverData`, and `battleRecord` / `fightRet`!
     #[allow(clippy::type_complexity)]
@@ -4546,6 +4653,147 @@ impl ArenaEngine {
         let pushes = grant_rewards_to_player(player, &[RewardEntry::ArenaCoin(100)], now_ts)?;
         Ok((DtoValue::from("ok"), pushes))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let pos = self.uid_to_pos.get(&uid).copied().unwrap_or(0);
+        let used = self.attacks_used.get(&uid).copied().unwrap_or(0);
+        let bought = self.attacks_bought.get(&uid).copied().unwrap_or(0);
+        let wins = self.wins_today.get(&uid).copied().unwrap_or(0);
+        let hist_min = self.history_min_pos.get(&uid).copied().unwrap_or(pos);
+        let reward_time = self
+            .last_reward_time
+            .get(&uid)
+            .copied()
+            .unwrap_or(Self::DEFAULT_REWARD_TIME);
+        let tm_atk = self.tm_atk_num.get(&uid).copied().unwrap_or(0);
+        let tm_day = self.tm_rec_day.get(&uid).copied().unwrap_or(0);
+        let tm_chal = self.tm_rec_challenge.get(&uid).copied().unwrap_or(0);
+        let claimed: Vec<DtoValue> = self
+            .claimed_num_rewards
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+
+        if pos == 0
+            && used == 0
+            && bought == 0
+            && wins == 0
+            && claimed.is_empty()
+            && tm_atk == 0
+            && tm_day == 0
+            && tm_chal == 0
+        {
+            return None;
+        }
+
+        let comp_dto = self.ladder.get(&pos).filter(|c| c.uid == uid).map(|c| {
+            DtoValue::map([
+                ("uname", DtoValue::from(c.uname.as_str())),
+                ("level", DtoValue::from(c.level)),
+                ("fight_force", DtoValue::from(c.fight_force)),
+                ("lead_htid", DtoValue::from(c.lead_htid)),
+            ])
+        });
+
+        Some(DtoValue::map([
+            ("pos", DtoValue::from(pos)),
+            ("hist_min", DtoValue::from(hist_min)),
+            ("used", DtoValue::from(used)),
+            ("bought", DtoValue::from(bought)),
+            ("wins", DtoValue::from(wins)),
+            ("reward_time", DtoValue::from(reward_time)),
+            ("claimed_num", DtoValue::Array(claimed)),
+            ("tm_atk", DtoValue::from(tm_atk)),
+            ("tm_day", DtoValue::from(tm_day)),
+            ("tm_chal", DtoValue::from(tm_chal)),
+            ("comp", comp_dto.unwrap_or(DtoValue::Null)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        let pos = m.get("pos").and_then(DtoValue::as_u32).unwrap_or(0);
+        if pos > 0 {
+            if let Some(old_pos) = self.uid_to_pos.insert(uid, pos) {
+                if old_pos != pos
+                    && self
+                        .ladder
+                        .get(&old_pos)
+                        .is_some_and(|c| c.uid == uid)
+                {
+                    self.ladder.remove(&old_pos);
+                }
+            }
+            if let Some(comp_m) = m.get("comp").and_then(DtoValue::as_map) {
+                let comp = ArenaCompetitor {
+                    uid,
+                    uname: comp_m
+                        .get("uname")
+                        .and_then(DtoValue::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    level: comp_m.get("level").and_then(DtoValue::as_u32).unwrap_or(1),
+                    fight_force: comp_m
+                        .get("fight_force")
+                        .and_then(DtoValue::as_u64)
+                        .unwrap_or(1000),
+                    position: pos,
+                    is_npc: false,
+                    lead_htid: comp_m
+                        .get("lead_htid")
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(1),
+                };
+                if let Some(existing) = self.ladder.insert(pos, comp) {
+                    if existing.uid != uid && existing.is_npc {
+                        let next_pos = self
+                            .ladder
+                            .keys()
+                            .next_back()
+                            .copied()
+                            .unwrap_or(15)
+                            + 1;
+                        let mut moved = existing;
+                        moved.position = next_pos;
+                        self.uid_to_pos.insert(moved.uid, next_pos);
+                        self.ladder.insert(next_pos, moved);
+                    }
+                }
+            }
+        }
+        if let Some(v) = m.get("hist_min").and_then(DtoValue::as_u32) {
+            self.history_min_pos.insert(uid, v);
+        }
+        if let Some(v) = m.get("used").and_then(DtoValue::as_u32) {
+            self.attacks_used.insert(uid, v);
+        }
+        if let Some(v) = m.get("bought").and_then(DtoValue::as_u32) {
+            self.attacks_bought.insert(uid, v);
+        }
+        if let Some(v) = m.get("wins").and_then(DtoValue::as_u32) {
+            self.wins_today.insert(uid, v);
+        }
+        if let Some(v) = m.get("reward_time").and_then(DtoValue::as_u64) {
+            self.last_reward_time.insert(uid, v);
+        }
+        if let Some(arr) = m.get("claimed_num").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.claimed_num_rewards.insert(uid, set);
+            }
+        }
+        if let Some(v) = m.get("tm_atk").and_then(DtoValue::as_u32) {
+            self.tm_atk_num.insert(uid, v);
+        }
+        if let Some(v) = m.get("tm_day").and_then(DtoValue::as_u32) {
+            self.tm_rec_day.insert(uid, v);
+        }
+        if let Some(v) = m.get("tm_chal").and_then(DtoValue::as_u32) {
+            self.tm_rec_challenge.insert(uid, v);
+        }
+    }
 }
 
 // ============================================================================
@@ -4885,6 +5133,121 @@ impl SignAndOnlineService {
             pushes,
         ))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let sign_days = self.sign_days.get(&uid).copied().unwrap_or(0);
+        let day_bucket = self.last_sign_day_bucket.get(&uid).copied().unwrap_or(0);
+        let last_ts = self.last_sign_timestamps.get(&uid).copied().unwrap_or(0);
+        let vip_claimed = self.last_sign_vip_claimed.get(&uid).copied().unwrap_or(false);
+        let acc_sign: Vec<DtoValue> = self
+            .acc_sign_claimed
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let rec_sign: Vec<DtoValue> = self
+            .recharge_sign_claimed
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let super_days: BTreeMap<String, DtoValue> = self
+            .super_checkin_days
+            .get(&uid)
+            .map(|m| {
+                m.iter()
+                    .map(|(&k, &v)| (k.to_string(), DtoValue::from(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let super_acc = self.super_checkin_acc.get(&uid).copied().unwrap_or(0);
+        let online_tiers: Vec<DtoValue> = self
+            .claimed_online_tiers
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+
+        if sign_days == 0
+            && day_bucket == 0
+            && last_ts == 0
+            && !vip_claimed
+            && acc_sign.is_empty()
+            && rec_sign.is_empty()
+            && super_days.is_empty()
+            && super_acc == 0
+            && online_tiers.is_empty()
+        {
+            return None;
+        }
+
+        Some(DtoValue::map([
+            ("sign_days", DtoValue::from(sign_days)),
+            ("day_bucket", DtoValue::from(day_bucket)),
+            ("last_ts", DtoValue::from(last_ts)),
+            ("vip_claimed", DtoValue::Bool(vip_claimed)),
+            ("acc_sign", DtoValue::Array(acc_sign)),
+            ("rec_sign", DtoValue::Array(rec_sign)),
+            ("super_days", DtoValue::Map(super_days)),
+            ("super_acc", DtoValue::from(super_acc)),
+            ("online_tiers", DtoValue::Array(online_tiers)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        if let Some(v) = m.get("sign_days").and_then(DtoValue::as_u32) {
+            if v > 0 {
+                self.sign_days.insert(uid, v);
+            }
+        }
+        if let Some(v) = m.get("day_bucket").and_then(DtoValue::as_u64) {
+            if v > 0 {
+                self.last_sign_day_bucket.insert(uid, v);
+            }
+        }
+        if let Some(v) = m.get("last_ts").and_then(DtoValue::as_u64) {
+            if v > 0 {
+                self.last_sign_timestamps.insert(uid, v);
+            }
+        }
+        if let Some(v) = m.get("vip_claimed").and_then(DtoValue::as_bool) {
+            self.last_sign_vip_claimed.insert(uid, v);
+        }
+        if let Some(arr) = m.get("acc_sign").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.acc_sign_claimed.insert(uid, set);
+            }
+        }
+        if let Some(arr) = m.get("rec_sign").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.recharge_sign_claimed.insert(uid, set);
+            }
+        }
+        if let Some(sm) = m.get("super_days").and_then(DtoValue::as_map) {
+            let mut map = BTreeMap::new();
+            for (k, v) in sm {
+                if let (Ok(day), Some(st)) = (k.parse::<u32>(), v.as_u32()) {
+                    map.insert(day, st);
+                }
+            }
+            if !map.is_empty() {
+                self.super_checkin_days.insert(uid, map);
+            }
+        }
+        if let Some(v) = m.get("super_acc").and_then(DtoValue::as_u32) {
+            if v > 0 {
+                self.super_checkin_acc.insert(uid, v);
+            }
+        }
+        if let Some(arr) = m.get("online_tiers").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.claimed_online_tiers.insert(uid, set);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5156,6 +5519,92 @@ impl DailyTaskEngine {
         )?;
         Ok((DtoValue::from("ok"), pushes))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let tasks_map: BTreeMap<String, DtoValue> = self
+            .tasks
+            .get(&uid)
+            .map(|m| {
+                m.iter()
+                    .map(|(&tid, p)| {
+                        (
+                            tid.to_string(),
+                            DtoValue::array([
+                                DtoValue::from(p.status),
+                                DtoValue::from(p.num),
+                                DtoValue::from(p.target),
+                                DtoValue::from(p.score),
+                            ]),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_pt = self.active_points.get(&uid).copied().unwrap_or(0);
+        let boxes: Vec<DtoValue> = self
+            .claimed_score_boxes
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let main_tasks: Vec<DtoValue> = self
+            .completed_main_tasks
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        if tasks_map.is_empty() && active_pt == 0 && boxes.is_empty() && main_tasks.is_empty() {
+            return None;
+        }
+        Some(DtoValue::map([
+            ("tasks", DtoValue::Map(tasks_map)),
+            ("active_points", DtoValue::from(active_pt)),
+            ("claimed_boxes", DtoValue::Array(boxes)),
+            ("completed_main", DtoValue::Array(main_tasks)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        if let Some(tm) = m.get("tasks").and_then(DtoValue::as_map) {
+            let mut map = BTreeMap::new();
+            for (k, v) in tm {
+                if let (Ok(tid), Some(arr)) = (k.parse::<u32>(), v.as_array()) {
+                    if arr.len() >= 4 {
+                        map.insert(
+                            tid,
+                            DailyTaskProgress {
+                                status: arr[0].as_u32().unwrap_or(0),
+                                num: arr[1].as_u32().unwrap_or(0),
+                                target: arr[2].as_u32().unwrap_or(1),
+                                score: arr[3].as_u32().unwrap_or(0),
+                            },
+                        );
+                    }
+                }
+            }
+            if !map.is_empty() {
+                self.tasks.insert(uid, map);
+            }
+        }
+        if let Some(v) = m.get("active_points").and_then(DtoValue::as_u32) {
+            if v > 0 {
+                self.active_points.insert(uid, v);
+            }
+        }
+        if let Some(arr) = m.get("claimed_boxes").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.claimed_score_boxes.insert(uid, set);
+            }
+        }
+        if let Some(arr) = m.get("completed_main").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.completed_main_tasks.insert(uid, set);
+            }
+        }
+    }
 }
 
 /// Achievements Engine (`AchievementData.lua`, `AchievementProxy.lua`, `achievements.*` / `tmAchievements.*`).
@@ -5270,6 +5719,70 @@ impl AchievementEngine {
         )?;
         Ok((DtoValue::from("ok"), pushes))
     }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let prog_map: BTreeMap<String, DtoValue> = self
+            .progress
+            .get(&uid)
+            .map(|m| {
+                m.iter()
+                    .map(|(&aid, &(data, reward_send))| {
+                        (
+                            aid.to_string(),
+                            DtoValue::array([DtoValue::from(data), DtoValue::from(reward_send)]),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pts = self.points.get(&uid).copied().unwrap_or(0);
+        let boxes: Vec<DtoValue> = self
+            .claimed_boxes
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        if prog_map.is_empty() && pts == 0 && boxes.is_empty() {
+            return None;
+        }
+        Some(DtoValue::map([
+            ("progress", DtoValue::Map(prog_map)),
+            ("points", DtoValue::from(pts)),
+            ("claimed_boxes", DtoValue::Array(boxes)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        if let Some(pm) = m.get("progress").and_then(DtoValue::as_map) {
+            let mut map = BTreeMap::new();
+            for (k, v) in pm {
+                if let (Ok(aid), Some(arr)) = (k.parse::<u32>(), v.as_array()) {
+                    if arr.len() >= 2 {
+                        map.insert(
+                            aid,
+                            (arr[0].as_u32().unwrap_or(0), arr[1].as_u32().unwrap_or(0)),
+                        );
+                    }
+                }
+            }
+            if !map.is_empty() {
+                self.progress.insert(uid, map);
+            }
+        }
+        if let Some(v) = m.get("points").and_then(DtoValue::as_u32) {
+            if v > 0 {
+                self.points.insert(uid, v);
+            }
+        }
+        if let Some(arr) = m.get("claimed_boxes").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
+            if !set.is_empty() {
+                self.claimed_boxes.insert(uid, set);
+            }
+        }
+    }
 }
 
 /// Stamina Supply Banquet Service (`eatChicken.*` / `tmEatChicken.*` — `ActChickenData.lua`, `ActivityChickenProxy.lua`, `chicken.json`).
@@ -5346,6 +5859,34 @@ impl EatChickenService {
             ("drop", drop),
         ]);
         Ok((ret, pushes))
+    }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let slots: Vec<DtoValue> = self
+            .eaten_slots
+            .iter()
+            .filter(|&&(u, _, _)| u == uid)
+            .map(|&(_, day, slot)| DtoValue::array([DtoValue::from(day), DtoValue::from(slot)]))
+            .collect();
+        if slots.is_empty() {
+            return None;
+        }
+        Some(DtoValue::Array(slots))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(arr) = data.as_array() else {
+            return;
+        };
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if pair.len() >= 2 {
+                    if let (Some(day), Some(slot)) = (pair[0].as_u64(), pair[1].as_u32()) {
+                        self.eaten_slots.insert((uid, day, slot));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5647,5 +6188,73 @@ mod unit_tests {
         assert_eq!(eat_ret.get("power").and_then(DtoValue::as_u32), Some(50));
         assert_eq!(p.execution, exec_before + 50);
         assert_eq!(chicken.get_info(1001, TS), DtoValue::Bool(false));
+    }
+
+    #[test]
+    fn m3_engines_export_import_roundtrip_and_online_tier_persistence() {
+        let mut p = PlayerState::new(1001, "PersistHero", 1);
+        p.level = 50;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().level = 50;
+        p.roster
+            .heroes
+            .get_mut(&10_000_001)
+            .unwrap()
+            .recalculate_stats();
+        p.online_accum_secs = 1_200;
+
+        let mut arena = ArenaEngine::new();
+        let mut cp = CopyCampaignEngine::new();
+        let _ = arena.challenge(&mut p, 15, &mut cp, TS).unwrap();
+        let _ = arena.fetch_challenge_num_reward(&mut p, 1, TS).unwrap();
+        let arena_snap = arena.export_player_state(1001).expect("arena snapshot");
+        let mut arena2 = ArenaEngine::new();
+        arena2.import_player_state(1001, &arena_snap);
+        assert_eq!(
+            arena2.enter_arena(&p).get("position").and_then(DtoValue::as_u32),
+            Some(15)
+        );
+        assert_eq!(
+            arena2.fetch_challenge_num_reward(&mut p, 1, TS),
+            Err("already_claimed")
+        );
+
+        let mut sign = SignAndOnlineService::default();
+        let _ = sign.sign_today(&mut p, TS).unwrap();
+        let _ = sign.fetch_online_reward(&mut p, 1, TS).unwrap();
+        let sign_snap = sign.export_player_state(1001).expect("sign snapshot");
+        let mut sign2 = SignAndOnlineService::default();
+        sign2.import_player_state(1001, &sign_snap);
+        assert_eq!(
+            sign2.fetch_online_reward(&mut p, 1, TS),
+            Err("online_tier_already_claimed")
+        );
+        assert_eq!(
+            sign2.get_online_info(&p).get("va_fetched").and_then(DtoValue::as_array).map(|a| a.len()),
+            Some(1)
+        );
+
+        let mut dt = DailyTaskEngine::default();
+        let _ = dt.receive_task(&mut p, 1, TS).unwrap();
+        let dt_snap = dt.export_player_state(1001).expect("dt snapshot");
+        let mut dt2 = DailyTaskEngine::default();
+        dt2.import_player_state(1001, &dt_snap);
+        assert_eq!(dt2.receive_task(&mut p, 1, TS), Err("task_already_claimed"));
+
+        let mut ach = AchievementEngine::default();
+        let _ = ach.receive_achievement_prize(&mut p, 1, TS).unwrap();
+        let ach_snap = ach.export_player_state(1001).expect("ach snapshot");
+        let mut ach2 = AchievementEngine::default();
+        ach2.import_player_state(1001, &ach_snap);
+        assert_eq!(
+            ach2.receive_achievement_prize(&mut p, 1, TS),
+            Err("achievement_already_claimed")
+        );
+
+        let mut chicken = EatChickenService::default();
+        let _ = chicken.eat_chicken(&mut p, TS).unwrap();
+        let chk_snap = chicken.export_player_state(1001).expect("chicken snapshot");
+        let mut chicken2 = EatChickenService::default();
+        chicken2.import_player_state(1001, &chk_snap);
+        assert_eq!(chicken2.get_info(1001, TS), DtoValue::Bool(false));
     }
 }

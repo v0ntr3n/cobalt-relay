@@ -10,13 +10,13 @@ use std::sync::{Mutex, OnceLock};
 use crate::generated_consts::{HEROES, PROTAGONISTS};
 use crate::generated_hero_skills::{HERO_SKILL_ENTRIES, VALIDATED_SKILL_IDS};
 
-/// Verified fallback normal attack skill ID (`type == 2` in `skill.db`), retained strictly for
-/// monster units, unknown custom test `htid`s, or templates explicitly lacking `com_atk`.
-pub const FALLBACK_NORMAL_SKILL_ID: u32 = 1001;
+/// Verified fallback normal attack skill ID (`type == 2`, `channel == 1`, "Cuồng Trảm" in `skill.db`),
+/// retained strictly for unknown custom test `htid`s or templates explicitly lacking `com_atk`.
+pub const FALLBACK_NORMAL_SKILL_ID: u32 = 102;
 
-/// Verified fallback rage attack skill ID (`type == 1` in `skill.db`), retained strictly for
-/// monster units, unknown custom test `htid`s, or templates explicitly lacking `angry_atk`.
-pub const FALLBACK_RAGE_SKILL_ID: u32 = 2001;
+/// Verified fallback rage attack skill ID (`type == 1`, `channel == 1`, "Vô Song Cuồng Kiếm" in `skill.db`),
+/// retained strictly for unknown custom test `htid`s or templates explicitly lacking `angry_atk`.
+pub const FALLBACK_RAGE_SKILL_ID: u32 = 101;
 
 /// `awake_change_level = 5` in `timeMachine_current_config.db`: heroes with `awake_rank >= 5`
 /// promote `com_atk` / `angry_atk` to `awake_com_atk` / `awake_angry_atk` when defined.
@@ -462,11 +462,29 @@ fn resolve_hero_battle_skills_internal(
     }
 }
 
+/// Looks up authentic `(com_atk, angry_atk)` for a monster ID from `monster.db` (`monster` -> `monster_tmpl`).
+pub fn monster_skills_by_id(monster_id: u64) -> Option<(u32, u32)> {
+    use crate::generated_m3_tables::{MONSTER_SKILL_INDEX, MONSTER_SKILL_PAIRS};
+    let idx = MONSTER_SKILL_INDEX
+        .binary_search_by_key(&monster_id, |&(id, _)| id)
+        .ok()?;
+    let pair_idx = MONSTER_SKILL_INDEX[idx].1 as usize;
+    MONSTER_SKILL_PAIRS.get(pair_idx).copied()
+}
+
+/// Looks up authentic `battleInfo.extraMonster` unit/monster IDs for a copy stage (`strongh_id`).
+pub fn stage_extra_monsters(strongh_id: u32) -> &'static [u32] {
+    use crate::generated_m3_tables::STAGE_EXTRA_MONSTERS;
+    match STAGE_EXTRA_MONSTERS.binary_search_by_key(&strongh_id, |&(id, _)| id) {
+        Ok(idx) => STAGE_EXTRA_MONSTERS[idx].1,
+        Err(_) => &[],
+    }
+}
+
 /// Resolves `(normal_skill_id, rage_skill_id)` for an NPC/monster/defender unit:
-/// - If `htid` belongs to a valid hero template (e.g., Arena guard `310` Tiểu Kiều or protagonist `1`/`2`),
-///   returns that hero's authentic `(com_atk, angry_atk)`.
-/// - Otherwise (e.g., Copy stronghold monster `5001..5011` or `50010111`), returns monster default
-///   `(1001, 2001)` and increments [`monster_default_skill_unit_count`].
+/// - If `htid` belongs to a valid hero template, returns that hero's authentic `(com_atk, angry_atk)`.
+/// - Else if `htid` matches an entry in `monster.db`, returns that monster's authentic `(com_atk, angry_atk)`.
+/// - Otherwise returns `(FALLBACK_NORMAL_SKILL_ID, FALLBACK_RAGE_SKILL_ID)` and increments [`monster_default_skill_unit_count`].
 pub fn resolve_unit_or_monster_battle_skills(htid: u32) -> (u32, u32) {
     if htid > 0 {
         if let Some(entry) = hero_skill_entry_by_htid(htid) {
@@ -474,7 +492,21 @@ pub fn resolve_unit_or_monster_battle_skills(htid: u32) -> (u32, u32) {
             if !res.used_any_fallback() {
                 return (res.normal_skill_id, res.rage_skill_id);
             }
-        } else if let Some(donor) = find_inherited_tier_skill_entry(htid) {
+        }
+        if let Some((com_atk, angry_atk)) = monster_skills_by_id(htid as u64) {
+            let normal = if com_atk > 0 {
+                com_atk
+            } else {
+                FALLBACK_NORMAL_SKILL_ID
+            };
+            let rage = if angry_atk > 0 {
+                angry_atk
+            } else {
+                FALLBACK_RAGE_SKILL_ID
+            };
+            return (normal, rage);
+        }
+        if let Some(donor) = find_inherited_tier_skill_entry(htid) {
             let res = resolve_from_entry(htid, donor, 0, true, false);
             if !res.used_any_fallback() {
                 return (res.normal_skill_id, res.rage_skill_id);

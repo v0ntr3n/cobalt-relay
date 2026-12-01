@@ -2656,7 +2656,8 @@ impl PlayerProfile {
                     row.get("aimItem")
                         .or_else(|| row.get("composit_id"))
                         .or_else(|| row.get("composit_item_id"))
-                        .or_else(|| row.get("composite_after")),
+                        .or_else(|| row.get("composite_after"))
+                        .or_else(|| row.get("after")),
                 )
                 .unwrap_or(0) as u32;
                 let need = parse_db_u64(
@@ -2665,7 +2666,7 @@ impl PlayerProfile {
                         .or_else(|| row.get("composite_number"))
                         .or_else(|| row.get("maxStack")),
                 )
-                .unwrap_or(0) as u32;
+                .unwrap_or_else(|| if row.get("after").is_some() { 3 } else { 0 }) as u32;
                 if aim > 0 && need > 0 && classify_template_id(aim).is_ok() {
                     return Ok((aim, need));
                 }
@@ -4943,6 +4944,406 @@ impl PlayerProfile {
         self.recalculate_fight_force();
         self.bump_revision();
         Ok((wash_val, bag_deltas))
+    }
+
+    /// Discards pending `wash.replace` attrs on an `Arm` item (`forge.armWashCancel`).
+    pub fn arm_wash_cancel(&mut self, item_id: u64) -> Result<BagDelta> {
+        let (item_snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(item_snap.item_template_id)?;
+        if class != ItemClass::Arm {
+            return Err(PlayerError::InvalidParameter(format!(
+                "arm_wash_cancel requires Arm item, got {class:?}"
+            )));
+        }
+        let mut bag_deltas = BagDelta::new();
+        {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            if let Some(JsonValue::Object(mut wash_obj)) = it_mut.va_item_text.get("wash").cloned()
+            {
+                wash_obj.remove("replace");
+                it_mut
+                    .va_item_text
+                    .insert("wash".into(), JsonValue::Object(wash_obj));
+                if in_bag {
+                    bag_deltas.record_item(it_mut.clone());
+                }
+            }
+        }
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok(bag_deltas)
+    }
+
+    /// Transfers/swaps `wash` attrs between two `Arm` items (`forge.armWashTransfer`).
+    pub fn arm_wash_transfer(&mut self, src_id: u64, dst_id: u64) -> Result<BagDelta> {
+        if src_id == dst_id {
+            return Err(PlayerError::InvalidParameter(
+                "arm_wash_transfer requires two distinct Arm items".into(),
+            ));
+        }
+        let (src_snap, src_in_bag) = self.peek_item_anywhere(src_id)?;
+        let (dst_snap, dst_in_bag) = self.peek_item_anywhere(dst_id)?;
+        let (src_class, _) = classify_template_id(src_snap.item_template_id)?;
+        let (dst_class, _) = classify_template_id(dst_snap.item_template_id)?;
+        if src_class != ItemClass::Arm || dst_class != ItemClass::Arm {
+            return Err(PlayerError::InvalidParameter(
+                "arm_wash_transfer requires Arm items".into(),
+            ));
+        }
+
+        let src_wash = src_snap.va_item_text.get("wash").cloned();
+        let dst_wash = dst_snap.va_item_text.get("wash").cloned();
+        let src_wid = src_snap.va_item_text.get("currentWashId").cloned();
+        let dst_wid = dst_snap.va_item_text.get("currentWashId").cloned();
+        let src_wnum = src_snap.va_item_text.get("washNum").cloned();
+        let dst_wnum = dst_snap.va_item_text.get("washNum").cloned();
+
+        let mut bag_deltas = BagDelta::new();
+        {
+            let (s_mut, _) = self.find_item_mut_anywhere(src_id)?;
+            if let Some(v) = dst_wash {
+                s_mut.va_item_text.insert("wash".into(), v);
+            } else {
+                s_mut.va_item_text.remove("wash");
+            }
+            if let Some(v) = dst_wid {
+                s_mut.va_item_text.insert("currentWashId".into(), v);
+            } else {
+                s_mut.va_item_text.remove("currentWashId");
+            }
+            if let Some(v) = dst_wnum {
+                s_mut.va_item_text.insert("washNum".into(), v);
+            } else {
+                s_mut.va_item_text.remove("washNum");
+            }
+            if src_in_bag {
+                bag_deltas.record_item(s_mut.clone());
+            }
+        }
+        {
+            let (d_mut, _) = self.find_item_mut_anywhere(dst_id)?;
+            if let Some(v) = src_wash {
+                d_mut.va_item_text.insert("wash".into(), v);
+            } else {
+                d_mut.va_item_text.remove("wash");
+            }
+            if let Some(v) = src_wid {
+                d_mut.va_item_text.insert("currentWashId".into(), v);
+            } else {
+                d_mut.va_item_text.remove("currentWashId");
+            }
+            if let Some(v) = src_wnum {
+                d_mut.va_item_text.insert("washNum".into(), v);
+            } else {
+                d_mut.va_item_text.remove("washNum");
+            }
+            if dst_in_bag {
+                bag_deltas.record_item(d_mut.clone());
+            }
+        }
+
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok(bag_deltas)
+    }
+
+    /// Upgrades equipment rune slot (`forge.upgradeRune`), incrementing `va_item_text["runeId"]`.
+    pub fn upgrade_rune_vnsg2(&mut self, item_id: u64, now_ts: u64) -> Result<(u32, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::Arm {
+            return Err(PlayerError::InvalidParameter(format!(
+                "upgrade_rune_vnsg2 requires Arm item, got {class:?}"
+            )));
+        }
+        self.consume_currency(CurrencyType::Copper, 5_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let next_rune = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur = it_mut
+                .va_item_text
+                .get("runeId")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let next = cur + 1;
+            it_mut
+                .va_item_text
+                .insert("runeId".into(), JsonValue::from(next));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            next
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((next_rune, bag_deltas))
+    }
+
+    /// Reinforces a `Pet` (`forge.reinforcePet`), adding exp/levels & returning `(newlv, exp, bag_deltas)`.
+    pub fn reinforce_pet_vnsg2(
+        &mut self,
+        item_id: u64,
+        num: u32,
+        now_ts: u64,
+    ) -> Result<(u32, u64, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::Pet {
+            return Err(PlayerError::InvalidParameter(format!(
+                "reinforce_pet_vnsg2 requires Pet item, got {class:?}"
+            )));
+        }
+        let steps = num.max(1);
+        self.consume_currency(CurrencyType::Copper, u64::from(steps) * 1_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let (new_lv, new_exp) = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur_exp = it_mut
+                .va_item_text
+                .get("exp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let next_exp = cur_exp.saturating_add(u64::from(steps) * 100);
+            let cur_lv = it_mut
+                .va_item_text
+                .get("reinforce_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1) as u32;
+            let next_lv = cur_lv.max(1 + (next_exp / 100) as u32);
+            it_mut
+                .va_item_text
+                .insert("exp".into(), JsonValue::from(next_exp));
+            it_mut
+                .va_item_text
+                .insert("reinforce_level".into(), JsonValue::from(next_lv));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            (next_lv, next_exp)
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((new_lv, new_exp, bag_deltas))
+    }
+
+    /// Upgrades a `Pet` (`forge.upgradePet`), incrementing `progress_level`.
+    pub fn upgrade_pet_vnsg2(&mut self, item_id: u64, now_ts: u64) -> Result<(u32, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::Pet {
+            return Err(PlayerError::InvalidParameter(format!(
+                "upgrade_pet_vnsg2 requires Pet item, got {class:?}"
+            )));
+        }
+        self.consume_currency(CurrencyType::Copper, 5_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let next_prog = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur = it_mut
+                .va_item_text
+                .get("progress_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let next = cur + 1;
+            it_mut
+                .va_item_text
+                .insert("progress_level".into(), JsonValue::from(next));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            next
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((next_prog, bag_deltas))
+    }
+
+    /// Breaks through a `Pet` (`forge.breakPet`), incrementing `break_level`.
+    pub fn break_pet_vnsg2(&mut self, item_id: u64, now_ts: u64) -> Result<(u32, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::Pet {
+            return Err(PlayerError::InvalidParameter(format!(
+                "break_pet_vnsg2 requires Pet item, got {class:?}"
+            )));
+        }
+        self.consume_currency(CurrencyType::Copper, 10_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let next_break = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur = it_mut
+                .va_item_text
+                .get("break_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let next = cur + 1;
+            it_mut
+                .va_item_text
+                .insert("break_level".into(), JsonValue::from(next));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            next
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((next_break, bag_deltas))
+    }
+
+    /// Reinforces a `GodAnimal` (`forge.reinforceGodAnimal`), returning `(newlv, exp, bag_deltas)`.
+    pub fn reinforce_god_animal_vnsg2(
+        &mut self,
+        item_id: u64,
+        num: u32,
+        now_ts: u64,
+    ) -> Result<(u32, u64, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::GodAnimal {
+            return Err(PlayerError::InvalidParameter(format!(
+                "reinforce_god_animal_vnsg2 requires GodAnimal item, got {class:?}"
+            )));
+        }
+        let steps = num.max(1);
+        self.consume_currency(CurrencyType::Copper, u64::from(steps) * 1_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let (new_lv, new_exp) = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur_exp = it_mut
+                .va_item_text
+                .get("exp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let next_exp = cur_exp.saturating_add(u64::from(steps) * 100);
+            let cur_lv = it_mut
+                .va_item_text
+                .get("reinforce_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1) as u32;
+            let next_lv = cur_lv.max(1 + (next_exp / 100) as u32);
+            it_mut
+                .va_item_text
+                .insert("exp".into(), JsonValue::from(next_exp));
+            it_mut
+                .va_item_text
+                .insert("reinforce_level".into(), JsonValue::from(next_lv));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            (next_lv, next_exp)
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((new_lv, new_exp, bag_deltas))
+    }
+
+    /// Progress-upgrades a `GodAnimal` (`forge.upgradeGodAnimal`), returning `(newlv, exp, bag_deltas)`.
+    pub fn upgrade_god_animal_vnsg2(
+        &mut self,
+        item_id: u64,
+        num: u32,
+        now_ts: u64,
+    ) -> Result<(u32, u64, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::GodAnimal {
+            return Err(PlayerError::InvalidParameter(format!(
+                "upgrade_god_animal_vnsg2 requires GodAnimal item, got {class:?}"
+            )));
+        }
+        let steps = num.max(1);
+        self.consume_currency(CurrencyType::Copper, u64::from(steps) * 2_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let (new_lv, new_exp) = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur_exp = it_mut
+                .va_item_text
+                .get("progress_exp")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let next_exp = cur_exp.saturating_add(u64::from(steps) * 100);
+            let cur_lv = it_mut
+                .va_item_text
+                .get("progress_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let next_lv = cur_lv.max((next_exp / 100) as u32);
+            it_mut
+                .va_item_text
+                .insert("progress_exp".into(), JsonValue::from(next_exp));
+            it_mut
+                .va_item_text
+                .insert("progress_level".into(), JsonValue::from(next_lv));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            (next_lv, next_exp)
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((new_lv, new_exp, bag_deltas))
+    }
+
+    /// Star-upgrades a `GodAnimal` (`forge.upgradeStarGodAnimal`), incrementing `star_level`.
+    pub fn upgrade_star_god_animal_vnsg2(
+        &mut self,
+        item_id: u64,
+        now_ts: u64,
+    ) -> Result<(u32, BagDelta)> {
+        let (snap, in_bag) = self.peek_item_anywhere(item_id)?;
+        let (class, _) = classify_template_id(snap.item_template_id)?;
+        if class != ItemClass::GodAnimal {
+            return Err(PlayerError::InvalidParameter(format!(
+                "upgrade_star_god_animal_vnsg2 requires GodAnimal item, got {class:?}"
+            )));
+        }
+        self.consume_currency(CurrencyType::Copper, 5_000, now_ts)?;
+        let mut bag_deltas = BagDelta::new();
+        let next_star = {
+            let (it_mut, _) = self.find_item_mut_anywhere(item_id)?;
+            let cur = it_mut
+                .va_item_text
+                .get("star_level")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32;
+            let next = cur + 1;
+            it_mut
+                .va_item_text
+                .insert("star_level".into(), JsonValue::from(next));
+            if in_bag {
+                bag_deltas.record_item(it_mut.clone());
+            }
+            next
+        };
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((next_star, bag_deltas))
+    }
+
+    /// Universal awake exchange (`exchange.exchangeAwake([target_tid, universal_tid])`).
+    pub fn exchange_awake_vnsg2(
+        &mut self,
+        target_tid: u32,
+        universal_tid: u32,
+        now_ts: u64,
+    ) -> Result<BagDelta> {
+        let (class, _) = classify_template_id(target_tid)?;
+        if class != ItemClass::Awake && class != ItemClass::AwakeFragment {
+            return Err(PlayerError::InvalidParameter(format!(
+                "exchange_awake_vnsg2 target {target_tid} is {class:?}, expected Awake/AwakeFragment"
+            )));
+        }
+        let mut bag_deltas = BagDelta::new();
+        if universal_tid > 0 {
+            let (_, d) = self.remove_item_by_template_with_delta(universal_tid, 1)?;
+            bag_deltas.merge(d);
+        } else {
+            self.consume_currency(CurrencyType::AwakeArmCoin, 100, now_ts)?;
+        }
+        let (_, add_delta) = self.add_item_with_delta(target_tid, 1, now_ts)?;
+        bag_deltas.merge(add_delta);
+        self.bump_revision();
+        Ok(bag_deltas)
     }
 
     /// Reinforce a `Treasure` (`forge.reinforceTreasure` / `reinforce_treasure_vnsg2`) by consuming

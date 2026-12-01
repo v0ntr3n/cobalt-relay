@@ -157,6 +157,7 @@ pub fn spawn_tcp_game_server<A: ToSocketAddrs>(
 ) -> io::Result<TcpGameServerHandle> {
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
+    world.set_tcp_port(local_addr.port());
     listener.set_nonblocking(true)?;
 
     let shutdown = Arc::new(AtomicBool::new(false));

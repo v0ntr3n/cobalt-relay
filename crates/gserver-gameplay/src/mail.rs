@@ -56,6 +56,31 @@ impl RewardEntry {
             ]),
         }
     }
+
+    pub fn from_triplet_dto(val: &DtoValue) -> Option<Self> {
+        let arr = val.as_array()?;
+        if arr.len() < 3 {
+            return None;
+        }
+        let kind = arr[0].as_u32()?;
+        let tid = arr[1].as_u32().unwrap_or(0);
+        let amt = arr[2].as_i64().unwrap_or(0);
+        match kind {
+            1 => Some(Self::Copper(amt)),
+            2 => Some(Self::Gold(amt)),
+            4 => Some(Self::Item {
+                tid,
+                qty: amt.max(0) as u32,
+            }),
+            7 => Some(Self::HeroSoul(amt.max(0) as u64)),
+            8 => Some(Self::ArenaCoin(amt.max(0) as u64)),
+            10 => Some(Self::Hero {
+                htid: tid,
+                count: amt.max(0) as u32,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Applies a batch of `RewardEntry` items atomically to `PlayerState`, returning live pushes
@@ -876,6 +901,310 @@ impl MailAndRewardCenter {
         );
         let ret = DtoValue::map([("ret", DtoValue::from("ok")), ("reward", items_dto)]);
         Ok((ret, pushes))
+    }
+
+    fn mail_to_persist_dto(m: &MailMessage) -> DtoValue {
+        let mt = match m.mail_type {
+            MailType::Player => 1u32,
+            MailType::System => 2u32,
+            MailType::Battle => 3u32,
+        };
+        let extra = DtoValue::Map(
+            m.va_extra
+                .iter()
+                .map(|(k, v)| (k.clone(), DtoValue::from(v.as_str())))
+                .collect(),
+        );
+        DtoValue::map([
+            ("mid", DtoValue::from(m.mid)),
+            ("template_id", DtoValue::from(m.template_id)),
+            ("mail_type", DtoValue::from(mt)),
+            ("sender_uid", DtoValue::from(m.sender_uid)),
+            ("sender_uname", DtoValue::from(m.sender_uname.as_str())),
+            ("subject", DtoValue::from(m.subject.as_str())),
+            ("content", DtoValue::from(m.content.as_str())),
+            ("recv_time", DtoValue::from(m.recv_time)),
+            ("is_read", DtoValue::Bool(m.is_read)),
+            ("va_extra", extra),
+        ])
+    }
+
+    fn mail_from_persist_dto(val: &DtoValue) -> Option<MailMessage> {
+        let m = val.as_map()?;
+        let mid = m.get("mid").and_then(DtoValue::as_u64)?;
+        let mt = match m.get("mail_type").and_then(DtoValue::as_u32).unwrap_or(2) {
+            1 => MailType::Player,
+            3 => MailType::Battle,
+            _ => MailType::System,
+        };
+        let mut va_extra = BTreeMap::new();
+        if let Some(em) = m.get("va_extra").and_then(DtoValue::as_map) {
+            for (k, v) in em {
+                if let Some(s) = v.as_str() {
+                    va_extra.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        Some(MailMessage {
+            mid,
+            template_id: m.get("template_id").and_then(DtoValue::as_u32).unwrap_or(1),
+            mail_type: mt,
+            sender_uid: m.get("sender_uid").and_then(DtoValue::as_u64).unwrap_or(0),
+            sender_uname: m
+                .get("sender_uname")
+                .and_then(DtoValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            subject: m
+                .get("subject")
+                .and_then(DtoValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            content: m
+                .get("content")
+                .and_then(DtoValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            recv_time: m.get("recv_time").and_then(DtoValue::as_u64).unwrap_or(0),
+            is_read: m.get("is_read").and_then(DtoValue::as_bool).unwrap_or(false),
+            va_extra,
+        })
+    }
+
+    fn bundle_to_persist_dto(b: &RewardBundle) -> DtoValue {
+        DtoValue::map([
+            ("rid", DtoValue::from(b.rid)),
+            ("source", DtoValue::from(b.source)),
+            ("title", DtoValue::from(b.title.as_str())),
+            ("send_time", DtoValue::from(b.send_time)),
+            ("expire_time", DtoValue::from(b.expire_time)),
+            (
+                "items",
+                DtoValue::Array(b.items.iter().copied().map(RewardEntry::to_triplet_dto).collect()),
+            ),
+        ])
+    }
+
+    fn bundle_from_persist_dto(val: &DtoValue) -> Option<RewardBundle> {
+        let m = val.as_map()?;
+        let rid = m.get("rid").and_then(DtoValue::as_u64)?;
+        let items = m
+            .get("items")
+            .and_then(DtoValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(RewardEntry::from_triplet_dto)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(RewardBundle {
+            rid,
+            source: m.get("source").and_then(DtoValue::as_u32).unwrap_or(1),
+            title: m
+                .get("title")
+                .and_then(DtoValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            send_time: m.get("send_time").and_then(DtoValue::as_u64).unwrap_or(0),
+            expire_time: m.get("expire_time").and_then(DtoValue::as_u64).unwrap_or(0),
+            items,
+        })
+    }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let has_mails = self.mails.contains_key(&uid);
+        let has_rewards = self.rewards.contains_key(&uid);
+        let has_tm_mails = self.tm_mails.contains_key(&uid);
+        let has_tm_rewards = self.tm_rewards.contains_key(&uid);
+        let has_drawn = self.drawn_mids.get(&uid).is_some_and(|s| !s.is_empty());
+        let has_claimed = self.claimed_rids.get(&uid).is_some_and(|s| !s.is_empty());
+        let has_tm_claimed = self.tm_claimed_rids.get(&uid).is_some_and(|s| !s.is_empty());
+        let has_codes = self.redeemed_codes.get(&uid).is_some_and(|s| !s.is_empty());
+        let mut att_map = BTreeMap::new();
+        for (&(u, mid), entries) in &self.mail_attachments {
+            if u == uid {
+                att_map.insert(
+                    mid.to_string(),
+                    DtoValue::Array(
+                        entries
+                            .iter()
+                            .copied()
+                            .map(RewardEntry::to_triplet_dto)
+                            .collect(),
+                    ),
+                );
+            }
+        }
+
+        if !has_mails
+            && !has_rewards
+            && !has_tm_mails
+            && !has_tm_rewards
+            && !has_drawn
+            && !has_claimed
+            && !has_tm_claimed
+            && !has_codes
+            && att_map.is_empty()
+        {
+            return None;
+        }
+
+        let mails_arr: Vec<DtoValue> = self
+            .mails
+            .get(&uid)
+            .map(|v| v.iter().map(Self::mail_to_persist_dto).collect())
+            .unwrap_or_default();
+        let tm_mails_arr: Vec<DtoValue> = self
+            .tm_mails
+            .get(&uid)
+            .map(|v| v.iter().map(Self::mail_to_persist_dto).collect())
+            .unwrap_or_default();
+        let rewards_arr: Vec<DtoValue> = self
+            .rewards
+            .get(&uid)
+            .map(|v| v.iter().map(Self::bundle_to_persist_dto).collect())
+            .unwrap_or_default();
+        let tm_rewards_arr: Vec<DtoValue> = self
+            .tm_rewards
+            .get(&uid)
+            .map(|v| v.iter().map(Self::bundle_to_persist_dto).collect())
+            .unwrap_or_default();
+        let drawn_arr: Vec<DtoValue> = self
+            .drawn_mids
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let claimed_arr: Vec<DtoValue> = self
+            .claimed_rids
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let tm_claimed_arr: Vec<DtoValue> = self
+            .tm_claimed_rids
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
+        let codes_arr: Vec<DtoValue> = self
+            .redeemed_codes
+            .get(&uid)
+            .map(|s| s.iter().map(|c| DtoValue::from(c.as_str())).collect())
+            .unwrap_or_default();
+
+        Some(DtoValue::map([
+            ("has_mails", DtoValue::Bool(has_mails)),
+            ("mails", DtoValue::Array(mails_arr)),
+            ("attachments", DtoValue::Map(att_map)),
+            ("drawn_mids", DtoValue::Array(drawn_arr)),
+            ("has_rewards", DtoValue::Bool(has_rewards)),
+            ("rewards", DtoValue::Array(rewards_arr)),
+            ("claimed_rids", DtoValue::Array(claimed_arr)),
+            ("has_tm_mails", DtoValue::Bool(has_tm_mails)),
+            ("tm_mails", DtoValue::Array(tm_mails_arr)),
+            ("has_tm_rewards", DtoValue::Bool(has_tm_rewards)),
+            ("tm_rewards", DtoValue::Array(tm_rewards_arr)),
+            ("tm_claimed_rids", DtoValue::Array(tm_claimed_arr)),
+            ("redeemed_codes", DtoValue::Array(codes_arr)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        if m.get("has_mails").and_then(DtoValue::as_bool) == Some(true) {
+            let list: Vec<MailMessage> = m
+                .get("mails")
+                .and_then(DtoValue::as_array)
+                .map(|arr| arr.iter().filter_map(Self::mail_from_persist_dto).collect())
+                .unwrap_or_default();
+            for mail in &list {
+                self.next_mid = self.next_mid.max(mail.mid + 1);
+            }
+            self.mails.insert(uid, list);
+        }
+        if m.get("has_tm_mails").and_then(DtoValue::as_bool) == Some(true) {
+            let list: Vec<MailMessage> = m
+                .get("tm_mails")
+                .and_then(DtoValue::as_array)
+                .map(|arr| arr.iter().filter_map(Self::mail_from_persist_dto).collect())
+                .unwrap_or_default();
+            for mail in &list {
+                self.next_mid = self.next_mid.max(mail.mid + 1);
+            }
+            self.tm_mails.insert(uid, list);
+        }
+        if let Some(att_map) = m.get("attachments").and_then(DtoValue::as_map) {
+            for (k, v) in att_map {
+                if let (Ok(mid), Some(arr)) = (k.parse::<u64>(), v.as_array()) {
+                    let entries: Vec<RewardEntry> = arr
+                        .iter()
+                        .filter_map(RewardEntry::from_triplet_dto)
+                        .collect();
+                    if !entries.is_empty() {
+                        self.mail_attachments.insert((uid, mid), entries);
+                    }
+                    self.next_mid = self.next_mid.max(mid + 1);
+                }
+            }
+        }
+        if let Some(arr) = m.get("drawn_mids").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u64> = arr.iter().filter_map(DtoValue::as_u64).collect();
+            if !set.is_empty() {
+                self.drawn_mids.insert(uid, set);
+            }
+        }
+        if m.get("has_rewards").and_then(DtoValue::as_bool) == Some(true) {
+            let list: Vec<RewardBundle> = m
+                .get("rewards")
+                .and_then(DtoValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Self::bundle_from_persist_dto)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for b in &list {
+                self.next_rid = self.next_rid.max(b.rid + 1);
+            }
+            self.rewards.insert(uid, list);
+        }
+        if m.get("has_tm_rewards").and_then(DtoValue::as_bool) == Some(true) {
+            let list: Vec<RewardBundle> = m
+                .get("tm_rewards")
+                .and_then(DtoValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Self::bundle_from_persist_dto)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for b in &list {
+                self.next_rid = self.next_rid.max(b.rid + 1);
+            }
+            self.tm_rewards.insert(uid, list);
+        }
+        if let Some(arr) = m.get("claimed_rids").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u64> = arr.iter().filter_map(DtoValue::as_u64).collect();
+            if !set.is_empty() {
+                self.claimed_rids.insert(uid, set);
+            }
+        }
+        if let Some(arr) = m.get("tm_claimed_rids").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u64> = arr.iter().filter_map(DtoValue::as_u64).collect();
+            if !set.is_empty() {
+                self.tm_claimed_rids.insert(uid, set);
+            }
+        }
+        if let Some(arr) = m.get("redeemed_codes").and_then(DtoValue::as_array) {
+            let set: BTreeSet<String> = arr
+                .iter()
+                .filter_map(DtoValue::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !set.is_empty() {
+                self.redeemed_codes.insert(uid, set);
+            }
+        }
     }
 }
 

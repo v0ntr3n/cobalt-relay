@@ -332,6 +332,12 @@ impl TownRoomManager {
         Ok((ret, broadcasts))
     }
 
+    pub fn is_in_royal_city(&self, uid: u64) -> bool {
+        self.player_loc
+            .get(&uid)
+            .is_some_and(|&(tid, _)| tid == 999)
+    }
+
     /// Returns lightweight shadow/NPC presence snapshot (`city.enterShadowInfo` / `tmCity.enterShadowInfo`).
     pub fn enter_shadow_info(&self, player: &PlayerState, town_id: u32) -> DtoValue {
         let cfg = TownMapConfig::preset(town_id);

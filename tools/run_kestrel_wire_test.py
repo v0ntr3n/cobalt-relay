@@ -173,8 +173,12 @@ def main() -> int:
         compile_cmd.extend([
             "-lz",
             "-lcrypto",
-            "-lpthread",
-            "-ldl",
+        ])
+        if sys.platform == "win32":
+            compile_cmd.extend(["-lws2_32", "-lcrypt32"])
+        else:
+            compile_cmd.extend(["-lpthread", "-ldl"])
+        compile_cmd.extend([
             "-o",
             str(out_bin),
         ])

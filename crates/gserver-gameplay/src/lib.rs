@@ -1186,7 +1186,7 @@ mod tests {
             assert_ne!(s1, 2001);
         }
 
-        // Copy stronghold monsters (`5002`, `5003`) retain monster default `(1001, 2001)`
+        // Copy stronghold monsters resolve authentic `monster.db` skills (`101502/101501`, `101202/101201`, etc.)
         let team2_monsters = copy_atk
             .response
             .ret
@@ -1198,9 +1198,13 @@ mod tests {
             .and_then(DtoValue::as_map)
             .expect("arrTeam2[0].arrHero");
         for m_dto in team2_monsters.values() {
+            let htid = m_dto.get("htid").and_then(DtoValue::as_u32).unwrap();
+            let (exp_n, exp_r) = gserver_data::resolve_unit_or_monster_battle_skills(htid);
             let arr_skill = m_dto.get("arrSkill").and_then(DtoValue::as_array).unwrap();
-            assert_eq!(arr_skill[0].as_array().unwrap()[0].as_u32(), Some(1001));
-            assert_eq!(arr_skill[1].as_array().unwrap()[0].as_u32(), Some(2001));
+            assert_eq!(arr_skill[0].as_array().unwrap()[0].as_u32(), Some(exp_n));
+            assert_eq!(arr_skill[1].as_array().unwrap()[0].as_u32(), Some(exp_r));
+            assert_ne!(exp_n, 1001);
+            assert_ne!(exp_r, 2001);
         }
 
         // Verify Copy AMF3 replay report preserves `appraisal == 50`

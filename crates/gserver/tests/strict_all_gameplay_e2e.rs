@@ -1911,7 +1911,10 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
                 assert_ne!(s1[0].as_i64(), Some(2001));
                 assert_ne!(s0[0].as_i64(), Some(1201));
             } else {
-                assert_eq!((s0[0].as_i64(), s1[0].as_i64()), (Some(1001), Some(2001)));
+                let (exp_n, exp_r) = gserver_data::resolve_unit_or_monster_battle_skills(htid as u32);
+                assert_eq!((s0[0].as_i64(), s1[0].as_i64()), (Some(i64::from(exp_n)), Some(i64::from(exp_r))));
+                assert_ne!(exp_n, 1001);
+                assert_ne!(exp_r, 2001);
             }
         }
     }
@@ -5588,7 +5591,7 @@ fn issue_10_and_issue_3_login_init_rpcs_db_ids_and_authentic_skills_e2e() {
     assert_eq!(rebate.as_str(), Some("activity_close"));
 
     let broch = client.call_rpc("brochureStrategy.getInfo", vec![], false).ret;
-    assert_eq!(broch.get_field("brochure_strategy_level").and_then(Value::as_i64), Some(0));
+    assert_eq!(broch.get_field("brochure_strategy_level").and_then(Value::as_i64), Some(1));
     assert!(broch.get_field("va_brochure_strategy").is_some());
     assert!(broch.get_field("va_get_brochure_strategy").is_some());
 
@@ -5689,7 +5692,7 @@ fn issue_10_and_issue_3_login_init_rpcs_db_ids_and_authentic_skills_e2e() {
                 assert_eq!((n_sid, r_sid), (6610102, 6610101));
                 saw_6101 = true;
             } else if u_htid == 283 {
-                assert_eq!((n_sid, r_sid), (1001, 2001));
+                assert_eq!((n_sid, r_sid), (gserver_data::FALLBACK_NORMAL_SKILL_ID, gserver_data::FALLBACK_RAGE_SKILL_ID));
                 saw_283 = true;
             }
         }
@@ -5698,4 +5701,460 @@ fn issue_10_and_issue_3_login_init_rpcs_db_ids_and_authentic_skills_e2e() {
 
     drop(client);
     server.shutdown();
+}
+
+#[test]
+fn m3_core_gameplay_hardening_all_rpcs_dual_socket_and_wal_restart_e2e() {
+    let tmp = TempDirGuard::new("m3_hardening");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start strict RunningServer");
+    let (http_addr, tcp_addr) = (server.http_addr, server.tcp_addr);
+
+    let (pid, hash, _) = strict_auth_guest(http_addr, "m3_player_alpha");
+    let mut client = StrictWireClient::connect(tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String("m3_alpha".into())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("M3HaoKiet".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let summary = client.call_rpc("user.getUserBeforLogin", vec![], false);
+    let uid = summary
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .expect("uid") as u64;
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // Task 1, 2, 3: Stat keys, authentic monster skills, & battleInfo.extraMonster
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.attack",
+                vec![Value::Int(1001), Value::Int(100_101)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("copy.pass", vec![Value::Int(1001), Value::Int(100_101)], false)
+            .err,
+        "ok"
+    );
+    let atk2 = client.call_rpc(
+        "copy.attack",
+        vec![Value::Int(1001), Value::Int(100_102)],
+        false,
+    );
+    assert_eq!(atk2.err, "ok");
+    let bi2 = atk2.ret.get_field("battleInfo").expect("battleInfo");
+    let extra2 = bi2.get_field("extraMonster").expect("extraMonster");
+    let em_92 = extra2.get_field("10010292").expect("extraMonster 10010292");
+    assert_eq!(em_92.get_field("normalSkill").and_then(Value::as_i64), Some(40302));
+    assert_eq!(em_92.get_field("rageSkill").and_then(Value::as_i64), Some(93));
+    for stat_key in [
+        "hpBase",
+        "meleeAtkBase",
+        "magicAtkBase",
+        "meleeDefBase",
+        "magicDefBase",
+        "generalAtkBase",
+        "speedBase",
+        "initRage",
+        "rageTop",
+        "finalDamage",
+        "hit",
+        "crit",
+    ] {
+        assert!(em_92.get_field(stat_key).is_some(), "missing PropertyKey {stat_key}");
+    }
+    assert!(em_92.get_field("1").is_none(), "numeric PropertyKey '1' must not be emitted");
+
+    // Task 4: Dynamic switchfunc.getSwitch + tmSwitchFunc.getSwitch + brochure_strategy_level=1
+    let sw_lv10 = client.call_rpc("switchfunc.getSwitch", vec![], false);
+    assert_eq!(sw_lv10.err, "ok");
+    let _ = client.call_rpc(
+        "chat.sendWorld",
+        vec![Value::Int(1), Value::String("/level 85".into())],
+        false,
+    );
+    let sw_lv85 = client.call_rpc("switchfunc.getSwitch", vec![], false);
+    assert_eq!(sw_lv85.err, "ok");
+    let Value::Array { dense: sw_arr, .. } = sw_lv85.ret else {
+        panic!("switchfunc.getSwitch must return dense array");
+    };
+    let sw_set: std::collections::BTreeSet<i64> =
+        sw_arr.iter().filter_map(Value::as_i64).collect();
+    assert!(sw_set.contains(&46), "NODE_46 (CopySweep, req Lv18) must unlock at Lv85");
+    assert!(sw_set.contains(&133), "NODE_133 (RoyalCity, req Lv80) must unlock at Lv85");
+
+    let tm_sw = client.call_rpc("tmSwitchFunc.getSwitch", vec![], false);
+    assert_eq!(tm_sw.err, "ok");
+
+    let broch = client.call_rpc("brochureStrategy.getInfo", vec![], false);
+    assert_eq!(
+        broch.ret.get_field("brochure_strategy_level").and_then(Value::as_i64),
+        Some(1)
+    );
+
+    // Task 5: RoyalCity actual bound TCP port + dual-socket login + barrage.sendBarrage
+    let host_res = client.call_rpc("imperialcity.getImperialCityHost", vec![], false);
+    assert_eq!(host_res.err, "ok");
+    assert_eq!(
+        host_res.ret.get_field("port").and_then(Value::as_i64),
+        Some(i64::from(tcp_addr.port()))
+    );
+    let mut rc_sock = StrictWireClient::connect(tcp_addr);
+    let rc_login = rc_sock.call_rpc(
+        "imperialcity.login",
+        vec![Value::String("game2900161".into()), Value::String(pid.clone())],
+        false,
+    );
+    assert_eq!(rc_login.err, "ok");
+    assert_eq!(rc_login.ret.get_field("ret").and_then(Value::as_str), Some("ok"));
+    assert_eq!(
+        rc_sock
+            .call_rpc("imperialcity.enter", vec![Value::Int(100), Value::Int(100)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        rc_sock
+            .call_rpc("barrage.set", vec![Value::Bool(true), Value::Int(1)], false)
+            .ret,
+        Value::Bool(true)
+    );
+    let b_send = rc_sock.call_rpc(
+        "barrage.sendBarrage",
+        vec![Value::Int(1), Value::String("Hello M3 Barrage".into())],
+        false,
+    );
+    assert_eq!(b_send.err, "ok");
+    assert_eq!(b_send.ret, Value::Bool(true));
+    assert!(
+        rc_sock
+            .drain_pushes()
+            .iter()
+            .any(|p| p.callback_name.as_deref() == Some("re.barrage.sendmessage")),
+        "barrage.sendBarrage must push re.barrage.sendmessage"
+    );
+    assert_eq!(
+        rc_sock
+            .call_rpc("barrage.leaveRoom", vec![], false)
+            .ret,
+        Value::Bool(true)
+    );
+    drop(rc_sock);
+    // Primary socket must still remain alive and responsive after RoyalCity socket disconnects!
+    assert_eq!(client.call_rpc("user.getUser", vec![], false).err, "ok");
+
+    // Task 6: arena.quickChallenge +1 fix (`[my_pos, target_pos, target_uid, bPassFight]`)
+    let ent_before = client.call_rpc("arena.enterArena", vec![], false);
+    assert_eq!(ent_before.err, "ok");
+    let my_pos = ent_before.ret.get_field("position").and_then(Value::as_i64).unwrap_or(16);
+    let atk_before = ent_before.ret.get_field("attack_num").and_then(Value::as_i64).unwrap_or(0);
+    let qc = client.call_rpc(
+        "arena.quickChallenge",
+        vec![
+            Value::Int(my_pos as i32),
+            Value::Int(15),
+            Value::Int(15),
+            Value::Bool(true),
+        ],
+        false,
+    );
+    assert_eq!(qc.err, "ok");
+    let ent_after_qc = client.call_rpc("arena.enterArena", vec![], false);
+    assert_eq!(
+        ent_after_qc.ret.get_field("attack_num").and_then(Value::as_i64),
+        Some(atk_before + 1),
+        "arena.quickChallenge must increment attack_num by exactly 1, never +5"
+    );
+
+    // Task 7: Mutate Arena, Mail, Reward, Shop, Online, DailyTask before cold restart
+    assert_eq!(
+        client
+            .call_rpc("arena.challenge", vec![Value::Int(my_pos as i32), Value::Int(15)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("arena.fetchChallengeNumReward", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    let mail_send = client.call_rpc(
+        "mail.sendMail",
+        vec![
+            Value::Int(uid as i32),
+            Value::String("M3WAL".into()),
+            Value::String("Persisted body".into()),
+        ],
+        false,
+    );
+    assert_eq!(mail_send.err, "ok");
+    let sent_mid = mail_send.ret.get_field("mid").and_then(Value::as_i64).unwrap();
+    assert_eq!(
+        client
+            .call_rpc("reward.giftByCode", vec![Value::String("GSERVERVIP888".into())], false)
+            .err,
+        "ok"
+    );
+    let sh_info = client.call_rpc("shop.getInfo", vec![Value::Int(1)], false);
+    let sh_gk = sh_info
+        .ret
+        .get_field("goods_key")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .to_string();
+    assert_eq!(
+        client
+            .call_rpc(
+                "shop.buy",
+                vec![Value::Int(1), Value::String(sh_gk), Value::Int(1), Value::Int(101), Value::Int(1)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let _ = client.call_rpc(
+        "chat.sendWorld",
+        vec![Value::Int(1), Value::String("/copper 100000".into())],
+        false,
+    );
+    assert_eq!(
+        client.call_rpc("dailytask.receiveTask", vec![Value::Int(1)], false).err,
+        "ok"
+    );
+
+    // Task 8: TimeMachine + Evaluate + Forge + Exchange + Arena extra + Activities + OnlineFestival
+    let tm_ent = client.call_rpc("tmUser.enter", vec![], false);
+    assert_eq!(tm_ent.err, "ok");
+    assert_eq!(tm_ent.ret.get_field("ret").and_then(Value::as_str), Some("ok"));
+    assert!(tm_ent.ret.get_field("level").is_some());
+    assert_eq!(client.call_rpc("tmTimeMachine.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("timeMachineCopy.getStronghRecord", vec![Value::Int(1001), Value::Int(100101)], false).err, "ok");
+    assert_eq!(client.call_rpc("timeMachineArena.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("timeMachineArena.enter", vec![], false).ret.as_str(), Some("ok"));
+    assert_eq!(client.call_rpc("timeMachineTreasureBox.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("tmProgress.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("tmHeroTitle.getAllHeroTitle", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("tmPlayerTitle.getAllPlayerTitle", vec![], false).err, "ok");
+
+    assert_eq!(client.call_rpc("onlineFestival.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("onlineFestival.receive", vec![Value::Int(1)], false).err, "ok");
+    assert_eq!(client.call_rpc("onlineFestivalReset.getInfo", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("onlineFestivalReset.receive", vec![Value::Int(1)], false).err, "ok");
+
+    let ev_id = client
+        .call_rpc(
+            "evaluate.doEvaluate",
+            vec![Value::Int(201), Value::String("Triệu Vân quá mạnh".into())],
+            false,
+        )
+        .ret
+        .as_i64()
+        .expect("eval id");
+    assert_eq!(
+        client.call_rpc("evaluate.praise", vec![Value::Int(ev_id as i32)], false).ret.as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client.call_rpc("evaluate.negative", vec![Value::Int(ev_id as i32)], false).ret.as_str(),
+        Some("ok")
+    );
+    let ev_list = client.call_rpc("evaluate.getHeroEvaluate", vec![Value::Int(201)], false);
+    assert_eq!(ev_list.err, "ok");
+    assert!(ev_list.ret.get_field("hotEvaluate").is_some());
+
+    // Forge & Exchange (`armWashCancel`, `armWashTransfer`, `upgradeRune`, Pet, GodAnimal, `exchangeAwake`, `composeHeroLegend`, `quickComposeYanWuSoul`)
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 100001 1".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 100002 1".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 400001 1".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 600001 1".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 3700001 30".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/item 4100001 3".into())], false)
+            .err,
+        "ok"
+    );
+    let bag_now = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let (_arm1_gid, arm1_raw) = find_bag_entry_by_tid(&bag_now, "arm", 100_001).expect("arm1");
+    let (_arm2_gid, arm2_raw) = find_bag_entry_by_tid(&bag_now, "arm", 100_002).expect("arm2");
+    let (_pet1_gid, pet1_raw) = find_bag_entry_by_tid(&bag_now, "pet", 400_001).expect("pet1");
+    let (_ga1_gid, ga1_raw) = find_bag_entry_by_tid(&bag_now, "god_animal", 600_001).expect("ga1");
+    let arm1_id = arm1_raw as i32;
+    let arm2_id = arm2_raw as i32;
+    let pet1_id = pet1_raw as i32;
+    let ga1_id = ga1_raw as i32;
+
+    assert_eq!(client.call_rpc("forge.armWashRefresh", vec![Value::Int(arm1_id)], false).err, "ok");
+    assert_eq!(client.call_rpc("forge.armWashCancel", vec![Value::Int(arm1_id)], false).ret.as_str(), Some("ok"));
+    assert_eq!(client.call_rpc("forge.armWashRefresh", vec![Value::Int(arm1_id)], false).err, "ok");
+    assert_eq!(client.call_rpc("forge.armWashApply", vec![Value::Int(arm1_id)], false).err, "ok");
+    assert_eq!(client.call_rpc("forge.armWashTransfer", vec![Value::Int(arm1_id), Value::Int(arm2_id)], false).ret.as_str(), Some("ok"));
+    assert_eq!(client.call_rpc("forge.upgradeRune", vec![Value::Int(arm1_id)], false).ret.as_str(), Some("ok"));
+    assert!(client.call_rpc("forge.reinforcePet", vec![Value::Int(pet1_id), Value::Int(1)], false).ret.get_field("newlv").is_some());
+    assert!(client.call_rpc("forge.upgradePet", vec![Value::Int(pet1_id)], false).ret.as_i64().is_some());
+    assert_eq!(client.call_rpc("forge.breakPet", vec![Value::Int(pet1_id)], false).ret.as_str(), Some("ok"));
+    assert!(client.call_rpc("forge.reinforceGodAnimal", vec![Value::Int(ga1_id), Value::Int(1)], false).ret.get_field("newlv").is_some());
+    assert!(client.call_rpc("forge.upgradeGodAnimal", vec![Value::Int(ga1_id), Value::Int(1)], false).ret.get_field("newlv").is_some());
+    assert_eq!(client.call_rpc("forge.upgradeStarGodAnimal", vec![Value::Int(ga1_id)], false).ret.as_str(), Some("ok"));
+
+    assert_eq!(client.call_rpc("exchange.composeHeroLegend", vec![Value::Int(3_700_001), Value::Int(1)], false).err, "ok");
+    assert_eq!(client.call_rpc("exchange.quickComposeYanWuSoul", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("exchange.exchangeAwake", vec![Value::Int(300_001)], false).err, "ok");
+
+    assert_eq!(client.call_rpc("arena.refreshPlayerList", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("arena.clearFightCd", vec![], false).err, "ok");
+    assert_eq!(client.call_rpc("arena.buyAddedChallenge", vec![Value::Int(1)], false).err, "ok");
+    assert_eq!(client.call_rpc("arena.sendRankReward", vec![], false).err, "ok");
+
+    for act_rpc in [
+        "activityLimit.getInfo",
+        "activityRechargeDouble.getInfo",
+        "activityRechargeGift.getInfo",
+        "activityDailyFundDraw.getInfo",
+        "activity9Years.getInfo",
+        "activityHeroesTreasure.getInfo",
+        "activityPowerWheel.getInfo",
+        "activitySecretEdict.getInfo",
+        "activityActiveTaskShop.getInfo",
+    ] {
+        let r = client.call_rpc(act_rpc, vec![], false);
+        assert_eq!(r.err, "ok", "{act_rpc} failed");
+    }
+
+    drop(client);
+    server.shutdown();
+
+    // Cold WAL Restart: Verify Arena, Mail, Reward, Shop, DailyTask all survived!
+    let server2 = RunningServer::start(cfg).expect("cold restart server");
+    let (_, hash2, _) = strict_auth_guest(server2.http_addr, "m3_player_alpha");
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid)),
+                    ("qid", Value::String("m3_alpha".into())),
+                    ("hash", Value::String(hash2)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    let post_arena = client2.call_rpc("arena.enterArena", vec![], false).ret;
+    assert_eq!(post_arena.get_field("position").and_then(Value::as_i64), Some(15), "Arena pos must survive cold restart");
+    assert_eq!(
+        client2
+            .call_rpc("arena.fetchChallengeNumReward", vec![Value::Int(1)], false)
+            .err,
+        "already_claimed",
+        "Arena claimed_num_rewards must survive cold restart"
+    );
+
+    let post_mails = client2.call_rpc("mail.getMailBoxList", vec![], false).ret;
+    let Value::Array { dense: mail_arr, .. } = post_mails else {
+        panic!("mail list must be array");
+    };
+    assert!(
+        mail_arr.iter().any(|m| m.get_field("mid").and_then(Value::as_i64) == Some(sent_mid)),
+        "sent mail must survive cold restart"
+    );
+
+    assert_eq!(
+        client2
+            .call_rpc("reward.giftByCode", vec![Value::String("GSERVERVIP888".into())], false)
+            .err,
+        "already_redeemed",
+        "redeemed gift code must survive cold restart"
+    );
+
+    let post_shop = client2.call_rpc("shop.getInfo", vec![Value::Int(1)], false).ret;
+    let bought_persisted = post_shop
+        .get_field("goods_list")
+        .and_then(|gl| gl.get_field("1"))
+        .and_then(|o| o.get_field("num"))
+        .and_then(Value::as_i64);
+    assert_eq!(bought_persisted, Some(1), "shop bought count must survive cold restart");
+
+    assert_eq!(
+        client2.call_rpc("dailytask.receiveTask", vec![Value::Int(1)], false).err,
+        "task_already_claimed",
+        "daily task claimed status must survive cold restart"
+    );
+    assert_eq!(
+        client2.call_rpc("onlineFestival.receive", vec![Value::Int(1)], false).err,
+        "invalid_parameter:already_claimed",
+        "onlineFestival claimed tier must survive cold restart"
+    );
+
+    drop(client2);
+    server2.shutdown();
 }

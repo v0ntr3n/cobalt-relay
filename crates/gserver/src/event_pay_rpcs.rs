@@ -4474,7 +4474,7 @@ pub fn try_handle_event_or_pay_rpc(
             }))
         }
 
-        "activityActiveTaskShop.getShopInfo" => {
+        "activityActiveTaskShop.getShopInfo" | "activityActiveTaskShop.getInfo" => {
             let Some(profile) = store.get_player(uid) else {
                 return Some(Err("player_missing".into()));
             };
@@ -5143,6 +5143,312 @@ pub fn try_handle_event_or_pay_rpc(
                 caller_pushes: pushes,
                 peer_pushes: Vec::new(),
                 refresh_roles_pid: Some(pid),
+            }))
+        }
+
+        "onlineFestival.getInfo" | "onlineFestivalReset.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let key = if m.starts_with("onlineFestivalReset") {
+                "online_festival_reset"
+            } else {
+                "online_festival"
+            };
+            let st = get_sub_obj(profile, key);
+            let recv_obj = obj_nested(&st, "received");
+            let recv_arr: Vec<Value> = recv_obj
+                .iter()
+                .filter_map(|(k, v)| {
+                    if v.as_bool() == Some(true) {
+                        k.parse::<i32>().ok().map(Value::Int)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("online_time", u64_to_amf3(profile.online_accum_time)),
+                    ("received", Value::dense_array(recv_arr)),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "onlineFestival.receive" | "onlineFestivalReset.receive" => {
+            let tier_id = arg_i64(req, 0).unwrap_or(1).max(1) as u32;
+            let key = if m.starts_with("onlineFestivalReset") {
+                "online_festival_reset"
+            } else {
+                "online_festival"
+            };
+            let mut delta = BagDelta::new();
+            let res = store.mutate_player(uid, now_ts, |p| {
+                let mut st = get_sub_obj(p, key);
+                let mut recv = obj_nested(&st, "received");
+                let k = tier_id.to_string();
+                if recv.get(&k).and_then(PlayerJson::as_bool) == Some(true) {
+                    return Err(PlayerError::InvalidParameter("already_claimed".into()));
+                }
+                recv.insert(k, PlayerJson::Bool(true));
+                st.insert("received".into(), PlayerJson::Object(recv));
+                set_sub_obj(p, key, st);
+                let (d, _) = grant_triplets(
+                    p,
+                    &[(1, 0, 50_000), (2, 0, 50), (4, 17_002, 2)],
+                    now_ts,
+                )?;
+                delta.merge(d);
+                Ok(())
+            });
+            if let Err(e) = res {
+                return Some(Err(map_player_err(e)));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let updated = store.get_player(uid).expect("exists");
+            let mut pushes = Vec::new();
+            if let Some(bp) = build_bag_delta_env(&delta, is_tm, now_i64) {
+                pushes.push(bp);
+            }
+            pushes.push(build_user_update_env(updated, is_tm, now_i64));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("ret", Value::String("ok".into())),
+                    ("id", Value::Int(tier_id as i32)),
+                ]),
+                caller_pushes: pushes,
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityLimit.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_limit");
+            let recv = player_json_to_amf3(&PlayerJson::Object(obj_nested(&st, "received")));
+            let prog = player_json_to_amf3(&PlayerJson::Object(obj_nested(&st, "progress")));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("ret", Value::String("ok".into())),
+                    ("received", recv),
+                    ("progress", prog),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityRechargeDouble.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_recharge_double");
+            let recv = player_json_to_amf3(&PlayerJson::Object(obj_nested(&st, "received")));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("ret", Value::String("ok".into())),
+                    (
+                        "recharge_num",
+                        u64_to_amf3(profile.gold_recharge_accum_all / 10),
+                    ),
+                    ("received", recv),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityRechargeGift.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_recharge_gift");
+            let recv = player_json_to_amf3(&PlayerJson::Object(obj_nested(&st, "received")));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("ret", Value::String("ok".into())),
+                    (
+                        "recharge_num",
+                        u64_to_amf3(profile.gold_recharge_accum_all / 10),
+                    ),
+                    ("received", recv),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityDailyFundDraw.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_daily_fund_draw");
+            let ticket_num = obj_u64(&st, "lottery_ticket_num", 0) as i32;
+            let cur_round = obj_u64(&st, "cur_round", 1).max(1) as i32;
+            let cur_floor = obj_u64(&st, "cur_floor", 1).max(1) as i32;
+            let total_num = obj_u64(&st, "lottery_total_num", 0) as i32;
+            let reward_list =
+                player_json_to_amf3(&PlayerJson::Object(obj_nested(&st, "reward_list")));
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("lottery_ticket_num", Value::Int(ticket_num)),
+                    ("cur_round", Value::Int(cur_round)),
+                    ("cur_floor", Value::Int(cur_floor)),
+                    ("lottery_total_num", Value::Int(total_num)),
+                    ("reward_list", reward_list),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activity9Years.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_nine_years");
+            let act_day = obj_u64(&st, "act_day", 1).max(1) as i32;
+            let login_dto = Value::map([
+                ("act_day", Value::Int(act_day)),
+                ("high_status", Value::Int(obj_u64(&st, "login_high", 0) as i32)),
+                ("rare_status", Value::Int(obj_u64(&st, "login_rare", 0) as i32)),
+                ("login_info", Value::empty_array()),
+                ("all_status", Value::Int(obj_u64(&st, "login_all", 0) as i32)),
+            ]);
+            let edict_dto = Value::map([
+                ("edict_score", Value::Int(obj_u64(&st, "edict_score", 0) as i32)),
+                ("edict_info", Value::empty_array()),
+                ("box_open_num", Value::Int(0)),
+                ("high_status", Value::Int(0)),
+                ("rare_status", Value::Int(0)),
+                ("all_status", Value::Int(0)),
+            ]);
+            let total_rec_dto = Value::map([
+                (
+                    "total_recharge_num",
+                    u64_to_amf3(profile.gold_recharge_accum_all / 10),
+                ),
+                ("recharge_reward", Value::empty_array()),
+            ]);
+            let lucky_dto = Value::map([
+                ("lucky_ticket", Value::Int(0)),
+                ("lucky_item", Value::Int(0)),
+                ("lucky_score", Value::Int(0)),
+                ("lucky_score_reward", Value::empty_array()),
+            ]);
+            let cake_dto = Value::map([
+                ("personal_score", Value::Int(0)),
+                ("cross_guild_score", Value::Int(0)),
+                ("target_reward", Value::empty_array()),
+                ("cake_exchange_info", Value::empty_array()),
+            ]);
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("login", login_dto),
+                    ("memory", Value::empty_array()),
+                    ("edict", edict_dto),
+                    ("task", Value::empty_array()),
+                    ("total_recharge", total_rec_dto),
+                    ("lucky", lucky_dto),
+                    ("cake", cake_dto),
+                    ("exchange", Value::empty_array()),
+                    ("gift_info", Value::empty_array()),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityHeroesTreasure.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_heroes_treasure");
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("buy_num", Value::Int(obj_u64(&st, "buy_num", 0) as i32)),
+                    ("layer_id", Value::Int(obj_u64(&st, "layer_id", 1).max(1) as i32)),
+                    (
+                        "ultimate_prize_idx",
+                        Value::Int(obj_u64(&st, "ultimate_prize_idx", 0) as i32),
+                    ),
+                    ("prize_info", Value::empty_array()),
+                    (
+                        "golds_num",
+                        u64_to_amf3(profile.gold_recharge_accum_all),
+                    ),
+                    ("recharge", Value::empty_array()),
+                    ("task", Value::empty_array()),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activityPowerWheel.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_power_wheel");
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    (
+                        "integral_total",
+                        Value::Int(obj_u64(&st, "integral_total", 0) as i32),
+                    ),
+                    (
+                        "integral_today",
+                        Value::Int(obj_u64(&st, "integral_today", 0) as i32),
+                    ),
+                    ("va_box", Value::empty_array()),
+                    (
+                        "va_free_num",
+                        Value::map([("1", Value::Int(1)), ("2", Value::Int(1))]),
+                    ),
+                    (
+                        "va_num",
+                        Value::map([("1", Value::Int(0)), ("2", Value::Int(0))]),
+                    ),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "activitySecretEdict.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".into()));
+            };
+            let st = get_sub_obj(profile, "act_secret_edict");
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("score", Value::Int(obj_u64(&st, "score", 0) as i32)),
+                    ("act_day", Value::Int(obj_u64(&st, "act_day", 1).max(1) as i32)),
+                    ("edict_info", Value::empty_array()),
+                    ("sign_info", Value::empty_array()),
+                    ("task_info", Value::empty_array()),
+                    ("gift_info", Value::empty_array()),
+                    ("gift_recv_reward", Value::empty_array()),
+                    (
+                        "gift_buy_count",
+                        Value::Int(obj_u64(&st, "gift_buy_count", 0) as i32),
+                    ),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
             }))
         }
 

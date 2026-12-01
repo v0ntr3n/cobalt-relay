@@ -57,6 +57,7 @@ pub struct GameplayEngine {
     pub daily_task: DailyTaskEngine,
     pub achievements: AchievementEngine,
     pub eat_chicken: EatChickenService,
+    pub bound_tcp_port: u16,
 }
 
 impl Default for GameplayEngine {
@@ -190,6 +191,13 @@ impl GameplayEngine {
             daily_task: DailyTaskEngine::default(),
             achievements: AchievementEngine::default(),
             eat_chicken: EatChickenService::default(),
+            bound_tcp_port: 9001,
+        }
+    }
+
+    pub fn set_bound_tcp_port(&mut self, port: u16) {
+        if port > 0 {
+            self.bound_tcp_port = port;
         }
     }
 
@@ -272,7 +280,7 @@ impl GameplayEngine {
                 }
                 rpc::IMPERIALCITY_HOST | "imperialcity.getEnterInfo" => Ok(TownRoomManager::imperial_city_host_dto(
                     "127.0.0.1",
-                    9001,
+                    self.bound_tcp_port,
                     &req.token,
                 )),
                 rpc::IMPERIALCITY_LOGIN => Ok(TownRoomManager::imperial_city_login_dto(
@@ -745,9 +753,7 @@ impl GameplayEngine {
                 "weekendShop.getInfo" | "weekGift.getInfo" | "activityWeekGift.getInfo" => {
                     Ok(self.activity_shop.get_info(uid, "weekend"))
                 }
-                "scoreShop.getInfo"
-                | "activityActiveTaskShop.getInfo"
-                | "activityAnniversary6Shop.getInfo" => {
+                "scoreShop.getInfo" | "activityAnniversary6Shop.getInfo" => {
                     Ok(self.activity_shop.get_info(uid, "score"))
                 }
                 "limitShop.buy"
@@ -1608,10 +1614,32 @@ impl GameplayEngine {
                         ret
                     })
                 }
-                rpc::ARENA_QUICK_CHALLENGE
-                | rpc::ARENA_SWEEP
-                | "tmArena.quickChallenge"
-                | "tmArena.sweep" => {
+                rpc::ARENA_QUICK_CHALLENGE | "tmArena.quickChallenge" => {
+                    let my_pos = self.arena.ensure_registered(&self.players[&uid]);
+                    let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    // `ArenaProxy.lua:198` passes `[my_pos, target_pos, target_uid, bPassFight]`
+                    // (a single quick challenge, NEVER a multi-sweep using `target_uid` as count!).
+                    let (target_pos, count) =
+                        if req.args.len() >= 3 || (a0 == my_pos && req.args.len() == 2) {
+                            let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                            (tp, 1u32)
+                        } else if req.args.len() == 2 {
+                            let cnt = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1).max(1);
+                            (a0, cnt)
+                        } else {
+                            (a0, 1u32)
+                        };
+                    let player = self.players.get_mut(&uid).unwrap();
+                    let out = self.arena.sweep(player, target_pos, count, now_ts);
+                    if out.is_ok() {
+                        self.daily_task.record_progress(uid, 3, count, 1);
+                    }
+                    out.map(|(ret, pushes)| {
+                        client_pushes.extend(pushes);
+                        ret
+                    })
+                }
+                rpc::ARENA_SWEEP | "tmArena.sweep" => {
                     let my_pos = self.arena.ensure_registered(&self.players[&uid]);
                     let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let (target_pos, count) = if a0 == my_pos && req.args.len() >= 2 {
@@ -1634,8 +1662,10 @@ impl GameplayEngine {
                 }
                 rpc::ARENA_BUY_TIMES
                 | "arena.buyAtkNum"
+                | "arena.buyAddedChallenge"
                 | "tmArena.buyChallengeTimes"
-                | "tmArena.buyAtkNum" => {
+                | "tmArena.buyAtkNum"
+                | "tmArena.buyAddedChallenge" => {
                     let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.arena
@@ -1647,8 +1677,10 @@ impl GameplayEngine {
                 }
                 rpc::ARENA_FETCH_REWARD
                 | "arena.receiveRankReward"
+                | "arena.sendRankReward"
                 | "tmArena.fetchReward"
-                | "tmArena.receiveRankReward" => {
+                | "tmArena.receiveRankReward"
+                | "tmArena.sendRankReward" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.arena
                         .receive_rank_reward(player, now_ts)
@@ -1657,6 +1689,13 @@ impl GameplayEngine {
                             ret
                         })
                 }
+                "arena.refreshPlayerList" | "tmArena.refreshPlayerList" => {
+                    Ok(self.arena.refresh_player_list(&self.players[&uid]))
+                }
+                "arena.clearFightCd" | "tmArena.clearFightCd" => Ok(DtoValue::map([
+                    ("ret", DtoValue::from("ok")),
+                    ("my_fightCD", DtoValue::from(0u32)),
+                ])),
                 rpc::ARENA_FETCH_NUM_REWARD | "tmArena.fetchChallengeNumReward" => {
                     let reward_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
@@ -1667,12 +1706,18 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "timeMachineArena.getArenaInfo"
+                "timeMachineArena.getInfo"
+                | "timeMachineArena.getArenaInfo"
                 | "timeMachineArena.getBaseData"
                 | "timeMachineArena.enterArena"
+                | "tmArena.getInfo"
                 | "tmArena.getArenaInfo"
                 | "tmArena.getBaseData"
                 | "tmArena.enterArena" => Ok(self.arena.tm_get_info(&self.players[&uid])),
+                "timeMachineArena.enter" | "tmArena.enter" => {
+                    let _ = self.arena.ensure_registered(&self.players[&uid]);
+                    Ok(DtoValue::from("ok"))
+                }
                 "timeMachineArena.challenge" | "tmArena.challenge" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.arena.tm_challenge(player, &mut self.copy, now_ts);

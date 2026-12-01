@@ -1,15 +1,19 @@
 //! Thread-safe `ServerWorld` coordinating `MapiService` (HTTP SDK), `PlayerStore` (WAL + atomic JSON),
 //! `GameplayEngine` (towns, chat/GM, gacha, shop, mail/rewards, PvE copy, arena), and live TCP peer pushes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gserver_data::{protagonist_by_utid, GameDataStore};
+use gserver_data::{
+    protagonist_by_utid, GameDataStore, FUNCTION_NODE_RULES, TM_FUNCTION_NODE_RULES,
+};
 use gserver_gameplay::engine::GameplayEngine;
 use gserver_gameplay::mail::RewardEntry;
+use gserver_gameplay::town::TownRoomManager;
 use gserver_http::{MapiService, RoleSummary};
 use gserver_player::{
     is_valid_battle_grid_cell, JsonValue as PlayerJson, PlayerProfile, PlayerStore,
@@ -20,7 +24,8 @@ use gserver_rpc_catalog::bootstrap::{
 };
 
 use crate::bridge::{
-    catalog_amf3_to_protocol, dto_to_amf3, dto_to_player_json, export_raffle_state_to_profile,
+    catalog_amf3_to_protocol, dto_to_amf3, dto_to_player_json, export_gameplay_engines_to_profile,
+    export_raffle_state_to_profile, import_gameplay_engines_from_profile,
     import_raffle_state_from_profile, player_json_to_amf3, player_json_to_dto,
     profile_to_gameplay_state_with_store, sync_gameplay_back_to_profile, to_gameplay_request,
     u64_to_amf3,
@@ -38,6 +43,19 @@ pub struct ConnectionSession {
     pub logged_in_uid: Option<u64>,
     pub session_token: String,
     pub is_tm: bool,
+    pub is_royal_city: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HeroEvalEntry {
+    eid: u32,
+    sender_uid: u64,
+    sender_uname: String,
+    sender_utid: u32,
+    message: String,
+    praise: u32,
+    negative: u32,
+    praised_uids: BTreeSet<u64>,
 }
 
 /// Output envelopes produced by handling one client `RpcRequest`.
@@ -51,8 +69,10 @@ pub struct HandledRpc {
 struct WorldInner {
     store: PlayerStore,
     gameplay: GameplayEngine,
-    peers: HashMap<u64, Arc<Mutex<TcpStream>>>,
+    peers: HashMap<u64, Vec<Arc<Mutex<TcpStream>>>>,
     token_seq: u64,
+    evaluates: BTreeMap<u32, Vec<HeroEvalEntry>>,
+    eval_seq: u32,
 }
 
 /// Shared dual-protocol server state bridged across the HTTP MAPI listener and TCP Game Server.
@@ -62,6 +82,7 @@ pub struct ServerWorld {
     data_store: GameDataStore,
     bxh_snapshot: BxhSnapshot,
     tx_encoder: ServerTxEncoder,
+    bound_tcp_port: AtomicU16,
     inner: Mutex<WorldInner>,
 }
 
@@ -112,11 +133,14 @@ impl ServerWorld {
             data_store,
             bxh_snapshot,
             tx_encoder: ServerTxEncoder::new(),
+            bound_tcp_port: AtomicU16::new(9001),
             inner: Mutex::new(WorldInner {
                 store,
                 gameplay,
                 peers: HashMap::new(),
                 token_seq: 1000,
+                evaluates: BTreeMap::new(),
+                eval_seq: 0,
             }),
         }))
     }
@@ -161,15 +185,33 @@ impl ServerWorld {
         self.inner.lock().map(|g| g.peers.len()).unwrap_or(0)
     }
 
-    /// Registers a live TCP writer for `uid` so peer broadcasts reach this client immediately.
-    pub fn bind_peer_stream(&self, uid: u64, writer: Arc<Mutex<TcpStream>>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.peers.insert(uid, writer);
+    /// Records the actual bound TCP port on both `ServerWorld` and `GameplayEngine` so
+    /// `imperialcity.getImperialCityHost` / `getEnterInfo` never return stale hardcoded `9001`.
+    pub fn set_tcp_port(&self, port: u16) {
+        if port > 0 {
+            self.bound_tcp_port.store(port, Ordering::Relaxed);
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.gameplay.set_bound_tcp_port(port);
+            }
         }
     }
 
-    /// Removes a disconnected client from `peers` (only if `writer` still matches the active stream)
-    /// and broadcasts `town.delPlayer` if in a town room.
+    pub fn tcp_port(&self) -> u16 {
+        self.bound_tcp_port.load(Ordering::Relaxed)
+    }
+
+    /// Registers a live TCP writer for `uid` (preserving dual sockets e.g. Main + RoyalCity).
+    pub fn bind_peer_stream(&self, uid: u64, writer: Arc<Mutex<TcpStream>>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let list = guard.peers.entry(uid).or_default();
+            if !list.iter().any(|existing| Arc::ptr_eq(existing, &writer)) {
+                list.push(writer);
+            }
+        }
+    }
+
+    /// Removes only the disconnected writer from `peers`, leaving other active sockets (such as
+    /// the main socket when a `RoyalCity` secondary socket closes) connected cleanly.
     pub fn on_disconnect(
         &self,
         session: &ConnectionSession,
@@ -183,20 +225,37 @@ impl ServerWorld {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            if !guard.peers.get(&uid).is_some_and(|cur| Arc::ptr_eq(cur, writer)) {
+            let mut removed = false;
+            let mut remaining = 0usize;
+            if let Some(list) = guard.peers.get_mut(&uid) {
+                let before = list.len();
+                list.retain(|cur| !Arc::ptr_eq(cur, writer));
+                removed = list.len() != before;
+                remaining = list.len();
+                if list.is_empty() {
+                    guard.peers.remove(&uid);
+                }
+            }
+            if !removed {
                 return;
             }
-            guard.peers.remove(&uid);
+            let should_leave_town = remaining == 0
+                || (session.is_royal_city && guard.gameplay.town.is_in_royal_city(uid));
+            if !should_leave_town {
+                return;
+            }
             let (_, bcasts) = guard.gameplay.town.leave_town(uid, now_ts);
-            bcasts
-                .into_iter()
-                .filter_map(|(target_uid, pkt)| {
-                    let stream = guard.peers.get(&target_uid)?.clone();
+            let mut out = Vec::new();
+            for (target_uid, pkt) in bcasts {
+                if let Some(streams) = guard.peers.get(&target_uid) {
                     let env = S2cEnvelope::push(pkt.callback_name, dto_to_amf3(&pkt.ret, true))
                         .with_time(pkt.time as i64);
-                    Some((stream, env))
-                })
-                .collect()
+                    for s in streams {
+                        out.push((s.clone(), env.clone()));
+                    }
+                }
+            }
+            out
         };
 
         for (stream_arc, env) in deliveries {
@@ -230,13 +289,15 @@ impl ServerWorld {
             let Ok(guard) = self.inner.lock() else {
                 return;
             };
-            peer_envelopes
-                .into_iter()
-                .filter_map(|(target_uid, env)| {
-                    let s = guard.peers.get(&target_uid)?.clone();
-                    Some((s, env))
-                })
-                .collect()
+            let mut out = Vec::new();
+            for (target_uid, env) in peer_envelopes {
+                if let Some(streams) = guard.peers.get(&target_uid) {
+                    for s in streams {
+                        out.push((s.clone(), env.clone()));
+                    }
+                }
+            }
+            out
         };
         for (stream_arc, env) in targets {
             let _ = self.write_envelope(&stream_arc, &env);
@@ -420,6 +481,24 @@ impl ServerWorld {
                             ],
                             now_ts,
                         );
+                        let WorldInner {
+                            ref mut store,
+                            ref gameplay,
+                            ..
+                        } = *guard;
+                        let copy_prog =
+                            dto_to_player_json(&gameplay.copy.export_player_progress(uid));
+                        let raffle_opt = gameplay.raffle.export_state(uid);
+                        let _ = store.mutate_player(uid, now_ts, |prof| {
+                            if let PlayerJson::Object(cp_map) = copy_prog {
+                                prof.copy_progress = cp_map;
+                            }
+                            if let Some(ref rst) = raffle_opt {
+                                export_raffle_state_to_profile(rst, prof);
+                            }
+                            export_gameplay_engines_to_profile(gameplay, uid, prof);
+                            Ok(())
+                        });
                         self.refresh_mapi_roles(&guard.store, &pid);
                         return Self::ok_reply(
                             req,
@@ -467,13 +546,14 @@ impl ServerWorld {
                                     }
                                     if !prof.copy_progress.is_empty() {
                                         let cp_dto = player_json_to_dto(&PlayerJson::Object(
-                                            prof.copy_progress,
+                                            prof.copy_progress.clone(),
                                         ));
                                         guard
                                             .gameplay
                                             .copy
                                             .import_player_progress(resolved_uid, &cp_dto);
                                     }
+                                    import_gameplay_engines_from_profile(&mut guard.gameplay, &prof);
                                 }
                             }
                         }
@@ -483,6 +563,106 @@ impl ServerWorld {
                         return Self::ok_reply(req, session, Value::String("fail".into()), now_i64);
                     }
                 }
+            }
+
+            "imperialcity.login" | "tmImperialcity.login" => {
+                let server_id_str = req
+                    .args
+                    .first()
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| self.config.starter.default_group_id.clone());
+                let group_id = server_id_str
+                    .strip_prefix("game")
+                    .unwrap_or(&server_id_str);
+                let pid_arg = req
+                    .args
+                    .get(1)
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                let uid_arg = req.args.get(1).and_then(Value::as_i64).unwrap_or(0) as u64;
+
+                let matched = if let Some(cur_uid) = session.logged_in_uid {
+                    guard.store.get_player(cur_uid).cloned()
+                } else {
+                    let direct = if !pid_arg.is_empty() {
+                        guard
+                            .store
+                            .get_player_for_account(&pid_arg, group_id)
+                            .cloned()
+                            .or_else(|| {
+                                Self::collect_all_persisted_profiles(&guard.store)
+                                    .into_iter()
+                                    .find(|p| p.pid == pid_arg)
+                            })
+                    } else {
+                        None
+                    };
+                    direct.or_else(|| {
+                        if uid_arg > 0 {
+                            guard.store.get_player(uid_arg).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                let Some(prof) = matched else {
+                    return Self::ok_reply(
+                        req,
+                        session,
+                        Value::map([("ret", Value::String("fail".into()))]),
+                        now_i64,
+                    );
+                };
+
+                let resolved_uid = prof.uid;
+                if !guard.gameplay.players.contains_key(&resolved_uid) {
+                    guard
+                        .gameplay
+                        .register_player(profile_to_gameplay_state_with_store(
+                            &prof,
+                            Some(&self.data_store),
+                        ));
+                    if let Some(raffle_st) = import_raffle_state_from_profile(&prof) {
+                        guard.gameplay.raffle.import_state(resolved_uid, raffle_st);
+                    }
+                    if !prof.copy_progress.is_empty() {
+                        let cp_dto =
+                            player_json_to_dto(&PlayerJson::Object(prof.copy_progress.clone()));
+                        guard
+                            .gameplay
+                            .copy
+                            .import_player_progress(resolved_uid, &cp_dto);
+                    }
+                    import_gameplay_engines_from_profile(&mut guard.gameplay, &prof);
+                }
+
+                if session.logged_in_uid.is_none() {
+                    session.authenticated_pid = Some(prof.pid.clone());
+                    session.group_id = prof.group_id.clone();
+                    session.logged_in_uid = Some(resolved_uid);
+                    session.is_royal_city = true;
+                }
+                if session.session_token.is_empty() {
+                    guard.token_seq += 1;
+                    session.session_token = format!("tok_{}", guard.token_seq);
+                }
+                if req.method == "tmImperialcity.login" {
+                    session.is_tm = true;
+                }
+                let ret_val = dto_to_amf3(
+                    &TownRoomManager::imperial_city_login_dto(resolved_uid, &server_id_str),
+                    true,
+                );
+                return Self::ok_reply(req, session, ret_val, now_i64);
             }
 
             "user.stat" | "user.guideEvent" => {
@@ -554,7 +734,6 @@ impl ServerWorld {
         }
 
         match norm_world_method.as_str() {
-            "user.enter" => Self::ok_reply(req, session, Value::String("ok".into()), now_i64),
             "user.getUser" => {
                 let Some(profile) = guard.store.get_player(uid) else {
                     return Self::err_reply(req, "player_missing", now_i64);
@@ -576,18 +755,61 @@ impl ServerWorld {
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
 
+            "user.enter" => {
+                let Some(profile) = guard.store.get_player(uid) else {
+                    return Self::err_reply(req, "player_missing", now_i64);
+                };
+                let mut user_json = profile.to_vnsg2_get_user();
+                if let PlayerJson::Object(ref mut map) = user_json {
+                    map.insert(
+                        "fight_force_max".to_string(),
+                        PlayerJson::UInt(profile.fight_force_max),
+                    );
+                    map.remove("hero_position_map");
+                    map.remove("hero_partner_map");
+                    // `EnTimeMachineProxy.lua:67` only runs `g.mainData_TM.userdata:parseData(ret)`
+                    // when `ret["ret"] ~= "isok"` (client uses `"isok"` only as a local cached sentinel).
+                    map.insert("ret".to_string(), PlayerJson::Str("ok".to_string()));
+                }
+                let ret_val = player_json_to_amf3(&user_json);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
             "switchfunc.getSwitch" => {
-                // All function_node IDs with require_lv <= 10 plus starter activity/UI switches
+                let Some(profile) = guard.store.get_player(uid) else {
+                    return Self::err_reply(req, "player_missing", now_i64);
+                };
+                let player_lv = profile.level;
+                let _player_vip = profile.vip;
+                let cleared = guard.gameplay.copy.cleared_stage_ids(uid);
+
+                let mut unlocked_set: BTreeSet<u32> = [
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 20, 24, 25, 30, 31, 32,
+                    35, 36, 44, 48, 49, 51, 56, 57, 58, 62, 67, 122, 129, 163, 168, 186, 200, 203,
+                    209, 220, 221, 237, 239, 242, 244, 246, 247, 249, 250, 251, 252, 253, 254, 256,
+                    262,
+                ]
+                .into_iter()
+                .collect();
+
+                let rules = if req_is_tm {
+                    TM_FUNCTION_NODE_RULES
+                } else {
+                    FUNCTION_NODE_RULES
+                };
+                for &(node_id, req_lv, req_strongh) in rules {
+                    let lv_ok = req_lv > 0 && req_lv < 999 && player_lv >= req_lv;
+                    let stage_ok = req_strongh > 0 && cleared.contains(&req_strongh);
+                    if lv_ok || stage_ok {
+                        unlocked_set.insert(node_id);
+                    }
+                }
+
                 let unlocked = Value::dense_array(
-                    [
-                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 20, 24, 25, 30, 31,
-                        32, 35, 36, 44, 48, 49, 51, 56, 57, 58, 62, 67, 122, 129, 163, 168, 186,
-                        200, 203, 209, 220, 221, 237, 239, 242, 244, 246, 247, 249, 250, 251, 252,
-                        253, 254, 256, 262,
-                    ]
-                    .into_iter()
-                    .map(Value::Int)
-                    .collect(),
+                    unlocked_set
+                        .into_iter()
+                        .map(|id| Value::Int(id as i32))
+                        .collect(),
                 );
                 Self::ok_reply(req, session, unlocked, now_i64)
             }
@@ -874,8 +1096,54 @@ impl ServerWorld {
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
 
-            "barrage.enterRoom" | "newYearGift.enter" | "newYearGift.leave" => {
-                Self::ok_reply(req, session, Value::Bool(true), now_i64)
+            "barrage.enterRoom"
+            | "barrage.leaveRoom"
+            | "barrage.set"
+            | "newYearGift.enter"
+            | "newYearGift.leave" => Self::ok_reply(req, session, Value::Bool(true), now_i64),
+
+            "barrage.sendBarrage" => {
+                let Some(profile) = guard.store.get_player(uid).cloned() else {
+                    return Self::err_reply(req, "player_missing", now_i64);
+                };
+                let msg = req
+                    .args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .or_else(|| req.args.first().and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let server_id_int = profile.group_id.parse::<i32>().unwrap_or(2900161);
+                let mut payload = vec![
+                    ("sender_uname", Value::String(profile.uname.clone())),
+                    ("sender_uid", u64_to_amf3(uid)),
+                    ("sender_utid", Value::Int(profile.utid as i32)),
+                    ("server_id", Value::Int(server_id_int)),
+                    ("group_id", Value::String(profile.group_id.clone())),
+                    ("guild_id", Value::Int(0)),
+                    ("message", Value::String(msg)),
+                ];
+                if profile.dress_id > 0 {
+                    payload.push(("dress_id", Value::Int(profile.dress_id as i32)));
+                }
+                let push_env =
+                    S2cEnvelope::push("re.barrage.sendmessage", Value::map(payload)).with_time(now_i64);
+                let peer_envelopes: Vec<(u64, S2cEnvelope)> = guard
+                    .peers
+                    .keys()
+                    .copied()
+                    .filter(|&peer_uid| peer_uid != uid)
+                    .map(|peer_uid| (peer_uid, push_env.clone()))
+                    .collect();
+                let mut main_env =
+                    S2cEnvelope::ok_response(&req.callback_name, Value::Bool(true)).with_time(now_i64);
+                if !session.session_token.is_empty() {
+                    main_env = main_env.with_token(session.session_token.clone());
+                }
+                HandledRpc {
+                    caller_envelopes: vec![main_env, push_env],
+                    peer_envelopes,
+                }
             }
 
             "newYearGift.getInfo" => {
@@ -927,12 +1195,168 @@ impl ServerWorld {
 
             "brochureStrategy.getInfo" => {
                 let ret_val = Value::map([
-                    ("brochure_strategy_level", Value::Int(0)),
+                    ("brochure_strategy_level", Value::Int(1)),
                     ("va_brochure_strategy", Value::empty_array()),
                     ("va_get_brochure_strategy", Value::empty_array()),
                 ]);
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
+
+            "evaluate.getHeroEvaluate" => {
+                let htid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let entries = guard.evaluates.get(&htid).cloned().unwrap_or_default();
+                let mut praise_eids = Vec::new();
+                let mut hot_evals = Vec::new();
+                let mut other_evals = Vec::new();
+                for e in entries {
+                    if e.praised_uids.contains(&uid) {
+                        praise_eids.push(Value::Int(e.eid as i32));
+                    }
+                    let va_msg = Value::map([
+                        ("message", Value::String(e.message)),
+                        ("sender_uid", u64_to_amf3(e.sender_uid)),
+                        ("sender_uname", Value::String(e.sender_uname)),
+                        ("sender_utid", Value::Int(e.sender_utid as i32)),
+                    ]);
+                    let item = Value::map([
+                        ("eid", Value::Int(e.eid as i32)),
+                        ("praise", Value::Int(e.praise as i32)),
+                        ("negative", Value::Int(e.negative as i32)),
+                        ("va_message", va_msg),
+                    ]);
+                    if e.praise > 0 {
+                        hot_evals.push(item);
+                    } else {
+                        other_evals.push(item);
+                    }
+                }
+                let ret_val = Value::map([
+                    ("praiseEids", Value::dense_array(praise_eids)),
+                    ("hotEvaluate", Value::dense_array(hot_evals)),
+                    ("otherEvaluate", Value::dense_array(other_evals)),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "evaluate.doEvaluate" => {
+                let Some(profile) = guard.store.get_player(uid).cloned() else {
+                    return Self::err_reply(req, "player_missing", now_i64);
+                };
+                let htid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let msg = req
+                    .args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                guard.eval_seq += 1;
+                let eid = guard.eval_seq;
+                guard
+                    .evaluates
+                    .entry(htid)
+                    .or_default()
+                    .push(HeroEvalEntry {
+                        eid,
+                        sender_uid: uid,
+                        sender_uname: profile.uname,
+                        sender_utid: profile.utid,
+                        message: msg,
+                        praise: 0,
+                        negative: 0,
+                        praised_uids: BTreeSet::new(),
+                    });
+                Self::ok_reply(req, session, Value::Int(eid as i32), now_i64)
+            }
+
+            "evaluate.praise" => {
+                let eid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                for list in guard.evaluates.values_mut() {
+                    if let Some(entry) = list.iter_mut().find(|e| e.eid == eid) {
+                        if entry.praised_uids.insert(uid) {
+                            entry.praise += 1;
+                        }
+                        break;
+                    }
+                }
+                Self::ok_reply(req, session, Value::String("ok".into()), now_i64)
+            }
+
+            "evaluate.negative" => {
+                let eid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                for list in guard.evaluates.values_mut() {
+                    if let Some(entry) = list.iter_mut().find(|e| e.eid == eid) {
+                        entry.negative += 1;
+                        break;
+                    }
+                }
+                Self::ok_reply(req, session, Value::String("ok".into()), now_i64)
+            }
+
+            "timeMachine.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("ret", Value::String("ok".into())),
+                    ("is_open", Value::Bool(true)),
+                ]),
+                now_i64,
+            ),
+
+            "timeMachineCopy.getStronghRecord" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("first", Value::empty_array()),
+                    ("min_fight_force", Value::empty_array()),
+                    ("top10", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "timeMachineTreasureBox.getInfo" => {
+                let boxes: Vec<Value> = (1..=4)
+                    .map(|id| {
+                        Value::map([
+                            ("id", Value::Int(id)),
+                            ("level", Value::Int(1)),
+                            ("exp", Value::Int(0)),
+                        ])
+                    })
+                    .collect();
+                Self::ok_reply(req, session, Value::dense_array(boxes), now_i64)
+            }
+
+            "progress.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("data", Value::empty_array()),
+                    ("status", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "heroTitle.getAllHeroTitle" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("titleData", Value::empty_array()),
+                    ("equipTitle", Value::empty_array()),
+                    ("equipAttrTitle", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "playerTitle.getAllPlayerTitle" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("titleArr", Value::empty_array()),
+                    ("equipTitle", Value::Int(0)),
+                    ("equipAttrTitle", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
 
             "collection.getInfo"
             | "collection.getOtherInfo"
@@ -1107,23 +1531,39 @@ impl ServerWorld {
 
                 // Persist state changes back to `PlayerStore` (CRC32 WAL + atomic player JSON)
                 if outcome.response.err == "ok" {
-                    if let Some(gp_state) = guard.gameplay.players.get(&uid).cloned() {
-                        let copy_prog =
-                            dto_to_player_json(&guard.gameplay.copy.export_player_progress(uid));
-                        let raffle_opt = guard.gameplay.raffle.export_state(uid);
-                        let pid_opt = guard.store.get_player(uid).map(|p| p.pid.clone());
-                        let _ = guard.store.mutate_player(uid, now_ts, |profile| {
-                            sync_gameplay_back_to_profile(&gp_state, profile, now_ts);
-                            if let PlayerJson::Object(cp_map) = copy_prog {
-                                profile.copy_progress = cp_map;
+                    let mut dirty_uids: BTreeSet<u64> =
+                        outcome.peer_pushes.iter().map(|(u, _)| *u).collect();
+                    dirty_uids.insert(uid);
+                    for dirty_uid in dirty_uids {
+                        let WorldInner {
+                            ref mut store,
+                            ref gameplay,
+                            ..
+                        } = *guard;
+                        if let Some(gp_state) = gameplay.players.get(&dirty_uid).cloned() {
+                            let copy_prog = dto_to_player_json(
+                                &gameplay.copy.export_player_progress(dirty_uid),
+                            );
+                            let raffle_opt = gameplay.raffle.export_state(dirty_uid);
+                            let pid_opt = store.get_player(dirty_uid).map(|p| p.pid.clone());
+                            let _ = store.mutate_player(dirty_uid, now_ts, |profile| {
+                                sync_gameplay_back_to_profile(&gp_state, profile, now_ts);
+                                if let PlayerJson::Object(cp_map) = copy_prog {
+                                    profile.copy_progress = cp_map;
+                                }
+                                if let Some(ref rst) = raffle_opt {
+                                    export_raffle_state_to_profile(rst, profile);
+                                }
+                                export_gameplay_engines_to_profile(
+                                    gameplay,
+                                    dirty_uid,
+                                    profile,
+                                );
+                                Ok(())
+                            });
+                            if let Some(ref pid) = pid_opt {
+                                self.refresh_mapi_roles(&guard.store, pid);
                             }
-                            if let Some(ref rst) = raffle_opt {
-                                export_raffle_state_to_profile(rst, profile);
-                            }
-                            Ok(())
-                        });
-                        if let Some(ref pid) = pid_opt {
-                            self.refresh_mapi_roles(&guard.store, pid);
                         }
                     }
                 }
@@ -1288,6 +1728,7 @@ fn gp_register_and_role(
         let cp_dto = player_json_to_dto(&PlayerJson::Object(profile.copy_progress.clone()));
         gameplay.copy.import_player_progress(profile.uid, &cp_dto);
     }
+    import_gameplay_engines_from_profile(gameplay, profile);
     roles_by_pid
         .entry(profile.pid.clone())
         .or_default()
