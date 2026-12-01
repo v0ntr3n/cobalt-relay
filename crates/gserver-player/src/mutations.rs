@@ -1494,7 +1494,7 @@ impl PlayerProfile {
             }
         }
 
-        // 3. Choose-box fallback (`option_idx` provided on `Direct` box e.g. `20005..20999`)
+        // 3. Choose-box fallback (`option_idx` provided on `Direct` box e.g. `20063..28100`)
         if let Some(idx) = option_idx {
             let fallback_options: [(u32, u32, u64); 4] = [
                 (4, 50_101, 10), // Wei Zhang Liao shards
@@ -1760,7 +1760,7 @@ impl PlayerProfile {
         let pool: [(u32, u32); 4] = [
             (10_010, 5),   // Tiến Cấp Đơn
             (10_012, 3),   // Tinh Luyện Thạch / EXP pill
-            (3_100_001, 5), // Arm fragment
+            (3_113_001, 5), // Mảnh Chiến Cuồng Kích (`item_fragment` id=3113001)
             (50_101, 2),   // Hero fragment
         ];
         for i in 0..num {
@@ -2248,7 +2248,7 @@ impl PlayerProfile {
                         "hero has no inlaid pills to reborn".into(),
                     ));
                 }
-                *reward_items.entry(1_200_001).or_insert(0) += pill_cnt;
+                *reward_items.entry(1_200_101).or_insert(0) += pill_cnt; // Võ Lực Đơn-Sơ (`item_pill` id=1200101)
                 *reward_currencies.entry(CurrencyType::Copper).or_insert(0) +=
                     u64::from(pill_cnt) * 5_000;
                 if !preview_only {

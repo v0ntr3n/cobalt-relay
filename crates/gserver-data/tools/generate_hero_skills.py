@@ -2,7 +2,8 @@
 """
 Generate `crates/gserver-data/src/generated_hero_skills.rs` (and sync `com_atk` /
 `angry_atk` onto `curated_templates.json` + `generated_consts.rs`) directly from
-decrypted GServer (`vnsg2`) tables exported by `export_db_to_json.py`.
+decrypted GServer (`vnsg2`) `hero.db`, `timeMachine_hero.db`, and `skill.db`
+tables exported by `export_db_to_json.py`.
 
 Zero third-party dependencies (Python 3 standard library only).
 """
@@ -29,76 +30,57 @@ def pos_u32(val: object) -> int:
     return 0
 
 
-def collect_validated_skill_ids(export_dir: Path, tm_hero_rows: List[dict]) -> List[int]:
-    valid: Set[int] = {FALLBACK_NORMAL_SKILL_ID, FALLBACK_RAGE_SKILL_ID}
-
-    for r in tm_hero_rows:
-        for col in ("com_atk", "angry_atk", "awake_com_atk", "awake_angry_atk"):
-            v = pos_u32(r.get(col))
-            if v > 0:
-                valid.add(v)
-        for col in ("com_atk_add", "trig_atk", "passive_ids"):
-            for elem in r.get(col) or []:
-                v = pos_u32(elem)
-                if v > 0:
-                    valid.add(v)
-
-    disp_path = export_dir / "skill_display/skill_display.json"
-    if disp_path.exists():
-        for r in load_json(disp_path).get("rows", []):
-            v = pos_u32(r.get("id"))
-            if v > 0:
-                valid.add(v)
-
-    joint_path = export_dir / "jointSkill/jointSkill.json"
-    if joint_path.exists():
-        for r in load_json(joint_path).get("rows", []):
-            for pair in r.get("skill_limit") or []:
-                if isinstance(pair, list) and len(pair) >= 2:
-                    v = pos_u32(pair[1])
-                    if v > 0:
-                        valid.add(v)
-
-    pet_path = export_dir / "skill_pet/skill_pet.json"
-    if pet_path.exists():
-        for r in load_json(pet_path).get("rows", []):
-            v = pos_u32(r.get("add_trigger_skill"))
-            if v > 0:
-                valid.add(v)
-
-    soul_suit_path = export_dir / "soul_skill/soulSkill_suit.json"
-    if soul_suit_path.exists():
-        for r in load_json(soul_suit_path).get("rows", []):
-            for pair in r.get("suit_skill") or []:
-                if isinstance(pair, list) and pair:
-                    v = pos_u32(pair[0])
-                    if v > 0:
-                        valid.add(v)
-            for elem in r.get("soul_skill_id") or []:
-                v = pos_u32(elem)
-                if v > 0:
-                    valid.add(v)
-
+def collect_validated_skill_ids(export_dir: Path) -> List[int]:
+    """Return strictly the authoritative skill IDs present in `skill.db` (`skill/skill.json`)."""
     skill_path = export_dir / "skill/skill.json"
-    if skill_path.exists():
-        for r in load_json(skill_path).get("rows", []):
-            v = pos_u32(r.get("id"))
-            if v > 0:
-                valid.add(v)
+    if not skill_path.exists():
+        raise FileNotFoundError(f"Missing authoritative skill table: {skill_path}")
 
+    valid: Set[int] = set()
+    for r in load_json(skill_path).get("rows", []):
+        v = pos_u32(r.get("id"))
+        if v > 0:
+            valid.add(v)
+
+    assert FALLBACK_NORMAL_SKILL_ID in valid, "1001 must exist in skill.db"
+    assert FALLBACK_RAGE_SKILL_ID in valid, "2001 must exist in skill.db"
     return sorted(valid)
+
+
+def merge_hero_rows(export_dir: Path) -> List[dict]:
+    """Merge standard `hero/hero.json` (919 rows) with `timeMachine_hero/timeMachine_hero.json` (801 rows)."""
+    by_id: Dict[int, dict] = {}
+    std_path = export_dir / "hero/hero.json"
+    if std_path.exists():
+        for r in load_json(std_path).get("rows", []):
+            by_id[int(r["id"])] = dict(r)
+
+    tm_path = export_dir / "timeMachine_hero/timeMachine_hero.json"
+    if tm_path.exists():
+        for r in load_json(tm_path).get("rows", []):
+            hid = int(r["id"])
+            if hid not in by_id:
+                by_id[hid] = dict(r)
+            else:
+                merged = dict(by_id[hid])
+                for k, v in r.items():
+                    if v not in (None, "", 0, []):
+                        merged[k] = v
+                by_id[hid] = merged
+
+    return [by_id[k] for k in sorted(by_id)]
 
 
 def rust_escape_str(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def generate_rust_table(tm_hero_rows: List[dict], valid_skill_ids: List[int]) -> str:
-    sorted_rows = sorted(tm_hero_rows, key=lambda row: int(row["id"]))
+def generate_rust_table(hero_rows: List[dict], valid_skill_ids: List[int]) -> str:
+    sorted_rows = sorted(hero_rows, key=lambda row: int(row["id"]))
 
     lines: List[str] = [
-        "// Auto-generated from authentic GServer (`vnsg2`) `timeMachine_hero.db`,",
-        "// `skill_display.db`, `jointSkill.db`, `skill_pet.db`, and `soul_skill.db`.",
+        "// Auto-generated from authentic GServer (`vnsg2`) `hero.db` + `timeMachine_hero.db`",
+        "// and cross-validated strictly against `skill.db` (`skill/skill.json`).",
         "// Regenerate with `python3 crates/gserver-data/tools/generate_hero_skills.py`.",
         "",
         "use crate::hero_skills::HeroSkillEntry;",
@@ -136,7 +118,7 @@ def generate_rust_table(tm_hero_rows: List[dict], valid_skill_ids: List[int]) ->
         "    }",
         "}",
         "",
-        f"/// Complete authentic `timeMachine_hero` skill table ({len(sorted_rows)} rows, sorted by `htid`).",
+        f"/// Complete authentic `hero.db` + `timeMachine_hero.db` skill table ({len(sorted_rows)} rows, sorted by `htid`).",
         "#[rustfmt::skip]",
         "pub const HERO_SKILL_ENTRIES: &[HeroSkillEntry] = &[",
     ]
@@ -163,7 +145,7 @@ def generate_rust_table(tm_hero_rows: List[dict], valid_skill_ids: List[int]) ->
     lines.append("];")
     lines.append("")
     lines.append(
-        f"/// Sorted deduplicated set of validated skill IDs ({len(valid_skill_ids)} entries)."
+        f"/// Sorted deduplicated set of `skill.db` validated skill IDs ({len(valid_skill_ids)} entries)."
     )
     lines.append("#[rustfmt::skip]")
     lines.append("pub const VALIDATED_SKILL_IDS: &[u32] = &[")
@@ -178,21 +160,29 @@ def generate_rust_table(tm_hero_rows: List[dict], valid_skill_ids: List[int]) ->
     return "\n".join(lines)
 
 
-def sync_curated_files(crate_dir: Path, by_id: Dict[int, dict]) -> None:
+def sync_curated_files(crate_dir: Path, by_id: Dict[int, dict], valid_set: Set[int]) -> None:
     curated_path = crate_dir / "data/curated_templates.json"
     curated = load_json(curated_path)
 
+    def safe_skills(row: dict) -> tuple[int, int]:
+        c = pos_u32(row.get("com_atk"))
+        a = pos_u32(row.get("angry_atk"))
+        return (
+            c if c in valid_set else FALLBACK_NORMAL_SKILL_ID,
+            a if a in valid_set else FALLBACK_RAGE_SKILL_ID,
+        )
+
     for p in curated.get("protagonists", []):
         sh = int(p["starter_htid"])
-        row = by_id[sh]
-        p["com_atk"] = int(row["com_atk"])
-        p["angry_atk"] = int(row["angry_atk"])
+        com, angry = safe_skills(by_id[sh])
+        p["com_atk"] = com
+        p["angry_atk"] = angry
 
     for h in curated.get("heroes", []):
         hid = int(h["htid"])
-        row = by_id[hid]
-        h["com_atk"] = int(row["com_atk"])
-        h["angry_atk"] = int(row["angry_atk"])
+        com, angry = safe_skills(by_id[hid])
+        h["com_atk"] = com
+        h["angry_atk"] = angry
 
     curated_path.write_text(
         json.dumps(curated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -201,35 +191,27 @@ def sync_curated_files(crate_dir: Path, by_id: Dict[int, dict]) -> None:
     consts_path = crate_dir / "src/generated_consts.rs"
     consts_text = consts_path.read_text(encoding="utf-8")
 
-    # Update ProtagonistTemplate blocks in generated_consts.rs
     def repl_prot(match: re.Match) -> str:
         body = match.group(1)
         sh_m = re.search(r"starter_htid:\s*(\d+),", body)
         if not sh_m:
             return match.group(0)
         sh = int(sh_m.group(1))
-        row = by_id[sh]
-        com = int(row["com_atk"])
-        angry = int(row["angry_atk"])
+        com, angry = safe_skills(by_id[sh])
         body = re.sub(r"\n\s*com_atk:\s*\d+,", "", body)
         body = re.sub(r"\n\s*angry_atk:\s*\d+,", "", body)
         body = body.rstrip() + f"\n        com_atk: {com},\n        angry_atk: {angry},\n    "
         return f"ProtagonistTemplate {{{body}}}"
 
-    consts_text = re.sub(
-        r"ProtagonistTemplate \{([^}]+)\}", repl_prot, consts_text
-    )
+    consts_text = re.sub(r"ProtagonistTemplate \{([^}]+)\}", repl_prot, consts_text)
 
-    # Update HeroTemplate blocks in generated_consts.rs
     def repl_hero(match: re.Match) -> str:
         body = match.group(1)
         hid_m = re.search(r"htid:\s*(\d+),", body)
         if not hid_m:
             return match.group(0)
         hid = int(hid_m.group(1))
-        row = by_id[hid]
-        com = int(row["com_atk"])
-        angry = int(row["angry_atk"])
+        com, angry = safe_skills(by_id[hid])
         body = re.sub(r"\n\s*com_atk:\s*\d+,", "", body)
         body = re.sub(r"\n\s*angry_atk:\s*\d+,", "", body)
         body = body.rstrip() + f"\n        com_atk: {com},\n        angry_atk: {angry},\n    "
@@ -257,17 +239,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    tm_hero_doc = load_json(args.export_dir / "timeMachine_hero/timeMachine_hero.json")
-    tm_rows = tm_hero_doc["rows"]
-    by_id = {int(r["id"]): r for r in tm_rows}
+    hero_rows = merge_hero_rows(args.export_dir)
+    by_id = {int(r["id"]): r for r in hero_rows}
 
-    valid_skill_ids = collect_validated_skill_ids(args.export_dir, tm_rows)
+    valid_skill_ids = collect_validated_skill_ids(args.export_dir)
     out_rs = args.crate_dir / "src/generated_hero_skills.rs"
-    out_rs.write_text(generate_rust_table(tm_rows, valid_skill_ids), encoding="utf-8")
+    out_rs.write_text(generate_rust_table(hero_rows, valid_skill_ids), encoding="utf-8")
 
-    sync_curated_files(args.crate_dir, by_id)
+    sync_curated_files(args.crate_dir, by_id, set(valid_skill_ids))
     print(
-        f"Generated {out_rs} ({len(tm_rows)} hero rows, {len(valid_skill_ids)} validated skill IDs)"
+        f"Generated {out_rs} ({len(hero_rows)} hero rows, {len(valid_skill_ids)} skill.db validated skill IDs)"
     )
 
 

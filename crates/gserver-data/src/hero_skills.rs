@@ -160,7 +160,7 @@ pub struct InvalidHeroSkillDetail {
     pub resolved_rage_skill_id: u32,
 }
 
-/// Programmatic validation summary across all `timeMachine_hero` rows and `curated_templates.json`.
+/// Programmatic validation summary across all 919 `hero.db` + `timeMachine_hero.db` rows and `curated_templates.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeroSkillValidationReport {
     pub total_templates_inspected: usize,
@@ -183,7 +183,7 @@ pub struct HeroSkillValidationReport {
     pub validated_skill_set_size: usize,
 }
 
-/// Returns the complete slice of 801 embedded `timeMachine_hero` skill entries.
+/// Returns the complete slice of 919 embedded `hero.db` + `timeMachine_hero.db` skill entries.
 pub const fn all_hero_skill_entries() -> &'static [HeroSkillEntry] {
     HERO_SKILL_ENTRIES
 }

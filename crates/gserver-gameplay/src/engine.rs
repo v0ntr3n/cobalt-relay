@@ -559,8 +559,27 @@ impl GameplayEngine {
                 }
 
                 // --- Shops (`shop.*`, `tmShop.*`, `timeMachineTrader.*`, `babeltowerShop.*`, `limitShop.*`, `scoreShop.*`, `weekendShop.*`) ---
-                rpc::SHOP_GET_INFO => {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                rpc::SHOP_GET_INFO
+                | "shop.getShopInfo"
+                | "arenashop.getShopInfo"
+                | "soulshop.getShopInfo"
+                | "clanshop.getShopInfo"
+                | "towershop.getShopInfo"
+                | "mysteryshop.getShopInfo" => {
+                    let default_type = match req.method.as_str() {
+                        "arenashop.getShopInfo" => 2,
+                        "soulshop.getShopInfo" => 3,
+                        "clanshop.getShopInfo" => 5,
+                        "towershop.getShopInfo" => 7,
+                        "mysteryshop.getShopInfo" => 12,
+                        "shop.getShopInfo" => 8,
+                        _ => 1,
+                    };
+                    let shop_type = req
+                        .args
+                        .first()
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(default_type);
                     Ok(self.shop.get_info_ext(uid, shop_type, is_tm, now_ts))
                 }
                 rpc::SHOP_BUY => {

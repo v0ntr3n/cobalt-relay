@@ -59,6 +59,19 @@ fn is_expected_hostile_peer_cutoff(err: &io::Error) -> bool {
     )
 }
 
+/// Asserts that reading from a truncated/aborted/malformed loopback socket yields `0` server bytes:
+/// either a clean `FIN` (`Ok(0)`) or a Winsock peer cutoff (`WSAECONNRESET = 10054` /
+/// `WSAECONNABORTED = 10053` / `BrokenPipe`) when Windows aborts a half-open/unread loopback stream.
+fn assert_zero_bytes_or_peer_cutoff<R: Read>(reader: &mut R, context: &str) {
+    let mut probe = [0u8; 16];
+    match reader.read(&mut probe) {
+        Ok(0) => {}
+        Ok(n) => panic!("{context}: server must emit 0 bytes, got {n}B"),
+        Err(ref e) if is_expected_hostile_peer_cutoff(e) => {}
+        Err(e) => panic!("{context}: unexpected socket read error: {e}"),
+    }
+}
+
 // ============================================================================
 // 1. AMF3 U29 Signed Boundaries, Negative 4-Byte Encoding & Timestamp Promotion
 // ============================================================================
@@ -858,13 +871,13 @@ fn test_tcp_scenario_3_truncated_frame_shutdown_and_idle_timeout() {
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         s.write_all(&sample_pkt[..cut]).unwrap();
         s.flush().unwrap();
-        s.shutdown(Shutdown::Write).unwrap();
-        let mut drain = [0u8; 16];
-        assert_eq!(
-            s.read(&mut drain).unwrap(),
-            0,
-            "server must close cleanly with FIN"
-        );
+        if let Err(ref e) = s.shutdown(Shutdown::Write) {
+            assert!(
+                is_expected_hostile_peer_cutoff(e),
+                "unexpected shutdown error on truncated cut={cut}: {e}"
+            );
+        }
+        assert_zero_bytes_or_peer_cutoff(&mut s, "Scenario 3 Part A truncated EOF probe");
     }
 
     // Part B: Genuinely stalled Slowloris truncated connections (client keeps write-half OPEN).
@@ -892,10 +905,10 @@ fn test_tcp_scenario_3_truncated_frame_shutdown_and_idle_timeout() {
         tel.clean_truncated_disconnects.load(Ordering::Acquire) == 6
     });
 
-    // Both stalled peers must observe clean server `FIN` (`Ok(0)`) once `IdleTimeoutTruncatedFrame` fires!
-    let mut probe = [0u8; 16];
-    assert_eq!(stalled_hdr.read(&mut probe).unwrap(), 0);
-    assert_eq!(stalled_body.read(&mut probe).unwrap(), 0);
+    // Both stalled peers must observe 0 server bytes (`Ok(0)` FIN or Winsock `ConnectionReset` 10054)
+    // once `IdleTimeoutTruncatedFrame` closes the half-open stream!
+    assert_zero_bytes_or_peer_cutoff(&mut stalled_hdr, "Scenario 3 Part B stalled header probe");
+    assert_zero_bytes_or_peer_cutoff(&mut stalled_body, "Scenario 3 Part B stalled body probe");
     drop(stalled_hdr);
     drop(stalled_body);
 
@@ -1147,9 +1160,13 @@ fn test_tcp_scenario_5_server_availability_after_malformed_connections() {
     {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_nodelay(true).unwrap();
-        s.write_all(&valid_ping_pkt[..10]).unwrap();
-        s.flush().unwrap();
-        s.shutdown(Shutdown::Write).unwrap();
+        if let Err(ref e) = s.write_all(&valid_ping_pkt[..10]) {
+            assert!(is_expected_hostile_peer_cutoff(e), "unexpected write err: {e}");
+        }
+        let _ = s.flush();
+        if let Err(ref e) = s.shutdown(Shutdown::Write) {
+            assert!(is_expected_hostile_peer_cutoff(e), "unexpected shutdown err: {e}");
+        }
     }
 
     // 2. Stalled Slowloris partial frame (kept open until server's 120ms idle timeout closes it)
@@ -1498,4 +1515,28 @@ fn test_c_zlib_dynamic_huffman_interop() {
     let rust_comp = zlib_compress(&expected);
     assert!(rust_comp.len() < expected.len() / 3);
     assert_eq!(zlib_decompress_bounded(&rust_comp, 4096).unwrap(), expected);
+}
+
+#[test]
+fn test_windows_connection_reset_10054_tolerance_on_truncated_probe() {
+    struct SimulatedWinsockResetReader {
+        kind: io::ErrorKind,
+    }
+    impl Read for SimulatedWinsockResetReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                self.kind,
+                "An existing connection was forcibly closed by the remote host. (os error 10054)",
+            ))
+        }
+    }
+
+    for kind in [
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        let mut sim_sock = SimulatedWinsockResetReader { kind };
+        assert_zero_bytes_or_peer_cutoff(&mut sim_sock, "simulated Winsock 10054/10053 cutoff");
+    }
 }

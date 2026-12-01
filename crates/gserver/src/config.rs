@@ -67,11 +67,27 @@ impl Default for DaemonConfig {
                     count: 20,
                 },
                 StarterItemSeed {
-                    item_template_id: 112_001,
+                    item_template_id: 112_001, // Bách Luyện Kiếm (type=1 weapon)
                     count: 1,
                 },
                 StarterItemSeed {
-                    item_template_id: 182_001,
+                    item_template_id: 122_001, // Thanh Đồng Khôi (type=2 helmet)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 132_001, // Thanh Đồng Giáp (type=3 armor)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 142_001, // Mỹ Ngọc Liên (type=4 necklace)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 182_001, // Đại Uyển (type=5 horse)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 192_001, // Dược Ngư Ấn (type=6 book)
                     count: 1,
                 },
                 StarterItemSeed {

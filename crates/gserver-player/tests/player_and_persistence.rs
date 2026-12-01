@@ -211,7 +211,7 @@ fn test_06_starter_pack_custom_vip_gold_silver_heroes_and_items() {
                 count: 1,
             },
             StarterItemSeed {
-                item_template_id: 400_101, // Pet
+                item_template_id: 430_001, // Pet
                 count: 1,
             },
         ],
@@ -234,7 +234,7 @@ fn test_06_starter_pack_custom_vip_gold_silver_heroes_and_items() {
     assert_eq!(p.heroes.len(), 3); // Protagonist + 2 companions
     assert_eq!(p.formation.position.len(), 3);
     assert_eq!(p.inventory.count_by_template(500_101), 1);
-    assert_eq!(p.inventory.count_by_template(400_101), 1);
+    assert_eq!(p.inventory.count_by_template(430_001), 1);
 }
 
 #[test]
@@ -574,7 +574,7 @@ fn test_12_item_factory_template_id_classification_across_all_categories() {
         (ItemClass::HeroFragment, BagType::Soul)
     );
     assert_eq!(
-        classify_template_id(101_101).unwrap(),
+        classify_template_id(112_001).unwrap(),
         (ItemClass::Arm, BagType::Arm)
     );
     assert_eq!(
@@ -586,11 +586,11 @@ fn test_12_item_factory_template_id_classification_across_all_categories() {
         (ItemClass::Awake, BagType::Awake)
     );
     assert_eq!(
-        classify_template_id(405_001).unwrap(),
+        classify_template_id(430_001).unwrap(),
         (ItemClass::Pet, BagType::Pet)
     );
     assert_eq!(
-        classify_template_id(5_100_001).unwrap(),
+        classify_template_id(5_001_001).unwrap(),
         (ItemClass::Pet, BagType::Pet)
     );
     assert_eq!(
@@ -619,7 +619,7 @@ fn test_13_item_class_va_item_text_defaults_arm_treasure_awake_pet_godarm() {
     )
     .unwrap();
 
-    let arm = &p.add_item(101_101, 1, 100).unwrap()[0];
+    let arm = &p.add_item(112_001, 1, 100).unwrap()[0];
     assert_eq!(
         arm.va_item_text
             .get("reinforce_level")
@@ -633,7 +633,7 @@ fn test_13_item_class_va_item_text_defaults_arm_treasure_awake_pet_godarm() {
         Some(false)
     );
 
-    let pet = &p.add_item(400_101, 1, 100).unwrap()[0];
+    let pet = &p.add_item(430_001, 1, 100).unwrap()[0];
     assert_eq!(
         pet.va_item_text
             .get("progress_level")
@@ -783,12 +783,12 @@ fn test_19_bag_capacity_enforcement_and_grid_expansion() {
             .unwrap();
 
     p.inventory.grid_max_num.insert(BagType::Awake, 2);
-    p.add_item(300_101, 2, 100).unwrap();
-    let err = p.add_item(300_101, 1, 100).unwrap_err();
+    p.add_item(304_001, 2, 100).unwrap();
+    let err = p.add_item(304_001, 1, 100).unwrap_err();
     assert!(matches!(err, PlayerError::BagFull { .. }));
 
     p.inventory.expand_bag_grids(BagType::Awake, 5, 1);
-    let added = p.add_item(300_101, 3, 100).unwrap();
+    let added = p.add_item(304_001, 3, 100).unwrap();
     assert_eq!(added.len(), 3);
 }
 
@@ -1046,10 +1046,10 @@ fn test_27_equip_swap_and_unequip_items_across_slots() {
         PlayerProfile::new_character(52592, "pid_a", "2900161", 1, "ĐiểnVi", 1_700_000_000, &cfg)
             .unwrap();
 
-    let w1 = p.add_item(101_101, 1, 100).unwrap()[0].clone();
-    let w2 = p.add_item(101_102, 1, 100).unwrap()[0].clone();
-    let tr = p.add_item(180_101, 1, 100).unwrap()[0].clone();
-    let pet = p.add_item(400_101, 1, 100).unwrap()[0].clone();
+    let w1 = p.add_item(112_001, 1, 100).unwrap()[0].clone();
+    let w2 = p.add_item(112_002, 1, 100).unwrap()[0].clone();
+    let tr = p.add_item(182_001, 1, 100).unwrap()[0].clone();
+    let pet = p.add_item(430_001, 1, 100).unwrap()[0].clone();
     let god = p.add_item(500_101, 1, 100).unwrap()[0].clone();
 
     assert!(matches!(
@@ -1079,12 +1079,12 @@ fn test_27_equip_swap_and_unequip_items_across_slots() {
         .unwrap()
         .expect("previous weapon returned to bag");
     assert_eq!(swapped.item_id, w1.item_id);
-    assert_eq!(p.inventory.count_by_template(101_101), 1);
-    assert_eq!(p.inventory.count_by_template(101_102), 0);
+    assert_eq!(p.inventory.count_by_template(112_001), 1);
+    assert_eq!(p.inventory.count_by_template(112_002), 0);
 
     let unequipped = p.unequip_item(1, EquipSlotType::Weapon).unwrap();
     assert_eq!(unequipped.item_id, w2.item_id);
-    assert_eq!(p.inventory.count_by_template(101_102), 1);
+    assert_eq!(p.inventory.count_by_template(112_002), 1);
 }
 
 #[test]
@@ -1493,53 +1493,53 @@ fn test_37_all_42_subbags_gid_ranges_template_classification_and_va_item_text_de
         (40_101, ItemClass::Dress, BagType::Item),
         (80_101, ItemClass::Dress, BagType::Item),
         (50_101, ItemClass::HeroFragment, BagType::Soul),
-        (101_101, ItemClass::Arm, BagType::Arm),
+        (112_001, ItemClass::Arm, BagType::Arm),
         (182_001, ItemClass::Treasure, BagType::Treasure),
         (200_101, ItemClass::Spirit, BagType::Spirit),
-        (300_101, ItemClass::Awake, BagType::Awake),
-        (400_101, ItemClass::Pet, BagType::Pet),
-        (5_000_101, ItemClass::Pet, BagType::Pet),
+        (304_001, ItemClass::Awake, BagType::Awake),
+        (430_001, ItemClass::Pet, BagType::Pet),
+        (5_001_001, ItemClass::Pet, BagType::Pet),
         (500_101, ItemClass::GodArm, BagType::GodArm),
-        (600_101, ItemClass::GodAnimal, BagType::GodAnimal),
-        (700_101, ItemClass::HeroLegend, BagType::HeroLegend),
-        (800_101, ItemClass::Brochure, BagType::Brochure),
+        (601_001, ItemClass::GodAnimal, BagType::GodAnimal),
+        (701_001, ItemClass::HeroLegend, BagType::HeroLegend),
+        (802_001, ItemClass::Brochure, BagType::Brochure),
         (900_101, ItemClass::HalidomFragment, BagType::HalidomFragment),
         (1_000_101, ItemClass::Gem, BagType::Gem),
         (1_100_101, ItemClass::GodArmGem, BagType::Item),
         (1_200_101, ItemClass::Pill, BagType::Item),
-        (1_300_101, ItemClass::BingFuFragment, BagType::BingFuFragment),
-        (1_400_101, ItemClass::SoulSkill, BagType::SoulSkill),
-        (1_500_101, ItemClass::Virtual, BagType::Item),
-        (1_600_101, ItemClass::StatueFragment, BagType::StatueFragment),
-        (1_700_101, ItemClass::BingShuFragment, BagType::BingShuFragment),
-        (1_800_101, ItemClass::JobSkill, BagType::Item),
+        (1_304_001, ItemClass::BingFuFragment, BagType::BingFuFragment),
+        (1_400_001, ItemClass::SoulSkill, BagType::SoulSkill),
+        (1_500_001, ItemClass::Virtual, BagType::Item),
+        (1_601_001, ItemClass::StatueFragment, BagType::StatueFragment),
+        (1_701_001, ItemClass::BingShuFragment, BagType::BingShuFragment),
+        (1_802_001, ItemClass::JobSkill, BagType::Item),
         (1_850_101, ItemClass::JobSkillFragment, BagType::JobSkillFragment),
         (1_900_101, ItemClass::SoulSkillFragment, BagType::Item),
-        (3_100_101, ItemClass::ArmFragment, BagType::Fragment),
+        (3_113_001, ItemClass::ArmFragment, BagType::Fragment),
         (3_200_101, ItemClass::TreasureFragment, BagType::TreasureFragment),
         (400_000_101, ItemClass::TreasureFragment, BagType::TreasureFragment),
-        (3_300_101, ItemClass::AwakeFragment, BagType::AwakeFragment),
-        (3_400_101, ItemClass::PetFragment, BagType::PetFragment),
+        (3_304_001, ItemClass::AwakeFragment, BagType::AwakeFragment),
+        (3_430_001, ItemClass::PetFragment, BagType::PetFragment),
         (3_500_101, ItemClass::GodArmFragment, BagType::GodArmFragment),
-        (3_600_101, ItemClass::GodAnimalFragment, BagType::GodAnimalFragment),
-        (3_700_101, ItemClass::HeroLegendFragment, BagType::HeroLegendFragment),
-        (3_800_101, ItemClass::BrochureFragment, BagType::BrochureFragment),
-        (3_900_101, ItemClass::YanWu, BagType::YanWu),
-        (4_000_101, ItemClass::YanWuFragment, BagType::YanWuFragment),
+        (3_601_001, ItemClass::GodAnimalFragment, BagType::GodAnimalFragment),
+        (3_701_001, ItemClass::HeroLegendFragment, BagType::HeroLegendFragment),
+        (3_803_001, ItemClass::BrochureFragment, BagType::BrochureFragment),
+        (3_900_001, ItemClass::YanWu, BagType::YanWu),
+        (4_000_001, ItemClass::YanWuFragment, BagType::YanWuFragment),
         (4_100_101, ItemClass::YanWuSoul, BagType::YanWuSoul),
         (4_200_101, ItemClass::CounsellorFragment, BagType::CounsellorFragment),
-        (4_300_101, ItemClass::Counsellor, BagType::Counsellor),
+        (4_304_001, ItemClass::Counsellor, BagType::Counsellor),
         (4_400_101, ItemClass::CounsellorEquip, BagType::CounsellorEquip),
         (4_500_101, ItemClass::CounsellorEquipFragment, BagType::CounsellorEquipFragment),
-        (4_600_101, ItemClass::SoulStone, BagType::SoulStone),
-        (4_700_101, ItemClass::SoulStoneFragment, BagType::SoulStoneFragment),
-        (4_800_101, ItemClass::SoulJade, BagType::SoulJade),
+        (4_601_001, ItemClass::SoulStone, BagType::SoulStone),
+        (4_701_001, ItemClass::SoulStoneFragment, BagType::SoulStoneFragment),
+        (4_802_001, ItemClass::SoulJade, BagType::SoulJade),
         (4_900_101, ItemClass::SoulJadeFragment, BagType::SoulJadeFragment),
         (5_200_001, ItemClass::WareHouse, BagType::WareHouse),
-        (5_300_101, ItemClass::PloyFragment, BagType::PloyFragment),
-        (5_400_101, ItemClass::TopAnimal, BagType::TopAnimal),
-        (5_500_101, ItemClass::TopAnimalFragment, BagType::TopAnimalFragment),
-        (5_600_101, ItemClass::GreatSealFragment, BagType::GreatSealFragment),
+        (5_304_001, ItemClass::PloyFragment, BagType::PloyFragment),
+        (5_430_001, ItemClass::TopAnimal, BagType::TopAnimal),
+        (5_500_001, ItemClass::TopAnimalFragment, BagType::TopAnimalFragment),
+        (5_601_001, ItemClass::GreatSealFragment, BagType::GreatSealFragment),
     ];
 
     for &(tid, expected_class, expected_bag) in sample_tids {
@@ -1622,9 +1622,9 @@ fn test_39_formation_position_info_slot_bound_gear_godanimal_dicts_and_other_pos
         PlayerProfile::new_character(70003, "pid_39", "2900161", 1, "PosSchema", 1_700_000_000, &cfg)
             .unwrap();
 
-    let wep = p.add_item(101_101, 1, 100).unwrap()[0].clone();
+    let wep = p.add_item(112_001, 1, 100).unwrap()[0].clone();
     let sp = p.add_item(200_101, 1, 100).unwrap()[0].clone();
-    let animal = p.add_item(600_101, 1, 100).unwrap()[0].clone();
+    let animal = p.add_item(601_001, 1, 100).unwrap()[0].clone();
 
     p.add_arming(1, EquipSlotType::Weapon, wep.item_id).unwrap();
     p.add_spirit(1, 1, sp.item_id).unwrap();
@@ -1674,7 +1674,7 @@ fn test_39_formation_position_info_slot_bound_gear_godanimal_dicts_and_other_pos
             .get("2")
             .and_then(|v| v.get("item_template_id"))
             .and_then(|v| v.as_u64()),
-        Some(600_101)
+        Some(601_001)
     );
 
     // `to_vnsg2_other_position_info` embeds `userInfo`, `godanimal` dicts, and `equip`/`spirit` on `allHeros`
@@ -1708,7 +1708,7 @@ fn test_40_sell_bag_items_and_refinery_sell_fragments_or_props() {
             .unwrap();
 
     let prop = p.add_item(10_010, 10, 100).unwrap()[0].clone();
-    let arm = p.add_item(101_101, 1, 100).unwrap()[0].clone();
+    let arm = p.add_item(112_001, 1, 100).unwrap()[0].clone();
     let copper_start = p.currency(CurrencyType::Copper);
 
     // Lock guard prevents accidental sale
@@ -1756,7 +1756,7 @@ fn test_40_sell_bag_items_and_refinery_sell_fragments_or_props() {
     assert!(p.currency(CurrencyType::HeroSoul) > soul_before);
     assert!(r_soul.bag_deltas.removed_gids.contains(&soul_frag.gid));
 
-    let awake_frag = p.add_item(3_300_101, 2, 140).unwrap()[0].clone();
+    let awake_frag = p.add_item(3_304_001, 2, 140).unwrap()[0].clone();
     let godarm_frag = p.add_item(3_500_101, 3, 140).unwrap()[0].clone();
     let r_frag = p
         .refinery_sell_fragments_or_props(
@@ -1769,7 +1769,7 @@ fn test_40_sell_bag_items_and_refinery_sell_fragments_or_props() {
     assert_eq!(r_frag.rewards.get(&CurrencyType::AwakeArmCoin), Some(&50));
     assert_eq!(r_frag.rewards.get(&CurrencyType::GodarmCoin), Some(&75));
 
-    let legend = p.add_item(700_101, 2, 150).unwrap()[0].clone();
+    let legend = p.add_item(701_001, 2, 150).unwrap()[0].clone();
     let r_leg = p
         .refinery_sell_fragments_or_props(RefinerySellKind::HeroLegend, &[legend.gid as u64], None, 155)
         .unwrap();
@@ -1808,7 +1808,7 @@ fn test_41_use_item_in_bag_use_by_tpl_stamina_energy_choose_box_and_open_randgif
     assert!(u4.bag_deltas.removed_gids.contains(&en_big.gid));
 
     // 2. Choose-box (`option_idx`)
-    let choose_box = p.add_item(20_005, 3, 130).unwrap()[0].clone();
+    let choose_box = p.add_item(20_063, 3, 130).unwrap()[0].clone();
     assert!(p.use_item_in_bag(choose_box.item_id, 1, Some(99), None, 131).is_err());
     let u_choose = p
         .use_item_in_bag(choose_box.item_id, 2, Some(1), None, 132)
@@ -1927,7 +1927,7 @@ fn test_43_furnace_refinery_decompose_heroes_arm_treasure_awake_pet_spirit_godar
     assert!(dec_hero.reward_dict.get("item").unwrap().as_object().is_some());
 
     // Decompose Arm, Spirit (`ResolveSpirit`), GodArm, and SoulSkill
-    let arm = p.add_item(101_101, 1, 115).unwrap()[0].clone();
+    let arm = p.add_item(112_001, 1, 115).unwrap()[0].clone();
     p.reinforce_arm_vnsg2(arm.item_id, false, 116).unwrap();
     let dec_arm = p
         .refinery_decompose(RefineryDecomposeKind::Arm, &[arm.item_id], false, 120)
@@ -1941,7 +1941,7 @@ fn test_43_furnace_refinery_decompose_heroes_arm_treasure_awake_pet_spirit_godar
         .unwrap();
     assert!(dec_sp.reward_currencies[&CurrencyType::SpiritCoin] >= 200);
 
-    let ss = p.add_item(1_400_101, 1, 135).unwrap()[0].clone();
+    let ss = p.add_item(1_400_001, 1, 135).unwrap()[0].clone();
     let ss_prev = p
         .refinery_decompose(RefineryDecomposeKind::SoulSkill, &[ss.item_id], true, 136)
         .unwrap();
@@ -2008,7 +2008,7 @@ fn test_44_furnace_refinery_reborn_hero_arm_treasure_awake_spirit_pet_godarm_pil
         .refinery_reborn(RefineryRebornKind::HeroPill, hid, None, false, 120)
         .unwrap();
     assert_eq!(p.heroes[&hid].hero_pill_rank, 0);
-    assert_eq!(rb_pill.reward_items.get(&1_200_001), Some(&10));
+    assert_eq!(rb_pill.reward_items.get(&1_200_101), Some(&10));
 
     p.dress_info.insert(1, 4);
     let rb_dress = p
@@ -2035,13 +2035,13 @@ fn test_45_fragment_synthesis_compose_hero_compose_item_quick_compose_and_treasu
     assert_eq!(p.inventory.count_by_template(50_105), 5);
 
     // 2. Item synthesis (`ArmFragment`, `GodArmFragment`, `Gem` 3->1) & `quick_compose_from_frag`
-    p.add_item(3_101_101, 40, 110).unwrap(); // 40 arm frags -> 2 weapons (`101101`)
+    p.add_item(3_113_001, 40, 110).unwrap(); // 40 arm frags -> 2 weapons (`113001` Chiến Cuồng Kích)
     p.add_item(3_500_101, 40, 110).unwrap(); // 40 godarm frags -> 1 godarm (`500101`)
     let qc = p.quick_compose_from_frag(None, None, 115).unwrap();
     assert_eq!(qc.created_items.len(), 3);
-    assert_eq!(p.inventory.count_by_template(101_101), 2);
+    assert_eq!(p.inventory.count_by_template(113_001), 2);
     assert_eq!(p.inventory.count_by_template(500_101), 1);
-    assert_eq!(p.inventory.count_by_template(3_101_101), 0);
+    assert_eq!(p.inventory.count_by_template(3_113_001), 0);
 
     p.add_item(1_000_101, 6, 120).unwrap(); // 6 Lv1 gems -> 2 Lv2 gems (`1000102`)
     let gem_out = p.compose_item_from_frag(1_000_101, 2, None, 125).unwrap();
@@ -2071,8 +2071,8 @@ fn test_46_squad_unset_returns_all_slot_gear_trans_hero_keeps_gear_partner_buddy
             .unwrap();
 
     // Equip weapon, helmet, and 2 spirits onto slot 2 (`companion 426`)
-    let w1 = p.add_item(101_101, 1, 100).unwrap()[0].clone();
-    let h1 = p.add_item(102_101, 1, 100).unwrap()[0].clone();
+    let w1 = p.add_item(112_001, 1, 100).unwrap()[0].clone();
+    let h1 = p.add_item(122_001, 1, 100).unwrap()[0].clone();
     let sp1 = p.add_item(200_101, 1, 100).unwrap()[0].clone();
     let sp2 = p.add_item(200_102, 1, 100).unwrap()[0].clone();
 
@@ -2114,7 +2114,7 @@ fn test_46_squad_unset_returns_all_slot_gear_trans_hero_keeps_gear_partner_buddy
     assert!(p.formation.arming[&2].is_empty());
     assert!(p.formation.spirit[&2].is_empty());
     assert_eq!(unset_delta.upserted.len(), 2);
-    assert_eq!(p.inventory.count_by_template(101_101), 1);
+    assert_eq!(p.inventory.count_by_template(112_001), 1);
     assert_eq!(p.inventory.count_by_template(200_101), 1);
 
     // Partner & Buddy lifecycle (`open_partner`, `unset_multi_partner`, `open_buddy`, `set_buddy`, `buddy_lv_up`, `reborn_buddy`)
@@ -2134,7 +2134,7 @@ fn test_46_squad_unset_returns_all_slot_gear_trans_hero_keeps_gear_partner_buddy
     assert_eq!(refunded_cop, 10_000);
 
     // GodAnimal add & remove
-    let ga = p.add_item(600_101, 1, 130).unwrap()[0].clone();
+    let ga = p.add_item(601_001, 1, 130).unwrap()[0].clone();
     p.add_god_animal(1, ga.item_id).unwrap();
     let (rem_ga, _) = p.remove_god_animal(1).unwrap();
     assert_eq!(rem_ga.item_id, ga.item_id);
@@ -2203,11 +2203,11 @@ fn test_48_forge_reinforce_arm_auto_reinforce_slots_1_to_4_only_upgrade_wash_tre
     p.grant_currency(CurrencyType::AwakeArmCoin, 2_000, 100);
 
     // Equip slots 1 (Weapon), 2 (Helmet), AND slots 5 (AttackTreasure), 7 (Awake), 8 (Pet), 9 (GodArm) on squad slot 1
-    let wep = p.add_item(101_101, 1, 100).unwrap()[0].clone();
-    let helm = p.add_item(102_101, 1, 100).unwrap()[0].clone();
+    let wep = p.add_item(112_001, 1, 100).unwrap()[0].clone();
+    let helm = p.add_item(122_001, 1, 100).unwrap()[0].clone();
     let treas = p.add_item(182_001, 1, 100).unwrap()[0].clone();
-    let awake = p.add_item(300_101, 1, 100).unwrap()[0].clone();
-    let pet = p.add_item(400_101, 1, 100).unwrap()[0].clone();
+    let awake = p.add_item(304_001, 1, 100).unwrap()[0].clone();
+    let pet = p.add_item(430_001, 1, 100).unwrap()[0].clone();
     let godarm = p.add_item(500_101, 1, 100).unwrap()[0].clone();
 
     p.add_arming(1, EquipSlotType::Weapon, wep.item_id).unwrap();
@@ -2316,7 +2316,7 @@ fn test_49_storage_and_wal_roundtrip_preserves_raffle_state_slot_gear_and_all_cu
                 p.open_randgift_box_by_gold(33_002, 2, 1_700_000_050)?;
                 let sp = p.add_item(200_101, 1, 1_700_000_050)?[0].clone();
                 p.add_spirit(1, 1, sp.item_id)?;
-                let ga = p.add_item(600_101, 1, 1_700_000_050)?[0].clone();
+                let ga = p.add_item(601_001, 1, 1_700_000_050)?[0].clone();
                 p.add_god_animal(1, ga.item_id)?;
                 Ok(())
             })
@@ -2341,7 +2341,7 @@ fn test_49_storage_and_wal_roundtrip_preserves_raffle_state_slot_gear_and_all_cu
     assert_eq!(p.formation.spirit[&1][&1].item_template_id, 200_101);
     assert_eq!(
         p.formation.godanimal[&1].as_ref().unwrap().item_template_id,
-        600_101
+        601_001
     );
 }
 

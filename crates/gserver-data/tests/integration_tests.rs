@@ -573,37 +573,67 @@ fn test_25_babeltime_cell_plaintext_and_corrupted_header_errors() {
     assert_eq!(err_key.status, DecryptStatus::InvalidKeyIndex);
 }
 
-// 26. Programmatic validation report across all 801 `timeMachine_hero` rows & `curated_templates.json`
+// 26. Programmatic validation report across all 919 `hero.db` + `timeMachine_hero.db` rows & `skill.db`
 #[test]
-fn test_26_validate_all_801_hero_skill_mappings_summary_report() {
+fn test_26_validate_all_919_hero_skill_mappings_summary_report() {
     let report = gserver_data::validate_embedded_hero_skill_mappings();
-    assert_eq!(report.total_templates_inspected, 801);
-    assert_eq!(report.valid_normal_skill_count, 799);
-    assert_eq!(report.valid_rage_skill_count, 799);
-    assert_eq!(report.fully_valid_hero_count, 799);
-    assert_eq!(report.missing_or_invalid_template_count, 2);
-    assert_eq!(report.missing_or_invalid_skill_ref_count, 4);
-    assert_eq!(report.fallback_template_count, 2);
-    assert_eq!(report.fallback_skill_slot_count, 4);
-    assert_eq!(report.validated_skill_set_size, 2270);
+    assert_eq!(report.total_templates_inspected, 919);
+    assert_eq!(report.valid_normal_skill_count, 911);
+    assert_eq!(report.valid_rage_skill_count, 911);
+    assert_eq!(report.fully_valid_hero_count, 911);
+    assert_eq!(report.missing_or_invalid_template_count, 8);
+    assert_eq!(report.missing_or_invalid_skill_ref_count, 16);
+    assert_eq!(report.fallback_template_count, 8);
+    assert_eq!(report.fallback_skill_slot_count, 16);
+    assert_eq!(report.validated_skill_set_size, 8358);
 
-    // Exactly 2 templates in `timeMachine_hero` explicitly have null `com_atk`/`angry_atk`:
-    // htid=667 (`Chân-Thủy Kính`, is_show=false) and htid=1002 (`Ma Long`, event dragon).
-    let missing_ids: Vec<u32> = report
+    // Exactly 8 templates across `hero.db` + `timeMachine_hero.db` safely fall back to `(1001, 2001)`:
+    // - `htid=283` (`Vương Việt`: `28302`/`28301` absent from `skill.db`)
+    // - `htid=501` (`Trương Nhiệm`: `50102`/`50101` absent from `skill.db`)
+    // - `htid=667` (`Chân-Thủy Kính`), `1002` (`Ma Long`), `10103..=10106` (`Quân Sư *`): null `com_atk`/`angry_atk`
+    let fallback_ids: Vec<u32> = report
         .missing_or_invalid_details
         .iter()
         .map(|d| d.htid)
         .collect();
-    assert_eq!(missing_ids, vec![667, 1002]);
+    assert_eq!(
+        fallback_ids,
+        vec![283, 501, 667, 1002, 10103, 10104, 10105, 10106]
+    );
     for d in &report.missing_or_invalid_details {
-        assert_eq!(
-            d.normal_error,
-            Some(gserver_data::SkillIdValidationError::Missing)
-        );
-        assert_eq!(
-            d.rage_error,
-            Some(gserver_data::SkillIdValidationError::Missing)
-        );
+        match d.htid {
+            283 => {
+                assert_eq!(
+                    d.normal_error,
+                    Some(gserver_data::SkillIdValidationError::Unvalidated(28302))
+                );
+                assert_eq!(
+                    d.rage_error,
+                    Some(gserver_data::SkillIdValidationError::Unvalidated(28301))
+                );
+            }
+            501 => {
+                assert_eq!(
+                    d.normal_error,
+                    Some(gserver_data::SkillIdValidationError::Unvalidated(50102))
+                );
+                assert_eq!(
+                    d.rage_error,
+                    Some(gserver_data::SkillIdValidationError::Unvalidated(50101))
+                );
+            }
+            667 | 1002 | 10103..=10106 => {
+                assert_eq!(
+                    d.normal_error,
+                    Some(gserver_data::SkillIdValidationError::Missing)
+                );
+                assert_eq!(
+                    d.rage_error,
+                    Some(gserver_data::SkillIdValidationError::Missing)
+                );
+            }
+            other => panic!("unexpected fallback htid={other}"),
+        }
         assert_eq!(
             d.resolved_normal_skill_id,
             gserver_data::FALLBACK_NORMAL_SKILL_ID
@@ -613,6 +643,22 @@ fn test_26_validate_all_801_hero_skill_mappings_summary_report() {
             gserver_data::FALLBACK_RAGE_SKILL_ID
         );
     }
+
+    // Standard-only heroes (`37..=40`, `6101+`) resolve directly from `hero.db` with `skill.db`-verified IDs
+    assert_eq!(
+        (
+            gserver_data::resolve_hero_battle_skills(37).normal_skill_id,
+            gserver_data::resolve_hero_battle_skills(37).rage_skill_id
+        ),
+        (353, 355)
+    );
+    assert_eq!(
+        (
+            gserver_data::resolve_hero_battle_skills(6101).normal_skill_id,
+            gserver_data::resolve_hero_battle_skills(6101).rage_skill_id
+        ),
+        (6610102, 6610101)
+    );
 
     // 100% of curated protagonists (`1..=36`) and curated hero tiers (330 distinct htids) are valid
     assert_eq!(report.curated_protagonist_templates_count, 2);
@@ -665,12 +711,12 @@ fn test_27_table_driven_authentic_hero_and_tier_battle_skills() {
         (3101, 0, 5410102, 5410101, "Thần-Trương Liêu (Dark-Gold)"),
         (4101, 0, 5510102, 5510101, "Ma-Trương Liêu (Purple-Gold)"),
         (5101, 0, 5610102, 5610101, "Tiên-Trương Liêu (Color-Gold)"),
-        (6101, 0, 5610102, 5610101, "Tray-Gold Trương Liêu inherited"),
-        (8101, 0, 5610102, 5610101, "Iron-Gold Trương Liêu inherited"),
+        (6101, 0, 6610102, 6610101, "Tôn-Trương Liêu (Tray-Gold direct hero.db)"),
+        (8101, 0, 7610102, 7610101, "Iron-Gold Trương Liêu (direct hero.db)"),
         (102, 0, 10202, 10201, "Tư Mã Ý"),
         (103, 0, 10302, 10301, "Quách Gia base"),
         (1103, 0, 110302, 110301, "Quách Gia Red evolved"),
-        (7103, 0, 5610302, 5610301, "Gild-Gold Quách Gia inherited"),
+        (7103, 0, 7610302, 7610301, "Gild-Gold Quách Gia (direct hero.db)"),
         (106, 0, 10602, 10601, "Tào Tháo"),
         (201, 0, 20102, 20101, "Triệu Vân base"),
         (2201, 0, 5320102, 5320101, "Thánh-Triệu Vân"),

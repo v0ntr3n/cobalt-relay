@@ -773,12 +773,68 @@ impl ServerWorld {
 
 
 
+            "lordwar.getLordInfo" | "crossClanBattle.getInfo" => {
+                let ret_val = Value::map([
+                    ("ret", Value::String("no".into())),
+                    ("round", Value::Int(0)),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "crossClanBattle.getPromotionInfo" => {
+                let ret_val = Value::map([
+                    ("arrProGuild", Value::empty_array()),
+                    ("round", Value::Int(0)),
+                    ("status", Value::Int(0)),
+                    ("subRound", Value::Int(0)),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "shareInvite.getInfo" | "activityShareInvite.getInfo" => {
+                let ret_val = Value::map([
+                    ("va_rec_share", Value::empty_array()),
+                    ("va_rec_invite", Value::empty_array()),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "activity4YearBonFire.getInfo" => {
+                let ret_val = Value::map([
+                    ("score", Value::Int(0)),
+                    ("num", Value::Int(0)),
+                    ("position", Value::Int(0)),
+                    ("total_num", Value::Int(0)),
+                    ("va_reward", Value::empty_array()),
+                    ("va_server_reward", Value::empty_array()),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "activityBinding.getInfo" => {
+                let ret_val = Value::map([
+                    ("isOpen", Value::Bool(false)),
+                    ("isBind", Value::Int(1)),
+                    ("isReceive", Value::Int(1)),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "godAnimalAdventure.getInfo" => {
+                Self::ok_reply(req, session, Value::String("not open".into()), now_i64)
+            }
+
             "opencarnival.getOpenAchieve"
+            | "opencarnivaltwo.getOpenAchieve"
+            | "opencarnivalthree.getOpenAchieve"
+            | "friendEnergy.getReceiveEnergyList"
+            | "friend.getRequestFriendList"
+            | "friend.getRecommendFriendList"
+            | "friend.getBlackList"
+            | "friend.findFriend"
             | "lordwar.getTempleInfo"
             | "crossClanBattle.getTempleInfo"
-            | "crossClanBattle.getPromotionInfo"
             | "activityAnswer.getInfo"
-            | "lordwar.getLordInfo"
             | "bingfu.getInfo"
             | "heroSkin.getAllHeroSkin"
             | "share.getSharedInfo"
@@ -790,7 +846,6 @@ impl ServerWorld {
             | "festivalYuanXiao.getInfo"
             | "activityFestivalValentine.getInfo"
             | "activitySevenStar.getInfo"
-            | "activityBinding.getInfo"
             | "activityPower.getInfo"
             | "joss.getJossInfo"
             | "clanRobGrain.getMyInfo"
@@ -803,12 +858,9 @@ impl ServerWorld {
             | "juBaoPen.getInfo"
             | "activityRechargeCustomize.getInfo"
             | "activityTimeLimitGift.getInfo"
-            | "activity4YearBonFire.getInfo"
             | "activityPhoto.getInfo"
             | "activityForwardPurchase.getInfo"
-            | "godAnimalAdventure.getInfo"
-            | "activityAnniversary6SignIn.getInfo"
-            | "shareInvite.getInfo" => {
+            | "activityAnniversary6SignIn.getInfo" => {
                 Self::ok_reply(req, session, Value::empty_array(), now_i64)
             }
 
@@ -822,7 +874,17 @@ impl ServerWorld {
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
 
-            "barrage.enterRoom" => Self::ok_reply(req, session, Value::Bool(true), now_i64),
+            "barrage.enterRoom" | "newYearGift.enter" | "newYearGift.leave" => {
+                Self::ok_reply(req, session, Value::Bool(true), now_i64)
+            }
+
+            "newYearGift.getInfo" => {
+                let ret_val = Value::map([
+                    ("box_info", Value::empty_array()),
+                    ("recive_info", Value::empty_array()),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
 
             "barrage.getBarrageRecord" => {
                 Self::ok_reply(req, session, Value::empty_array(), now_i64)
@@ -872,7 +934,10 @@ impl ServerWorld {
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
 
-            "collection.getInfo" => {
+            "collection.getInfo"
+            | "collection.getOtherInfo"
+            | "top.getOtherCollectionInfo"
+            | "book.getBookInfo" => {
                 let score_reward_status = Value::map([
                     ("page_1", Value::empty_array()),
                     ("page_2", Value::empty_array()),
@@ -918,6 +983,8 @@ impl ServerWorld {
             }
 
 
+
+            "friend.refuseAllFriend" => Self::ok_reply(req, session, Value::String("ok".into()), now_i64),
 
             "friend.getFriendInfo" => {
                 let ret_val = Value::map([

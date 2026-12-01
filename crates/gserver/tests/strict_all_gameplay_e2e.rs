@@ -2917,6 +2917,21 @@ fn wave2_raffle_shops_vip_and_s2c_ordering_e2e() {
         "ok"
     );
 
+    // Verify strict-RPC town/barrage/friend/carnival probes return err="ok" with expected shapes
+    for m in [
+        "newYearGift.enter",
+        "newYearGift.leave",
+        "newYearGift.getInfo",
+        "friendEnergy.getReceiveEnergyList",
+        "friend.getRequestFriendList",
+        "friend.getRecommendFriendList",
+        "opencarnivaltwo.getOpenAchieve",
+        "opencarnivalthree.getOpenAchieve",
+    ] {
+        let resp = client.call_rpc(m, vec![], false);
+        assert_eq!(resp.err, "ok", "strict-rpc rejected {m}: err={}", resp.err);
+    }
+
     drop(client);
     server.shutdown();
 }
@@ -2950,18 +2965,18 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         "/item 3220022 2",
         "/item 3220023 2",
         "/item 3200105 20",
-        "/item 3300101 40",
+        "/item 3304001 40",
         "/item 3500401 80",
-        "/item 3400101 80",
-        "/item 3600101 50",
-        "/item 5500101 50",
-        "/item 1000001 6",
+        "/item 3430001 80",
+        "/item 3601001 50",
+        "/item 5500001 50",
+        "/item 1000101 6",
         "/item 10001 5",
         "/item 701001 2",
         "/item 50406 80",
         "/item 200101 1",
         "/item 200102 1",
-        "/item 1400101 1",
+        "/item 1400001 1",
         "/item 182003 1",
         "/item 10010 500",
         "/item 10014 50",
@@ -3194,7 +3209,7 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         client
             .call_rpc(
                 "tmExchange.composeAwake",
-                vec![Value::Int(3_300_101), Value::Int(1)],
+                vec![Value::Int(3_304_001), Value::Int(1)],
                 false,
             )
             .err,
@@ -3222,7 +3237,7 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         client
             .call_rpc(
                 "tmExchange.composePet",
-                vec![Value::Int(3_400_101), Value::Int(2)],
+                vec![Value::Int(3_430_001), Value::Int(2)],
                 false,
             )
             .err,
@@ -3232,7 +3247,7 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         client
             .call_rpc(
                 "tmExchange.composeGodAnimal",
-                vec![Value::Int(3_600_101), Value::Int(1)],
+                vec![Value::Int(3_601_001), Value::Int(1)],
                 false,
             )
             .err,
@@ -3242,7 +3257,7 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         client
             .call_rpc(
                 "tmExchange.composeTopAnimal",
-                vec![Value::Int(5_500_101), Value::Int(1)],
+                vec![Value::Int(5_500_001), Value::Int(1)],
                 false,
             )
             .err,
@@ -3252,7 +3267,7 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         client
             .call_rpc(
                 "tmExchange.composeGem",
-                vec![Value::Int(1_000_001), Value::Int(1)],
+                vec![Value::Int(1_000_101), Value::Int(1)],
                 false,
             )
             .err,
@@ -3420,8 +3435,8 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
     let (_, iid_treas) = find_bag_entry_by_tid(&bag1, "treasure", 182_001).expect("starter treasure");
     let (_, iid_mat_treas) =
         find_bag_entry_by_tid(&bag1, "treasure", 182_003).expect("material treasure");
-    let (_, iid_ga) = find_bag_entry_by_tid(&bag1, "god_animal", 600_101).expect("600101 godAnimal");
-    let (_, iid_ta) = find_bag_entry_by_tid(&bag1, "top_animal", 5_400_101).expect("5400101 topAnimal");
+    let (_, iid_ga) = find_bag_entry_by_tid(&bag1, "god_animal", 601_001).expect("600101 godAnimal");
+    let (_, iid_ta) = find_bag_entry_by_tid(&bag1, "top_animal", 5_400_001).expect("5400101 topAnimal");
     let (_, iid_sp1) = find_bag_entry_by_tid(&bag1, "spirit", 200_101).expect("200101 spirit");
 
     assert_eq!(
@@ -3787,8 +3802,8 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
     );
 
     let bag2 = client.call_rpc("tmBag.bagInfo", vec![], false).ret;
-    // Collect two Awake (`300_101`), two GodArm (`500_401`), two Pet (`400_101`), crafted Arm (`113_002`),
-    // crafted Treasure (`182_002`), Spirit (`200_102`), SoulSkill (`1_400_101`)
+    // Collect two Awake (`304_001`), two GodArm (`500_401`), two Pet (`430_001`), crafted Arm (`113_002`),
+    // crafted Treasure (`182_002`), Spirit (`200_102`), SoulSkill (`1_400_001`)
     let collect_iids = |sub: &str, tid: i64| -> Vec<i32> {
         let mut out = Vec::new();
         if let Some(Value::Object(m)) = bag2.get_field(sub) {
@@ -3802,15 +3817,15 @@ fn wave2_bag_sell_use_openbox_furnace_compose_squad_hero_forge_tm_e2e() {
         }
         out
     };
-    let awake_ids = collect_iids("awake", 300_101);
+    let awake_ids = collect_iids("awake", 304_001);
     let godarm_ids = collect_iids("god_arm", 500_401);
-    let pet_ids = collect_iids("pet", 400_101);
+    let pet_ids = collect_iids("pet", 430_001);
     let arm_113002 = collect_iids("arm", 113_002);
     let tr_182002 = collect_iids("treasure", 182_002);
     let sp_200102 = collect_iids("spirit", 200_102);
-    let ss_1400101 = collect_iids("soul_skill", 1_400_101);
+    let ss_1400101 = collect_iids("soul_skill", 1_400_001);
 
-    // Decompose first Awake (`300_101`) & first GodArm (`500_401`) -> grants `AwakeArmCoin` & `GodarmCoin`,
+    // Decompose first Awake (`304_001`) & first GodArm (`500_401`) -> grants `AwakeArmCoin` & `GodarmCoin`,
     // then upgrade the second Awake & second GodArm, then Reborn them!
     assert_eq!(
         client
@@ -5402,4 +5417,285 @@ fn active_events_instant_buy_welfare_passes_vip_and_wal_restart_e2e() {
 
     drop(cold_client);
     server2.shutdown();
+}
+
+#[test]
+fn issue_10_and_issue_3_login_init_rpcs_db_ids_and_authentic_skills_e2e() {
+    let tmp = TempDirGuard::new("issue10_3");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict RunningServer");
+    let (pid, hash, _) = strict_auth_account(server.http_addr, "issue10_acc", "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid)),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Issue10Hero".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // 1. Starter bag verification (`item.db` + `timeMachine_item.db`): NO `101101`, all 6 equip slots valid!
+    let bag = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    for sub in ["arm", "treasure", "item", "fragment", "soul"] {
+        if let Some(Value::Object(m)) = bag.get_field(sub) {
+            for (_, v) in m.iter() {
+                let tid = v.get_field("item_template_id").and_then(Value::as_i64).unwrap_or(0);
+                assert_ne!(tid, 101_101, "invalid item_arm 101101 must never appear in bag");
+                assert_ne!(tid, 3_100_001, "invalid fragment 3100001 must never appear in bag");
+                assert_ne!(tid, 1_200_001, "invalid pill 1200001 must never appear in bag");
+            }
+        }
+    }
+    for arm_tid in [112_001i64, 122_001, 132_001, 142_001] {
+        assert!(
+            find_bag_entry_by_tid(&bag, "arm", arm_tid).is_some(),
+            "missing valid starter arm tid={arm_tid}"
+        );
+    }
+    for tr_tid in [182_001i64, 192_001] {
+        assert!(
+            find_bag_entry_by_tid(&bag, "treasure", tr_tid).is_some(),
+            "missing valid starter treasure tid={tr_tid}"
+        );
+    }
+
+    // 2. `collection.getInfo`, `tmCollection.getInfo`, `collection.getOtherInfo`, `book.getBookInfo`
+    for col_rpc in [
+        "collection.getInfo",
+        "tmCollection.getInfo",
+        "collection.getOtherInfo",
+        "book.getBookInfo",
+    ] {
+        let col = client.call_rpc(col_rpc, vec![], false);
+        assert_eq!(col.err, "ok", "{col_rpc} failed");
+        for cat in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+            assert!(
+                col.ret.get_field(cat).is_some(),
+                "{col_rpc} missing category {cat}"
+            );
+        }
+        let srs = col.ret.get_field("scoreRewardStatus").expect("scoreRewardStatus");
+        for p in ["page_1", "page_2", "page_3", "page_4", "page_5"] {
+            assert!(srs.get_field(p).is_some(), "{col_rpc} missing {p}");
+        }
+        assert_eq!(col.ret.get_field("likedNum").and_then(Value::as_i64), Some(0));
+        assert_eq!(col.ret.get_field("todayLikeNum").and_then(Value::as_i64), Some(0));
+    }
+
+    // 3. Shop RPCs (`shop.getInfo`, `tmShop.getInfo`, `shop.getShopInfo`, `arenashop`, `soulshop`, `mysteryshop`)
+    // Verify 2D `va_shop` (`[ [ {idx, id, num}, ... ] ]`) and integer `goods_key = 0` on real shops!
+    for (shop_rpc, args) in [
+        ("shop.getInfo", vec![Value::Int(2)]),
+        ("tmShop.getInfo", vec![Value::Int(7)]),
+        ("shop.getShopInfo", vec![]),
+        ("arenashop.getShopInfo", vec![]),
+        ("soulshop.getShopInfo", vec![]),
+        ("mysteryshop.getShopInfo", vec![]),
+    ] {
+        let s = client.call_rpc(shop_rpc, args, false);
+        assert_eq!(s.err, "ok", "{shop_rpc} failed");
+        assert_eq!(s.ret.get_field("goods_key").and_then(Value::as_i64), Some(0));
+        let Some(Value::Array { dense: groups, .. }) = s.ret.get_field("va_shop") else {
+            panic!("{shop_rpc} va_shop must be outer dense array");
+        };
+        assert!(!groups.is_empty(), "{shop_rpc} va_shop must have group[0]");
+        let Value::Array { dense: items, .. } = &groups[0] else {
+            panic!("{shop_rpc} va_shop[1] must be inner dense array of item tables");
+        };
+        assert!(!items.is_empty());
+        assert!(items[0].get_field("idx").and_then(Value::as_i64).is_some());
+        assert!(items[0].get_field("id").and_then(Value::as_i64).is_some());
+        assert!(items[0].get_field("num").and_then(Value::as_i64).is_some());
+    }
+
+    // 4. `sign.getInfo` (`rechargeRmb`), `dota.getInfo` & `discover.getRewardCity` (`elite_max_layer`),
+    // `achievements.getShowAchievements`, `raffle.getInfo`, `praise.getPraiseInfo`, `lordwar.*`,
+    // `crossClanBattle.*`, `awakeCopy.getAwakeCopyInfo`, `activityRechargeRebate.getInfo`,
+    // `brochureStrategy.getInfo`, `dailyDiscount.getInfo`, `shareInvite.getInfo`, `activityBinding.getInfo`
+    let sign = client.call_rpc("sign.getInfo", vec![], false).ret;
+    assert_eq!(sign.get_field("rechargeRmb").and_then(Value::as_i64), Some(0));
+    assert!(sign.get_field("va_recharge_sign").is_some());
+
+    let dota = client.call_rpc("dota.getInfo", vec![], false).ret;
+    assert_eq!(dota.get_field("elite_max_layer").and_then(Value::as_i64), Some(0));
+
+    let disc = client.call_rpc("discover.getRewardCity", vec![], false).ret;
+    assert_eq!(disc.get_field("elite_max_layer").and_then(Value::as_i64), Some(0));
+
+    let ach = client.call_rpc("achievements.getShowAchievements", vec![], false).ret;
+    assert!(ach.get_field("achievements").is_some());
+    assert!(ach.get_field("have_receive").is_some());
+
+    let raf = client.call_rpc("raffle.getInfo", vec![], false).ret;
+    assert!(raf.get_field("raffle").is_some());
+    assert!(raf.get_field("hot_raffle").is_some());
+    assert!(raf.get_field("red_raffle").is_some());
+
+    let praise = client.call_rpc("praise.getPraiseInfo", vec![], false).ret;
+    assert_eq!(praise.get_field("praise_num").and_then(Value::as_i64), Some(0));
+    assert!(praise.get_field("va_praise").is_some());
+
+    let lw_prom = client.call_rpc("lordwar.getPromotionInfo", vec![], false).ret;
+    assert_eq!(lw_prom.get_field("round").and_then(Value::as_i64), Some(0));
+    let lw_lord = client.call_rpc("lordwar.getLordInfo", vec![], false).ret;
+    assert_eq!(lw_lord.get_field("ret").and_then(Value::as_str), Some("no"));
+    assert_eq!(lw_lord.get_field("round").and_then(Value::as_i64), Some(0));
+
+    let cc_info = client.call_rpc("crossClanBattle.getInfo", vec![], false).ret;
+    assert_eq!(cc_info.get_field("ret").and_then(Value::as_str), Some("no"));
+    assert_eq!(cc_info.get_field("round").and_then(Value::as_i64), Some(0));
+    let cc_prom = client.call_rpc("crossClanBattle.getPromotionInfo", vec![], false).ret;
+    assert!(cc_prom.get_field("arrProGuild").is_some());
+    assert_eq!(cc_prom.get_field("round").and_then(Value::as_i64), Some(0));
+
+    let awake_cp = client.call_rpc("awakeCopy.getAwakeCopyInfo", vec![], false).ret;
+    assert!(awake_cp.get_field("pass_str").is_some());
+    assert_eq!(awake_cp.get_field("last_attack_num").and_then(Value::as_i64), Some(3));
+
+    let rebate = client.call_rpc("activityRechargeRebate.getInfo", vec![], false).ret;
+    assert_eq!(rebate.as_str(), Some("activity_close"));
+
+    let broch = client.call_rpc("brochureStrategy.getInfo", vec![], false).ret;
+    assert_eq!(broch.get_field("brochure_strategy_level").and_then(Value::as_i64), Some(0));
+    assert!(broch.get_field("va_brochure_strategy").is_some());
+    assert!(broch.get_field("va_get_brochure_strategy").is_some());
+
+    let dd = client.call_rpc("dailyDiscount.getInfo", vec![], false).ret;
+    assert!(dd.get_field("productBuy").is_some());
+    assert!(dd.get_field("rechargePointRec").is_some());
+
+    let si = client.call_rpc("shareInvite.getInfo", vec![], false).ret;
+    assert!(si.get_field("va_rec_share").is_some());
+    assert!(si.get_field("va_rec_invite").is_some());
+
+    let bind = client.call_rpc("activityBinding.getInfo", vec![], false).ret;
+    assert_eq!(bind.get_field("isOpen"), Some(&Value::Bool(false)));
+
+    let gaa = client.call_rpc("godAnimalAdventure.getInfo", vec![], false).ret;
+    assert_eq!(gaa.as_str(), Some("not open"));
+
+    // 5. `formation.getSquad` / `formation.getHeroes` / `formation.getExtra` hid consistency with `hero.getAllHeroes`
+    let all_heroes = client.call_rpc("hero.getAllHeroes", vec![], false).ret;
+    for f_rpc in ["formation.getSquad", "formation.getHeroes", "formation.getExtra"] {
+        let f_res = client.call_rpc(f_rpc, vec![], false);
+        assert_eq!(f_res.err, "ok", "{f_rpc} failed");
+        let Value::Array { dense: slots, .. } = f_res.ret else {
+            panic!("{f_rpc} must return dense array");
+        };
+        for slot_val in slots {
+            let hid = slot_val.as_i64().unwrap_or(0);
+            if hid > 0 {
+                assert!(
+                    all_heroes.get_field(&hid.to_string()).is_some(),
+                    "{f_rpc} returned dangling hid={hid} missing from hero.getAllHeroes"
+                );
+            }
+        }
+    }
+
+    // 6. Issue #3: Grant standard-only `6101` (`Tôn-Trương Liêu`) & missing-skill `283` (`Vương Việt`),
+    // deploy them, and verify `copy.attack` emits `6610102/6610101` and safe fallback `1001/2001`!
+    let _ = client.call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/level 50".into())], false);
+    let _ = client.call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/hero 6101".into())], false);
+    let _ = client.call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/hero 283".into())], false);
+    let heroes_now = client.call_rpc("hero.getAllHeroes", vec![], false).ret;
+    let mut hid_6101 = 0i64;
+    let mut hid_283 = 0i64;
+    if let Value::Object(m) = heroes_now {
+        for (k, v) in m.iter() {
+            match v.get_field("htid").and_then(Value::as_i64) {
+                Some(6101) => hid_6101 = k.parse().unwrap(),
+                Some(283) => hid_283 = k.parse().unwrap(),
+                _ => {}
+            }
+        }
+    }
+    assert!(hid_6101 > 0 && hid_283 > 0);
+    assert_eq!(
+        client
+            .call_rpc(
+                "formation.setHeroToPosition",
+                vec![Value::Int(hid_6101 as i32), Value::Int(4)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "formation.setHeroToPosition",
+                vec![Value::Int(hid_283 as i32), Value::Int(5)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+
+    let atk = client
+        .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_101)], false)
+        .ret;
+    let team1 = atk
+        .get_field("battleInfo")
+        .and_then(|b| b.get_field("arrTeam1"))
+        .and_then(|t| match t {
+            Value::Array { dense, .. } => dense.first(),
+            other => other.get_field("1"),
+        })
+        .and_then(|u| u.get_field("arrHero"))
+        .unwrap();
+    let mut saw_6101 = false;
+    let mut saw_283 = false;
+    if let Value::Object(units) = team1 {
+        for (_, u) in units.iter() {
+            let u_htid = u.get_field("htid").and_then(Value::as_i64).unwrap_or(0);
+            let n_sid = u.get_field("normalSkill").and_then(Value::as_i64).unwrap_or(0) as u32;
+            let r_sid = u.get_field("rageSkill").and_then(Value::as_i64).unwrap_or(0) as u32;
+            assert!(gserver_data::is_validated_skill_id(n_sid), "unvalidated normalSkill={n_sid}");
+            assert!(gserver_data::is_validated_skill_id(r_sid), "unvalidated rageSkill={r_sid}");
+            if u_htid == 6101 {
+                assert_eq!((n_sid, r_sid), (6610102, 6610101));
+                saw_6101 = true;
+            } else if u_htid == 283 {
+                assert_eq!((n_sid, r_sid), (1001, 2001));
+                saw_283 = true;
+            }
+        }
+    }
+    assert!(saw_6101 && saw_283, "both 6101 and 283 must appear in battle team1");
+
+    drop(client);
+    server.shutdown();
 }

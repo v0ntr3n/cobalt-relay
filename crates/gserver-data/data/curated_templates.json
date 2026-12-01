@@ -1514,24 +1514,24 @@
       "desc_vi": "Mở nhận 20000 Xu Thời Gian"
     },
     {
-      "item_tid": 20005,
+      "item_tid": 20063,
       "category": "fragment_chest",
       "db_table": "item_direct",
-      "name_vi": "Túi Chọn Mảnh Võ Tướng",
-      "name_en": "Hero Fragment Choice Pouch",
-      "quality": 5,
+      "name_vi": "Túi Chọn Mảnh Hồn 2",
+      "name_en": "Soul Fragment Choice Pouch 2",
+      "quality": 8,
       "stack_limit": 9999,
-      "desc_vi": "Chọn nhận 1 Mảnh Võ Tướng"
+      "desc_vi": "Chọn 1 Mảnh Hồn tương ứng trong túi"
     },
     {
-      "item_tid": 20006,
+      "item_tid": 28100,
       "category": "equipment_chest",
       "db_table": "item_direct",
-      "name_vi": "Túi Chọn Mảnh Trang Bị",
-      "name_en": "Equipment Fragment Choice Pouch",
+      "name_vi": "Gói Mảnh Trang Bị Phẩm 18",
+      "name_en": "Quality 18 Equipment Fragment Choice Pack",
       "quality": 5,
       "stack_limit": 9999,
-      "desc_vi": "Chọn nhận 1 Mảnh Trang Bị"
+      "desc_vi": "Chọn nhận 1 Mảnh Trang Bị Phẩm 18"
     },
     {
       "item_tid": 27403,

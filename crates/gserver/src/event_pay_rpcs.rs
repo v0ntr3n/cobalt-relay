@@ -1351,12 +1351,16 @@ fn build_sign_info_value(profile: &PlayerProfile, now_ts: u64) -> Value {
         ("last_sign_time", u64_to_amf3(last_sign_time)),
         ("sign_time", u64_to_amf3(last_sign_time)),
         ("last_sign_vip_multi", Value::Int(last_vip_multi)),
+        ("vip_multi", Value::Int(last_vip_multi)),
         ("level_sign", Value::Int(lv)),
         ("level_recharge", Value::Int(lv)),
         ("recharge_sign_num", Value::Int(rech_sign_num)),
         ("last_recharge_sign_time", u64_to_amf3(last_rech_sign_time)),
+        ("vip_sign_time", u64_to_amf3(0)),
+        ("rechargeRmb", u64_to_amf3(today_nb)),
         ("today_gold_all", u64_to_amf3(effective_nb)),
         ("acc_got", acc_got),
+        ("va_sign", Value::empty_array()),
         ("va_recharge_sign", va_rs_val),
     ])
 }

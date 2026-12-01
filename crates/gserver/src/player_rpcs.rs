@@ -2327,11 +2327,39 @@ pub fn try_handle_player_rpc(
             let slots: Vec<Value> = (1..=6u8)
                 .map(|slot| {
                     let hid = profile.formation.position.get(&slot).copied().unwrap_or(0);
-                    u64_to_amf3(hid)
+                    let valid_hid = if hid > 0 && profile.heroes.contains_key(&hid) {
+                        hid
+                    } else {
+                        0
+                    };
+                    u64_to_amf3(valid_hid)
                 })
                 .collect();
             Some(Ok(PlayerRpcSuccess {
                 ret: Value::dense_array(slots),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "formation.getExtra" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".to_string()));
+            };
+            let extra_slots: Vec<Value> = (1..=8u8)
+                .map(|slot| {
+                    let hid = profile.formation.partner.get(&slot).copied().unwrap_or(0);
+                    let valid_hid = if hid > 0 && profile.heroes.contains_key(&hid) {
+                        hid
+                    } else {
+                        0
+                    };
+                    u64_to_amf3(valid_hid)
+                })
+                .collect();
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::dense_array(extra_slots),
                 caller_pushes: Vec::new(),
                 peer_pushes: Vec::new(),
                 refresh_roles_pid: None,

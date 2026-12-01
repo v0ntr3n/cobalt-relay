@@ -357,14 +357,30 @@ impl Default for StarterPackConfig {
                     item_template_id: 22_102,
                     count: 10,
                 },
-                // Starter weapon equipment (item_arm: 112001 = Bách Luyện Kiếm, quality=2 -> bag "arm")
+                // Starter 4-slot arm set (`item_arm` + `timeMachine_item_arm`: Weapon/Helmet/Armor/Necklace)
                 StarterItemSeed {
-                    item_template_id: 112_001,
+                    item_template_id: 112_001, // Bách Luyện Kiếm (type=1 weapon)
                     count: 1,
                 },
-                // Starter accessory / treasure (item_treasure: 182001 = Đại Uyển -> bag "treasure")
                 StarterItemSeed {
-                    item_template_id: 182_001,
+                    item_template_id: 122_001, // Thanh Đồng Khôi (type=2 helmet)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 132_001, // Thanh Đồng Giáp (type=3 armor)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 142_001, // Mỹ Ngọc Liên (type=4 necklace)
+                    count: 1,
+                },
+                // Starter 2-slot treasure set (`item_treasure` + `timeMachine_item_treasure`: Horse/Book)
+                StarterItemSeed {
+                    item_template_id: 182_001, // Đại Uyển (type=5 attack treasure)
+                    count: 1,
+                },
+                StarterItemSeed {
+                    item_template_id: 192_001, // Dược Ngư Ấn (type=6 defense treasure)
                     count: 1,
                 },
                 // Starter hero soul fragments (item_soul: 50101 = Mảnh Trương Liêu -> bag "soul")
