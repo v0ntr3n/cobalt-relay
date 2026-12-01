@@ -3344,6 +3344,39 @@ impl ShopEngine {
         }
     }
 
+    fn normalize_free_timer(sheet: &mut PlayerShopSheet, cfg: ShopTypeConfig, now_ts: u64) {
+        if cfg.free_upper_limit == 0 || cfg.free_cd_secs == 0 {
+            sheet.free_num = 0;
+            if sheet.last_free_num_time == 0 || sheet.last_free_num_time > now_ts {
+                sheet.last_free_num_time = now_ts;
+            }
+            return;
+        }
+        if sheet.last_free_num_time == 0 || sheet.last_free_num_time > now_ts {
+            sheet.last_free_num_time = now_ts;
+        }
+        if sheet.free_num >= cfg.free_upper_limit {
+            sheet.free_num = cfg.free_upper_limit;
+            sheet.last_free_num_time = now_ts;
+            return;
+        }
+        let elapsed = now_ts.saturating_sub(sheet.last_free_num_time);
+        let ticks = (elapsed / cfg.free_cd_secs) as u32;
+        if ticks > 0 {
+            sheet.free_num = sheet
+                .free_num
+                .saturating_add(ticks)
+                .min(cfg.free_upper_limit);
+            if sheet.free_num >= cfg.free_upper_limit {
+                sheet.last_free_num_time = now_ts;
+            } else {
+                sheet.last_free_num_time = sheet
+                    .last_free_num_time
+                    .saturating_add(u64::from(ticks) * cfg.free_cd_secs);
+            }
+        }
+    }
+
     fn ensure_sheet_ext(
         &mut self,
         uid: u64,
@@ -3352,11 +3385,11 @@ impl ShopEngine {
         now_ts: u64,
     ) -> &mut PlayerShopSheet {
         let key = Self::sheet_map_key(shop_type, is_time_machine);
+        let cfg = config_for_shop_type(shop_type);
         let rng = &mut self.rng;
         let seq = &mut self.seq;
-        self.sheets.entry((uid, key)).or_insert_with(|| {
+        let sheet = self.sheets.entry((uid, key)).or_insert_with(|| {
             *seq += 1;
-            let cfg = config_for_shop_type(shop_type);
             PlayerShopSheet {
                 shop_type,
                 is_time_machine,
@@ -3374,7 +3407,9 @@ impl ShopEngine {
                 quick_buy_heroes: Vec::new(),
                 offers: Self::generate_offers(rng, shop_type, is_time_machine),
             }
-        })
+        });
+        Self::normalize_free_timer(sheet, cfg, now_ts);
+        sheet
     }
 
     /// Encodes `va_shop` as the exact 1-based nested array expected by `BaseShopData:getShopData()`
@@ -4158,6 +4193,7 @@ impl ShopEngine {
                 }
             }
 
+            let cfg = config_for_shop_type(shop_type);
             let key = Self::sheet_map_key(shop_type, is_tm);
             self.sheets.insert(
                 (uid, key),
@@ -4171,7 +4207,10 @@ impl ShopEngine {
                         .unwrap_or("0")
                         .to_owned(),
                     refresh_epoch: m.get("refresh_epoch").and_then(DtoValue::as_u64).unwrap_or(0),
-                    free_num: m.get("free_num").and_then(DtoValue::as_u32).unwrap_or(0),
+                    free_num: m
+                        .get("free_num")
+                        .and_then(DtoValue::as_u32)
+                        .unwrap_or(cfg.free_upper_limit),
                     refresh_free_num: m
                         .get("refresh_free_num")
                         .and_then(DtoValue::as_u32)
@@ -4918,5 +4957,45 @@ mod tests {
             .buy_pack(&mut p, "weekend", 1, 1, 188, 2, 16012, 5, NOW)
             .unwrap();
         assert_eq!(p.bag.count_by_tid(16012), 5);
+    }
+
+    #[test]
+    fn shop_free_refresh_timer_normalization_and_import_recovery() {
+        let mut shop = ShopEngine::new();
+        let mut p = PlayerState::new(77, "TimerShopper", 1);
+        p.gold = 10_000;
+
+        // Use 1 free refresh on Shop 10 (upper=10, cd=7200) -> free_num=9, last_free_num_time=NOW
+        let _ = shop.get_info(77, 10, NOW);
+        let _ = shop.refresh(&mut p, 10, NOW).unwrap();
+        // Advance 1.5 * 7200 = 10800s -> +1 tick recovered (free_num=10 -> capped, last_free_num_time = NOW+10800)
+        // Use 2 refreshes first so after 1 tick free_num=9 (<10) and we verify exact modulo timer!
+        let _ = shop.refresh(&mut p, 10, NOW + 100).unwrap();
+        let _ = shop.refresh(&mut p, 10, NOW + 200).unwrap();
+        let after = NOW + 200 + 10_800;
+        let info = shop.get_info(77, 10, after);
+        assert_eq!(info.get("free_num").and_then(DtoValue::as_u32), Some(8));
+        let lft = info
+            .get("last_free_num_time")
+            .and_then(DtoValue::as_u64)
+            .unwrap();
+        assert_eq!(lft + 7_200 - after, 3_600, "free timer must always remain > 0");
+
+        // Import state with free_num=4 and stale/zero last_free_num_time -> normalized to now_ts!
+        let exported = shop.export_player_state(77).expect("shop export");
+        let mut shop2 = ShopEngine::new();
+        shop2.import_player_state(77, &exported);
+        if let Some(sheet) = shop2.sheets.get_mut(&(77, 10)) {
+            sheet.free_num = 4;
+            sheet.last_free_num_time = 0;
+        }
+        let info2 = shop2.get_info(77, 10, after);
+        assert_eq!(info2.get("free_num").and_then(DtoValue::as_u32), Some(4));
+        let lft2 = info2
+            .get("last_free_num_time")
+            .and_then(DtoValue::as_u64)
+            .unwrap();
+        assert_eq!(lft2, after);
+        assert!(lft2 + 7_200 > after);
     }
 }

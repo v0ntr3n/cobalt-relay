@@ -1080,10 +1080,10 @@ impl PlayerState {
             copper: 100_000,
             execution: 120,
             execution_max: 120,
-            execution_time: 1_795_500_000,
+            execution_time: 0,
             energy: 30,
             energy_max: 30,
-            energy_time: 1_795_500_000,
+            energy_time: 0,
             prestige: 0,
             arena_coin: 0,
             hero_soul: 0,
@@ -1483,6 +1483,10 @@ impl PlayerState {
             18 => {
                 self.energy = self.energy.saturating_add(amount as u32);
                 ("energy", DtoValue::from(self.energy))
+            }
+            19 => {
+                self.boss_coin = self.boss_coin.saturating_add(amount);
+                ("boss_coin", DtoValue::from(self.boss_coin))
             }
             20 => {
                 self.awake_coin = self.awake_coin.saturating_add(amount);

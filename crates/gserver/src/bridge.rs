@@ -959,7 +959,7 @@ pub fn export_gameplay_engines_to_profile(
     uid: u64,
     profile: &mut PlayerProfile,
 ) {
-    let entries: [(&str, Option<DtoValue>); 10] = [
+    let entries: [(&str, Option<DtoValue>); 11] = [
         ("gp_arena", gameplay.arena.export_player_state(uid)),
         ("gp_mail", gameplay.mail_center.export_player_state(uid)),
         ("gp_shop", gameplay.shop.export_player_state(uid)),
@@ -970,6 +970,7 @@ pub fn export_gameplay_engines_to_profile(
         ("gp_daily_task", gameplay.daily_task.export_player_state(uid)),
         ("gp_achievements", gameplay.achievements.export_player_state(uid)),
         ("gp_eat_chicken", gameplay.eat_chicken.export_player_state(uid)),
+        ("gp_find_back", gameplay.find_back.export_player_state(uid)),
     ];
     for (key, val_opt) in entries {
         if let Some(val) = val_opt {
@@ -1033,6 +1034,11 @@ pub fn import_gameplay_engines_from_profile(
     if let Some(v) = profile.raffle_state.get("gp_eat_chicken") {
         gameplay
             .eat_chicken
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_find_back") {
+        gameplay
+            .find_back
             .import_player_state(uid, &player_json_to_dto(v));
     }
 }

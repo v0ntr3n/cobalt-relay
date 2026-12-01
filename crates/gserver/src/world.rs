@@ -995,7 +995,9 @@ impl ServerWorld {
 
 
 
-            "lordwar.getLordInfo" | "crossClanBattle.getInfo" => {
+            "lordwar.getLordInfo"
+            | "crossClanBattle.getInfo"
+            | "crossClanBattle.getMyInfo" => {
                 let ret_val = Value::map([
                     ("ret", Value::String("no".into())),
                     ("round", Value::Int(0)),
@@ -1449,6 +1451,433 @@ impl ServerWorld {
                 ]);
                 Self::ok_reply(req, session, ret_val, now_i64)
             }
+
+            "classicWar.getClassicWarInfo" => {
+                let (uname, htid, fc, lv) = guard.store.get_player(uid).map_or_else(
+                    || ("ChuaCong".to_string(), 1i32, 1_000u64, 1i32),
+                    |p| {
+                        (
+                            p.uname.clone(),
+                            p.utid.max(1) as i32,
+                            p.fc,
+                            p.level.max(1) as i32,
+                        )
+                    },
+                );
+                let time_cfg = Value::map([
+                    ("period_bgn_time", u64_to_amf3(now_ts.saturating_sub(86_400))),
+                    ("attack_end_time", u64_to_amf3(now_ts + 5 * 86_400)),
+                    ("reward_end_time", u64_to_amf3(now_ts + 6 * 86_400)),
+                    ("period_end_time", u64_to_amf3(now_ts + 7 * 86_400)),
+                ]);
+                let ret_val = Value::map([
+                    ("ret", Value::String("ok".into())),
+                    ("uname", Value::String(uname)),
+                    ("htid", Value::Int(htid)),
+                    ("fight_force", u64_to_amf3(fc)),
+                    ("no_reward_num", Value::Int(0)),
+                    ("rank", Value::Int(0)),
+                    ("top_rank", Value::Int(0)),
+                    ("reward_num", Value::Int(0)),
+                    ("buy_num", Value::Int(0)),
+                    ("point", Value::Int(0)),
+                    ("team_title", Value::Int(1)),
+                    ("today_level", Value::Int(lv)),
+                    ("reward_info", Value::empty_array()),
+                    ("myTeamInfo", Value::map([("ret", Value::String("no".into()))])),
+                    ("time_config", time_cfg),
+                ]);
+                Self::ok_reply(req, session, ret_val, now_i64)
+            }
+
+            "activityFestivalCouplet.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("reward", Value::Int(0)),
+                    (
+                        "today",
+                        Value::dense_array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+                    ),
+                ]),
+                now_i64,
+            ),
+
+            "kingRoad.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("va_copy", Value::empty_array()),
+                    ("pass_num", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "guild.getMemberInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::String("not_In_Guild".into()),
+                now_i64,
+            ),
+
+            "mine.getSelfInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("selfInfo", Value::empty_array())]),
+                now_i64,
+            ),
+
+            "guildarmy.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    (
+                        "user",
+                        Value::map([
+                            ("score", Value::Int(0)),
+                            ("stop_num", Value::Int(0)),
+                            ("va_score_reward", Value::empty_array()),
+                        ]),
+                    ),
+                    ("army", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "celebration.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    (
+                        "user",
+                        Value::dense_array(vec![Value::map([
+                            ("va_reward", Value::empty_array()),
+                            ("va_world", Value::empty_array()),
+                            ("weight", Value::Int(0)),
+                            ("end_time", u64_to_amf3(now_ts + 7 * 86_400)),
+                        ])]),
+                    ),
+                    (
+                        "world",
+                        Value::dense_array(vec![Value::map([("weight", Value::Int(0))])]),
+                    ),
+                ]),
+                now_i64,
+            ),
+
+            "activityFestivalFireworks.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("va_firework_exchange", Value::empty_array()),
+                    ("va_unrecv", Value::empty_array()),
+                    ("va_firework_set", Value::empty_array()),
+                    ("recv_times", Value::Int(0)),
+                    ("start_time", u64_to_amf3(now_ts.saturating_sub(86_400))),
+                    ("end_time", u64_to_amf3(now_ts + 7 * 86_400)),
+                ]),
+                now_i64,
+            ),
+
+            "worldarena.getWorldArenaState" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("isClose", Value::Bool(true))]),
+                now_i64,
+            ),
+
+            "worldarena.getWorldArenaInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("isClose", Value::Bool(true)),
+                    ("stage", Value::String("before_signup".into())),
+                    ("atk_num", Value::Int(10)),
+                    ("last_recover_time", u64_to_amf3(now_ts)),
+                    ("silver_reset_num", Value::Int(0)),
+                    ("last_silver_reset_time", u64_to_amf3(now_ts)),
+                    (
+                        "extra",
+                        Value::map([
+                            ("player", Value::empty_array()),
+                            ("topPlayer", Value::empty_array()),
+                        ]),
+                    ),
+                ]),
+                now_i64,
+            ),
+
+            "book.getAllData" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("va_tids", Value::empty_array()),
+                    ("va_progress", Value::empty_array()),
+                    ("reset_count", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "book.getBaseData" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("va_tids", Value::empty_array())]),
+                now_i64,
+            ),
+
+            "passcity.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("max_no_kill_layer", Value::Int(0)),
+                    ("max_layer", Value::Int(0)),
+                    ("begin_layer", Value::Int(0)),
+                    ("now_layer", Value::Int(0)),
+                    ("stage", Value::Int(2)),
+                    ("attack_num", Value::Int(0)),
+                    ("recover_num", Value::Int(0)),
+                    ("recover_num_free", Value::Int(0)),
+                    ("buy_attack_num", Value::Int(0)),
+                    ("elite_attack_num", Value::Int(0)),
+                    ("elite_buy_attack_num", Value::Int(0)),
+                    ("elite_max_layer", Value::Int(0)),
+                    ("elite_cur_layer", Value::Int(0)),
+                    ("end_layer", Value::Int(0)),
+                    ("va_list", Value::empty_array()),
+                    ("va_position", Value::empty_array()),
+                    (
+                        "va_team",
+                        Value::map([("arrHero", Value::empty_array())]),
+                    ),
+                    ("va_box", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "heroLegend.getInfo" | "survival.getInfo" | "happyLottery.getInfo" => {
+                Self::ok_reply(req, session, Value::empty_array(), now_i64)
+            }
+
+            "heroLegendCopy.getList" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("buy_num", Value::Int(0)),
+                    ("left_num", Value::Int(3)),
+                    ("attack_num", Value::Int(0)),
+                    ("copyData", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "worldTrinity.getNoticeInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("haveTeam", Value::Bool(false))]),
+                now_i64,
+            ),
+
+            "worldRank.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("ret", Value::String("no".into())),
+                    ("score", Value::Int(0)),
+                    ("max_score", Value::Int(0)),
+                    ("reward_time", Value::Int(0)),
+                    ("inner_rank", Value::Int(0)),
+                    ("cross_rank", Value::Int(0)),
+                    ("point", Value::Int(0)),
+                    ("is_skip", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "starSoul.getStarSoul" => Self::ok_reply(
+                req,
+                session,
+                Value::dense_array(vec![
+                    Value::empty_array(),
+                    Value::empty_array(),
+                    Value::map([("reset_num", Value::Int(0))]),
+                ]),
+                now_i64,
+            ),
+
+            "worldperson.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("stage", Value::String("cult".into())),
+                    ("topList", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "godarmMonster.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("total_count", Value::Int(0)),
+                    ("max_layer", Value::Int(0)),
+                    ("buy_count", Value::Int(0)),
+                    ("attack_count", Value::Int(0)),
+                    ("last_layer", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "contest.getContestInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("ret", Value::String("data_empty".into()))]),
+                now_i64,
+            ),
+
+            "worldMine.getMyInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("teamId", Value::Int(0)),
+                    ("selfInfo", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "animalCopy.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("reset_num", Value::Int(0)),
+                    ("challenge_num", Value::Int(0)),
+                    ("pass_layer", Value::Int(0)),
+                    ("cur_layer", Value::Int(1)),
+                    ("cur_pos", Value::Int(0)),
+                    ("challenge_buy_num", Value::Int(0)),
+                    ("va_box", Value::empty_array()),
+                    ("is_skip", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "trialRoad.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("errCode", Value::String("ok".into())),
+                    ("begin_time", u64_to_amf3(now_ts.saturating_sub(86_400))),
+                    ("score", Value::Int(0)),
+                    ("last_score", Value::Int(0)),
+                    ("hp", Value::Int(3)),
+                    ("attack_time", Value::Int(0)),
+                    ("refresh_enemy_time", Value::Int(0)),
+                    ("refresh_free_num", Value::Int(0)),
+                    ("repel_free_num", Value::Int(0)),
+                    ("repel_pay_num", Value::Int(0)),
+                    ("va_map", Value::empty_array()),
+                    (
+                        "va_task",
+                        Value::map([
+                            ("typeData", Value::empty_array()),
+                            ("rewardData", Value::empty_array()),
+                        ]),
+                    ),
+                ]),
+                now_i64,
+            ),
+
+            "brochureCopy.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("isOpen", Value::Bool(true)),
+                    ("challenge_num", Value::Int(3)),
+                    ("progress", Value::Int(1)),
+                    ("score", Value::Int(0)),
+                    ("hero_gift", Value::empty_array()),
+                    ("star_coin", Value::Int(0)),
+                    ("buy_num", Value::Int(0)),
+                    ("sweep_data", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "activityDiagramsWheel.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    (
+                        "stage_one",
+                        Value::map([("box_data", Value::empty_array())]),
+                    ),
+                    ("stage_two", Value::map([("exchange_items", Value::Int(0))])),
+                ]),
+                now_i64,
+            ),
+
+            "activityMonsterNian.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("va_copy", Value::empty_array()),
+                    ("left_num", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "activity3KCelebration.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("taskData", Value::empty_array()),
+                    ("rechargeData", Value::empty_array()),
+                    ("exchangeData", Value::empty_array()),
+                    ("resetNum", Value::Int(0)),
+                    ("signIn", Value::Bool(false)),
+                    ("score", Value::Int(0)),
+                    ("chestIndex", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "activityBack.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([("ret", Value::Bool(false))]),
+                now_i64,
+            ),
+
+            "activityFestivalCeremony.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("score_num", Value::Int(0)),
+                    ("recharge_num", Value::Int(0)),
+                    ("dt_score_time", Value::Int(0)),
+                    ("va_score", Value::empty_array()),
+                    ("va_recharge", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "activitySaveGoldExchange.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("gold_num", Value::Int(0)),
+                    ("score", Value::Int(0)),
+                    ("ticket", Value::Int(0)),
+                    (
+                        "va_data",
+                        Value::map([
+                            ("task", Value::empty_array()),
+                            ("goods", Value::empty_array()),
+                            ("reward", Value::empty_array()),
+                        ]),
+                    ),
+                ]),
+                now_i64,
+            ),
 
 
 

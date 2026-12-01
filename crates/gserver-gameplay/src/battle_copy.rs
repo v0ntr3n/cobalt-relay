@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mail::{grant_rewards_to_player, RewardEntry};
-use crate::player::{HeroInstance, PlayerState};
+use crate::player::{BagCategory, BagDelta, BagState, HeroInstance, PlayerState};
 use crate::protocol::{decode_amf3, encode_amf3, push, DtoValue, PushPacket};
 
 // ============================================================================
@@ -2328,30 +2328,30 @@ impl BabelTowerEngine {
                 ("extra", DtoValue::Map(BTreeMap::new())),
             ]),
         );
-        // NPC 3: Type 4 (Answer Quiz, npc=1011, question id=1 where right=1)
+        // NPC 3: Type 4 (Answer Quiz, npc=38 [team 1011 Mạnh Hoạch], question id=1 where right=1)
         npc_info.insert(
             "3".to_owned(),
             DtoValue::map([
                 ("type", DtoValue::from(4u32)),
-                ("npc", DtoValue::from(1011u32)),
+                ("npc", DtoValue::from(38u32)),
                 ("extra", DtoValue::from(1u32)),
             ]),
         );
-        // NPC 4: Type 5 (Direct Pass Chest, npc=1013)
+        // NPC 4: Type 5 (Direct Pass Chest, npc=46 [team 1013 Mã Lương])
         npc_info.insert(
             "4".to_owned(),
             DtoValue::map([
                 ("type", DtoValue::from(5u32)),
-                ("npc", DtoValue::from(1013u32)),
+                ("npc", DtoValue::from(46u32)),
                 ("extra", DtoValue::Map(BTreeMap::new())),
             ]),
         );
-        // NPC 5: Type 8 (Buff Shrine, npc=1021, buff_id=1001)
+        // NPC 5: Type 8 (Buff Shrine, npc=74 [team 1021 Tân Hiến Anh], buff_id=1001)
         npc_info.insert(
             "5".to_owned(),
             DtoValue::map([
                 ("type", DtoValue::from(8u32)),
-                ("npc", DtoValue::from(1021u32)),
+                ("npc", DtoValue::from(74u32)),
                 ("extra", DtoValue::from(1001u32)),
             ]),
         );
@@ -2829,7 +2829,8 @@ pub struct DotaTowerEngine {
 }
 
 impl DotaTowerEngine {
-    pub const MAX_NORMAL_LAYER: u32 = 310;
+    pub const MAX_NORMAL_LAYER: u32 = 270;
+    pub const MAX_TM_NORMAL_LAYER: u32 = 310;
     pub const DEFEAT_LIMIT: u32 = 10;
 
     /// Returns `dota.getInfo` / `tmDota.getInfo` matching `DotaData:parseData` (`DotaData.lua:136-166`).
@@ -2884,7 +2885,22 @@ impl DotaTowerEngine {
         layer_id: u32,
         copy_engine: &mut CopyCampaignEngine,
     ) -> Result<DtoValue, &'static str> {
-        if layer_id == 0 || layer_id > Self::MAX_NORMAL_LAYER {
+        self.attack_ext(player, layer_id, false, copy_engine)
+    }
+
+    pub fn attack_ext(
+        &mut self,
+        player: &PlayerState,
+        layer_id: u32,
+        is_tm: bool,
+        copy_engine: &mut CopyCampaignEngine,
+    ) -> Result<DtoValue, &'static str> {
+        let max_layer = if is_tm {
+            Self::MAX_TM_NORMAL_LAYER
+        } else {
+            Self::MAX_NORMAL_LAYER
+        };
+        if layer_id == 0 || layer_id > max_layer {
             return Err("invalid_tower_layer");
         }
         let st = self.players.entry(player.uid).or_default();
@@ -2985,9 +3001,23 @@ impl DotaTowerEngine {
         player: &mut PlayerState,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        self.open_box_ext(player, false, now_ts)
+    }
+
+    pub fn open_box_ext(
+        &mut self,
+        player: &mut PlayerState,
+        is_tm: bool,
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        let max_layer = if is_tm {
+            Self::MAX_TM_NORMAL_LAYER
+        } else {
+            Self::MAX_NORMAL_LAYER
+        };
         let st = self.players.entry(player.uid).or_default();
         st.is_open = 1;
-        st.normal_layer = (st.normal_layer + 1).min(Self::MAX_NORMAL_LAYER);
+        st.normal_layer = (st.normal_layer + 1).min(max_layer);
         st.normal_max_layer = st.normal_max_layer.max(st.normal_layer);
         let mut pushes = grant_rewards_to_player(
             player,
@@ -3228,9 +3258,30 @@ impl Default for RebelPlayerState {
             max_damage: 0,
             share_count: 0,
             attack_share_count: 0,
-            last_recovery_time: 1_795_500_000,
+            last_recovery_time: 0,
             damage_reward_claimed: BTreeSet::new(),
         }
+    }
+}
+
+pub const REBEL_RECOVER_SECS: u64 = 3_600;
+
+/// Exact `rebel.db.rebel_config` row 1 `attack_limit` schedule by player level.
+pub const fn rebel_attack_limit_for_level(level: u32) -> u32 {
+    match level {
+        0..=44 => 10,
+        45..=49 => 11,
+        50..=54 => 12,
+        55..=59 => 13,
+        60..=64 => 14,
+        65..=69 => 16,
+        70..=74 => 18,
+        75..=79 => 20,
+        80..=84 => 22,
+        85..=89 => 24,
+        90..=100 => 26,
+        101..=110 => 28,
+        _ => 30,
     }
 }
 
@@ -3266,13 +3317,34 @@ impl WorldBossAndRebelEngine {
         }
     }
 
+    fn normalize_rebel_recovery(st: &mut RebelPlayerState, player_level: u32, now_ts: u64) {
+        let max_atk = rebel_attack_limit_for_level(player_level);
+        if st.last_recovery_time == 0 || st.last_recovery_time > now_ts {
+            st.last_recovery_time = now_ts;
+        }
+        if st.atk_count >= max_atk {
+            st.last_recovery_time = now_ts;
+            return;
+        }
+        let elapsed = now_ts.saturating_sub(st.last_recovery_time);
+        let ticks = (elapsed / REBEL_RECOVER_SECS) as u32;
+        if ticks > 0 {
+            st.atk_count = st.atk_count.saturating_add(ticks).min(max_atk);
+            if st.atk_count >= max_atk {
+                st.last_recovery_time = now_ts;
+            } else {
+                st.last_recovery_time = st
+                    .last_recovery_time
+                    .saturating_add(u64::from(ticks) * REBEL_RECOVER_SECS);
+            }
+        }
+    }
+
     /// Exact `rebel.getRebelInfo` / `rebel.getInfo` / `tmRebel.getInfo` response required by `RebelData:parseData`
     /// (`RebelData.lua:53-122` & `:399-437`) so NONE of the 26 `BaseShopProxy` shops ever hang on `DataLoading`!
     pub fn get_rebel_info(&mut self, player: &PlayerState, now_ts: u64) -> DtoValue {
         let st = self.rebel_players.entry(player.uid).or_default();
-        if st.last_recovery_time == 0 {
-            st.last_recovery_time = now_ts;
-        }
+        Self::normalize_rebel_recovery(st, player.level, now_ts);
         let claimed_arr: Vec<DtoValue> = st
             .damage_reward_claimed
             .iter()
@@ -3340,6 +3412,7 @@ impl WorldBossAndRebelEngine {
         let cost_count = if attack_mode == 2 { 2u32 } else { 1u32 };
         {
             let st = self.rebel_players.entry(player.uid).or_default();
+            Self::normalize_rebel_recovery(st, player.level, now_ts);
             if st.atk_count < cost_count {
                 return Err("not_enough_rebel_atk");
             }
@@ -4069,7 +4142,6 @@ impl ArenaEngine {
     const GUARD_HTIDS: [u32; 15] = [
         401, 201, 101, 301, 204, 106, 312, 406, 107, 207, 304, 403, 116, 314, 310,
     ];
-    const DEFAULT_REWARD_TIME: u64 = 1_795_400_000;
 
     pub fn new() -> Self {
         let mut ladder = BTreeMap::new();
@@ -4218,6 +4290,10 @@ impl ArenaEngine {
     /// Returns `arena.enterArena` / `arena.getBaseData` / `arena.getArenaInfo` with `reward_time`
     /// in both root and `res` so `ArenaProxy:fetchReward()` (`ArenaProxy.lua:226`) never crashes!
     pub fn enter_arena(&mut self, player: &PlayerState) -> DtoValue {
+        self.enter_arena_at(player, 0)
+    }
+
+    pub fn enter_arena_at(&mut self, player: &PlayerState, now_ts: u64) -> DtoValue {
         let my_pos = self.ensure_registered(player);
         let hist_min = self
             .history_min_pos
@@ -4228,11 +4304,13 @@ impl ArenaEngine {
         let used = self.attacks_used.get(&player.uid).copied().unwrap_or(0);
         let bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
         let wins = self.wins_today.get(&player.uid).copied().unwrap_or(0);
-        let reward_time = self
-            .last_reward_time
-            .get(&player.uid)
-            .copied()
-            .unwrap_or(Self::DEFAULT_REWARD_TIME);
+        let reward_time = {
+            let entry = self.last_reward_time.entry(player.uid).or_insert(now_ts);
+            if *entry == 0 && now_ts > 0 {
+                *entry = now_ts;
+            }
+            *entry
+        };
         let num_reward: Vec<DtoValue> = self
             .claimed_num_rewards
             .get(&player.uid)
@@ -4270,6 +4348,10 @@ impl ArenaEngine {
 
     pub fn get_arena_info(&mut self, player: &PlayerState) -> DtoValue {
         self.enter_arena(player)
+    }
+
+    pub fn get_arena_info_at(&mut self, player: &PlayerState, now_ts: u64) -> DtoValue {
+        self.enter_arena_at(player, now_ts)
     }
 
     pub fn get_rank_list(&self) -> DtoValue {
@@ -4660,11 +4742,7 @@ impl ArenaEngine {
         let bought = self.attacks_bought.get(&uid).copied().unwrap_or(0);
         let wins = self.wins_today.get(&uid).copied().unwrap_or(0);
         let hist_min = self.history_min_pos.get(&uid).copied().unwrap_or(pos);
-        let reward_time = self
-            .last_reward_time
-            .get(&uid)
-            .copied()
-            .unwrap_or(Self::DEFAULT_REWARD_TIME);
+        let reward_time = self.last_reward_time.get(&uid).copied().unwrap_or(0);
         let tm_atk = self.tm_atk_num.get(&uid).copied().unwrap_or(0);
         let tm_day = self.tm_rec_day.get(&uid).copied().unwrap_or(0);
         let tm_chal = self.tm_rec_challenge.get(&uid).copied().unwrap_or(0);
@@ -4776,7 +4854,9 @@ impl ArenaEngine {
             self.wins_today.insert(uid, v);
         }
         if let Some(v) = m.get("reward_time").and_then(DtoValue::as_u64) {
-            self.last_reward_time.insert(uid, v);
+            if v > 0 {
+                self.last_reward_time.insert(uid, v);
+            }
         }
         if let Some(arr) = m.get("claimed_num").and_then(DtoValue::as_array) {
             let set: BTreeSet<u32> = arr.iter().filter_map(DtoValue::as_u32).collect();
@@ -5890,6 +5970,338 @@ impl EatChickenService {
     }
 }
 
+// ============================================================================
+// Section 4.6: FindBack / Recover Missed Daily Rewards (`recoverReward.*`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct RecoverRewardSpec {
+    id: u32,
+    gold_cost: u64,
+    copper_cost: u64,
+    percentage: u64,
+    rewards: &'static [(u32, u32, u64)],
+}
+
+const RECOVER_REWARD_SPECS: &[RecoverRewardSpec] = &[
+    RecoverRewardSpec {
+        id: 1,
+        gold_cost: 20,
+        copper_cost: 100_000,
+        percentage: 8_000,
+        rewards: &[(9, 0, 700), (4, 15005, 70)],
+    },
+    RecoverRewardSpec {
+        id: 2,
+        gold_cost: 20,
+        copper_cost: 100_000,
+        percentage: 8_000,
+        rewards: &[(1, 0, 50_000), (4, 17002, 2)],
+    },
+    RecoverRewardSpec {
+        id: 3,
+        gold_cost: 50,
+        copper_cost: 200_000,
+        percentage: 8_000,
+        rewards: &[(10, 0, 1_000), (4, 19002, 2)],
+    },
+    RecoverRewardSpec {
+        id: 4,
+        gold_cost: 20,
+        copper_cost: 100_000,
+        percentage: 8_000,
+        rewards: &[(14, 0, 60)],
+    },
+    RecoverRewardSpec {
+        id: 5,
+        gold_cost: 20,
+        copper_cost: 100_000,
+        percentage: 8_000,
+        rewards: &[(9, 0, 1_000), (6, 0, 1_000), (4, 15005, 40)],
+    },
+    RecoverRewardSpec {
+        id: 6,
+        gold_cost: 50,
+        copper_cost: 200_000,
+        percentage: 8_000,
+        rewards: &[(20, 0, 500), (1, 0, 100_000)],
+    },
+    RecoverRewardSpec {
+        id: 7,
+        gold_cost: 20,
+        copper_cost: 100_000,
+        percentage: 8_000,
+        rewards: &[(19, 0, 500), (4, 16012, 1)],
+    },
+];
+
+#[derive(Debug, Clone, Default)]
+struct FindBackPlayerState {
+    seeded: bool,
+    last_day: u64,
+    counts: BTreeMap<u32, u32>,
+}
+
+/// Resource Find-Back Engine (`FindBackData.lua`, `FindBackProxy.lua`, `recover_rewards.db`).
+#[derive(Debug, Clone, Default)]
+pub struct FindBackEngine {
+    players: BTreeMap<u64, FindBackPlayerState>,
+}
+
+impl FindBackEngine {
+    fn spec_for_id(id: u32) -> Option<&'static RecoverRewardSpec> {
+        RECOVER_REWARD_SPECS.iter().find(|s| s.id == id)
+    }
+
+    fn scale_qty(qty: u64, recover_type: u32, percentage: u64) -> u64 {
+        if recover_type == 2 {
+            (qty.saturating_mul(percentage).saturating_add(9_999)) / 10_000
+        } else {
+            qty
+        }
+    }
+
+    fn ensure_player_state(&mut self, player: &PlayerState, now_ts: u64) -> &mut FindBackPlayerState {
+        let now_day = now_ts / 86_400;
+        let st = self.players.entry(player.uid).or_default();
+        if !st.seeded {
+            if player.level >= 30 {
+                st.seeded = true;
+                st.last_day = now_day;
+                for &id in &[1u32, 4, 5] {
+                    st.counts.entry(id).or_insert(1);
+                }
+            }
+            return st;
+        }
+        if now_day > st.last_day {
+            let missed = (now_day - st.last_day).min(3) as u32;
+            st.last_day = now_day;
+            for &id in &[1u32, 4, 5] {
+                let entry = st.counts.entry(id).or_insert(0);
+                *entry = (*entry).saturating_add(missed).min(3);
+            }
+        }
+        st
+    }
+
+    /// Returns `recoverReward.getInfo` (`[{ id, num, reward: [[pt, tid, qty], ...] }, ...]`).
+    pub fn get_info(&mut self, player: &PlayerState, now_ts: u64) -> DtoValue {
+        let st = self.ensure_player_state(player, now_ts);
+        let mut out = Vec::new();
+        for (&id, &num) in &st.counts {
+            if num == 0 {
+                continue;
+            }
+            if let Some(spec) = Self::spec_for_id(id) {
+                let reward_arr: Vec<DtoValue> = spec
+                    .rewards
+                    .iter()
+                    .map(|&(pt, tid, qty)| {
+                        DtoValue::array([
+                            DtoValue::from(pt),
+                            DtoValue::from(tid),
+                            DtoValue::from(qty),
+                        ])
+                    })
+                    .collect();
+                out.push(DtoValue::map([
+                    ("id", DtoValue::from(id)),
+                    ("num", DtoValue::from(num)),
+                    ("reward", DtoValue::Array(reward_arr)),
+                ]));
+            }
+        }
+        DtoValue::Array(out)
+    }
+
+    /// Seeds/sets recoverable count for a specific `recover_rewards.db` ID (`1..=7`).
+    pub fn seed_entry(&mut self, uid: u64, id: u32, num: u32, now_ts: u64) {
+        if Self::spec_for_id(id).is_none() || num == 0 {
+            return;
+        }
+        let st = self.players.entry(uid).or_default();
+        st.seeded = true;
+        st.last_day = now_ts / 86_400;
+        st.counts.insert(id, num.min(3));
+    }
+
+    fn apply_batch_recovery(
+        player: &mut PlayerState,
+        recover_type: u32,
+        ids: &[u32],
+        available_counts: &mut BTreeMap<u32, u32>,
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        if recover_type != 1 && recover_type != 2 {
+            return Err("invalid_recover_type");
+        }
+        if ids.is_empty() {
+            return Err("no_recover_reward");
+        }
+
+        let mut req_counts: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut total_cost: u64 = 0;
+        let mut pending_rewards: Vec<(u32, u32, u64)> = Vec::new();
+
+        for &id in ids {
+            let Some(spec) = Self::spec_for_id(id) else {
+                return Err("invalid_recover_id");
+            };
+            let req = req_counts.entry(id).or_insert(0);
+            *req += 1;
+            let avail = available_counts.get(&id).copied().unwrap_or(0);
+            if *req > avail {
+                return Err("no_recover_reward");
+            }
+            let unit_cost = if recover_type == 1 {
+                spec.gold_cost
+            } else {
+                spec.copper_cost
+            };
+            total_cost = total_cost.saturating_add(unit_cost);
+            for &(pt, tid, qty) in spec.rewards {
+                let scaled = Self::scale_qty(qty, recover_type, spec.percentage);
+                if scaled > 0 {
+                    pending_rewards.push((pt, tid, scaled));
+                }
+            }
+        }
+
+        let cost_pt = if recover_type == 1 { 2 } else { 1 };
+        if player.currency_by_price_type(cost_pt) < total_cost {
+            return Err(if recover_type == 1 {
+                "not_enough_gold"
+            } else {
+                "not_enough_copper"
+            });
+        }
+
+        for &(pt, tid, qty) in &pending_rewards {
+            if pt == 4 && qty > 0 && player.bag.count_by_tid(tid) == 0 {
+                let cat = BagCategory::from_template_id(tid);
+                if player.bag.is_category_full(cat) {
+                    return Err("bag_full");
+                }
+            }
+        }
+
+        let mut user_fields: BTreeMap<&'static str, DtoValue> = BTreeMap::new();
+        if let Some((k, v)) = player.spend_currency_by_price_type(cost_pt, total_cost)? {
+            user_fields.insert(k, v);
+        }
+
+        let mut bag_deltas: Vec<BagDelta> = Vec::new();
+        for (pt, tid, qty) in pending_rewards {
+            match pt {
+                4 => {
+                    bag_deltas.extend(player.bag.add_item(tid, qty as u32, now_ts)?);
+                }
+                6 => {
+                    let copper_amt = qty.saturating_mul(u64::from(player.level.max(1)));
+                    if let Some((k, v)) = player.add_currency_by_price_type(1, copper_amt) {
+                        user_fields.insert(k, v);
+                    }
+                }
+                other_pt => {
+                    if let Some((k, v)) = player.add_currency_by_price_type(other_pt, qty) {
+                        user_fields.insert(k, v);
+                    }
+                }
+            }
+        }
+
+        for (id, used) in req_counts {
+            if let Some(cur) = available_counts.get_mut(&id) {
+                *cur = cur.saturating_sub(used);
+                if *cur == 0 {
+                    available_counts.remove(&id);
+                }
+            }
+        }
+
+        let mut pushes = Vec::new();
+        if let Some(bp) = BagState::build_update_push(&bag_deltas, now_ts) {
+            pushes.push(bp);
+        }
+        if !user_fields.is_empty() {
+            pushes.push(PlayerState::build_user_update_push(user_fields, now_ts));
+        }
+
+        Ok((DtoValue::from("ok"), pushes))
+    }
+
+    /// Claims one missed reward (`recoverReward.recover`, `args = [recoverType, id]`).
+    pub fn recover(
+        &mut self,
+        player: &mut PlayerState,
+        recover_type: u32,
+        id: u32,
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        self.ensure_player_state(player, now_ts);
+        let st = self.players.entry(player.uid).or_default();
+        Self::apply_batch_recovery(player, recover_type, &[id], &mut st.counts, now_ts)
+    }
+
+    /// Claims multiple missed rewards (`recoverReward.recoverAll`, `args = [recoverType, idArray]`).
+    pub fn recover_all(
+        &mut self,
+        player: &mut PlayerState,
+        recover_type: u32,
+        ids: &[u32],
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        self.ensure_player_state(player, now_ts);
+        let st = self.players.entry(player.uid).or_default();
+        Self::apply_batch_recovery(player, recover_type, ids, &mut st.counts, now_ts)
+    }
+
+    pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
+        let st = self.players.get(&uid)?;
+        if !st.seeded && st.last_day == 0 && st.counts.is_empty() {
+            return None;
+        }
+        let mut counts_map = BTreeMap::new();
+        for (&id, &num) in &st.counts {
+            if num > 0 {
+                counts_map.insert(id.to_string(), DtoValue::from(num));
+            }
+        }
+        Some(DtoValue::map([
+            ("seeded", DtoValue::from(st.seeded)),
+            ("last_day", DtoValue::from(st.last_day)),
+            ("counts", DtoValue::Map(counts_map)),
+        ]))
+    }
+
+    pub fn import_player_state(&mut self, uid: u64, data: &DtoValue) {
+        let Some(m) = data.as_map() else {
+            return;
+        };
+        let seeded = m.get("seeded").and_then(DtoValue::as_bool).unwrap_or(false);
+        let last_day = m.get("last_day").and_then(DtoValue::as_u64).unwrap_or(0);
+        let mut counts = BTreeMap::new();
+        if let Some(cm) = m.get("counts").and_then(DtoValue::as_map) {
+            for (k, v) in cm {
+                if let (Ok(id), Some(num)) = (k.parse::<u32>(), v.as_u32()) {
+                    if Self::spec_for_id(id).is_some() && num > 0 {
+                        counts.insert(id, num);
+                    }
+                }
+            }
+        }
+        self.players.insert(
+            uid,
+            FindBackPlayerState {
+                seeded,
+                last_day,
+                counts,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -6256,5 +6668,115 @@ mod unit_tests {
         let mut chicken2 = EatChickenService::default();
         chicken2.import_player_state(1001, &chk_snap);
         assert_eq!(chicken2.get_info(1001, TS), DtoValue::Bool(false));
+    }
+
+    #[test]
+    fn rebel_timer_normalization_babel_ids_dota_cap_and_find_back() {
+        let mut p = PlayerState::new(2002, "HardenedHero", 1);
+        p.level = 50;
+        p.gold = 5_000;
+        p.copper = 1_000_000;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().level = 50;
+        p.roster
+            .heroes
+            .get_mut(&10_000_001)
+            .unwrap()
+            .recalculate_stats();
+        let mut cp = CopyCampaignEngine::new();
+
+        // 1. Rebel timer normalization (`0 <= now_ts - last_recovery_time < 3600`)
+        assert_eq!(RebelPlayerState::default().last_recovery_time, 0);
+        let mut rebel = WorldBossAndRebelEngine::new();
+        let now1 = 1_800_000_000u64;
+        let info1 = rebel.get_rebel_info(&p, now1);
+        assert_eq!(
+            info1.get("last_recovery_time").and_then(DtoValue::as_u64),
+            Some(now1)
+        );
+        // Attack twice -> atk_count drops from 10 to 8, last_recovery_time = now1
+        let _ = rebel.attack_rebel(&mut p, 1, 2, &mut cp, now1).unwrap();
+        // Advance 2.5 hours (9000s) -> +2 ticks recovered (atk_count = 10), last_recovery_time = now1 + 7200
+        let now2 = now1 + 9_000;
+        let info2 = rebel.get_rebel_info(&p, now2);
+        assert_eq!(info2.get("atk_count").and_then(DtoValue::as_u32), Some(10));
+        let lrt2 = info2
+            .get("last_recovery_time")
+            .and_then(DtoValue::as_u64)
+            .unwrap();
+        assert!(now2 >= lrt2 && now2 - lrt2 < REBEL_RECOVER_SECS);
+        // Advance another 10 hours past Lv50 max (12) -> caps at 12 and sets last_recovery_time = now3
+        let now3 = now2 + 36_000;
+        let info3 = rebel.get_rebel_info(&p, now3);
+        assert_eq!(info3.get("atk_count").and_then(DtoValue::as_u32), Some(12));
+        assert_eq!(
+            info3.get("last_recovery_time").and_then(DtoValue::as_u64),
+            Some(now3)
+        );
+
+        // 2. BabelTower valid NPC IDs (`1, 2, 38, 46, 74` in `1..=371`, never `1011/1013/1021`)
+        let mut babel = BabelTowerEngine::default();
+        let b_info = babel.get_babeltower_info(p.uid, now1);
+        let npc_info = b_info
+            .get("floorInfo")
+            .and_then(|f| f.get("npcInfo"))
+            .and_then(DtoValue::as_map)
+            .expect("npcInfo map");
+        let npcs: Vec<u32> = npc_info
+            .values()
+            .filter_map(|v| v.get("npc").and_then(DtoValue::as_u32))
+            .collect();
+        assert_eq!(npcs, vec![1, 2, 38, 46, 74]);
+
+        // 3. DotaTower normal cap 270 vs TimeMachine cap 310
+        let mut dota = DotaTowerEngine::default();
+        assert!(dota.attack_ext(&p, 270, false, &mut cp).is_ok());
+        assert_eq!(
+            dota.attack_ext(&p, 271, false, &mut cp).unwrap_err(),
+            "invalid_tower_layer"
+        );
+        assert!(dota.attack_ext(&p, 271, true, &mut cp).is_ok());
+        assert!(dota.attack_ext(&p, 310, true, &mut cp).is_ok());
+        assert_eq!(
+            dota.attack_ext(&p, 311, true, &mut cp).unwrap_err(),
+            "invalid_tower_layer"
+        );
+
+        // 4. FindBackEngine (`recoverReward.*`): Lv29 empty -> Lv30+ seeded, gold/copper recovery & persistence
+        let mut fb = FindBackEngine::default();
+        p.level = 29;
+        assert_eq!(fb.get_info(&p, now1).as_array().unwrap().len(), 0);
+        p.level = 50;
+        let fb_info = fb.get_info(&p, now1);
+        assert_eq!(fb_info.as_array().unwrap().len(), 3);
+
+        // Gold recover id=1 (cost 20 gold -> +700 arena_coin, +70 item 15005)
+        let gold_before = p.gold;
+        let arena_before = p.arena_coin;
+        let (rec1, pushes1) = fb.recover(&mut p, 1, 1, now1).unwrap();
+        assert_eq!(rec1.as_str(), Some("ok"));
+        assert_eq!(p.gold, gold_before - 20);
+        assert_eq!(p.arena_coin, arena_before + 700);
+        assert_eq!(p.bag.count_by_tid(15005), 70);
+        assert!(pushes1.iter().any(|pk| pk.callback_name == push::BAG_UPDATE));
+        assert!(pushes1.iter().any(|pk| pk.callback_name == push::USER_UPDATE));
+
+        // Copper recoverAll [4, 5] (cost 200k copper, 80% rewards incl. COPPER_LEVEL 6 = 800 * 50)
+        let copper_before = p.copper;
+        let exec_before = p.execution;
+        let (rec_all, _) = fb.recover_all(&mut p, 2, &[4, 5], now1).unwrap();
+        assert_eq!(rec_all.as_str(), Some("ok"));
+        // id=4: 60*0.8 = 48 exec; id=5: 800 arena_coin, 800*50=40_000 copper, 32 item 15005; cost 200_000
+        assert_eq!(p.execution, exec_before + 48);
+        assert_eq!(p.copper, copper_before - 200_000 + 40_000);
+        assert_eq!(p.bag.count_by_tid(15005), 70 + 32);
+        assert_eq!(fb.get_info(&p, now1).as_array().unwrap().len(), 0);
+
+        // Export/Import + next-day rollover adds +1 missed day
+        let snap = fb.export_player_state(p.uid).expect("fb snapshot");
+        let mut fb2 = FindBackEngine::default();
+        fb2.import_player_state(p.uid, &snap);
+        assert_eq!(fb2.get_info(&p, now1).as_array().unwrap().len(), 0);
+        let next_day = fb2.get_info(&p, now1 + 86_400);
+        assert_eq!(next_day.as_array().unwrap().len(), 3);
     }
 }

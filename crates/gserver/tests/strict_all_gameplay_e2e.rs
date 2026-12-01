@@ -6158,3 +6158,317 @@ fn m3_core_gameplay_hardening_all_rpcs_dual_socket_and_wal_restart_e2e() {
     drop(client2);
     server2.shutdown();
 }
+
+#[test]
+fn m3_iter2_timers_babel_recover_reward_and_lv1_to_lv90_essential_rpcs_strict_all() {
+    let tmp = TempDirGuard::new("m3_iter2_strict_all");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
+    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter2_acc", "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid.clone())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter2Hero".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // 1. Lv10: classicWar.getClassicWarInfo must already succeed under --strict-all (no unsupported_method!)
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/level 10".into())], false)
+            .err,
+        "ok"
+    );
+    let cw10 = client.call_rpc("classicWar.getClassicWarInfo", vec![], false);
+    assert_eq!(cw10.err, "ok");
+    assert_eq!(cw10.ret.get_field("ret").and_then(Value::as_str), Some("ok"));
+    assert_eq!(
+        cw10.ret
+            .get_field("myTeamInfo")
+            .and_then(|m| m.get_field("ret"))
+            .and_then(Value::as_str),
+        Some("no")
+    );
+
+    // 2. Lv18: verify user.getUser normalized timestamps & switchfunc progression
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/level 18".into())], false)
+            .err,
+        "ok"
+    );
+    let u18 = client.call_rpc("user.getUser", vec![], false);
+    assert_eq!(u18.err, "ok");
+    let srv_time = u18.time.unwrap_or(0) as u64;
+    assert!(srv_time > 1_795_500_000);
+
+    // 3. Lv50: Rebel timer, Shop free-refresh timer, Arena reward_time, BabelTower valid NPCs, recoverReward.*
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/level 50".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/gold 50000".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/copper 2000000".into())], false)
+            .err,
+        "ok"
+    );
+
+    // Rebel timer normalization: 0 <= srv_time - last_recovery_time < 3600
+    let rebel_env = client.call_rpc("rebel.getRebelInfo", vec![], false);
+    assert_eq!(rebel_env.err, "ok");
+    let rebel_now = rebel_env.time.unwrap() as u64;
+    let lrt = rebel_env
+        .ret
+        .get_field("last_recovery_time")
+        .and_then(Value::as_i64)
+        .expect("last_recovery_time") as u64;
+    assert!(
+        rebel_now >= lrt && rebel_now - lrt < 3_600,
+        "RebelData timer interval (3600 - (now - lrt)) must be > 0; now={rebel_now}, lrt={lrt}"
+    );
+
+    // Shop free-refresh cooldown: refresh once on Shop 10 (free_num < 10) -> last_free_num_time + 7200 - now > 0
+    assert_eq!(
+        client.call_rpc("shop.getInfo", vec![Value::Int(10)], false).err,
+        "ok"
+    );
+    assert_eq!(
+        client.call_rpc("shop.refresh", vec![Value::Int(10)], false).err,
+        "ok"
+    );
+    let shop_env = client.call_rpc("shop.getInfo", vec![Value::Int(10)], false);
+    assert_eq!(shop_env.err, "ok");
+    let shop_now = shop_env.time.unwrap() as u64;
+    let free_num = shop_env.ret.get_field("free_num").and_then(Value::as_i64).unwrap();
+    let lft = shop_env
+        .ret
+        .get_field("last_free_num_time")
+        .and_then(Value::as_i64)
+        .unwrap() as u64;
+    assert_eq!(free_num, 9);
+    assert!(
+        lft + 7_200 > shop_now,
+        "BaseShopData:getAutoFreeLessTime() must be > 0; lft={lft}, now={shop_now}"
+    );
+
+    // Arena reward_time initialized to current epoch, never stale 1_795_400_000
+    let arena_env = client.call_rpc("arena.getArenaInfo", vec![], false);
+    assert_eq!(arena_env.err, "ok");
+    let reward_time = arena_env
+        .ret
+        .get_field("reward_time")
+        .and_then(Value::as_i64)
+        .unwrap() as u64;
+    assert_ne!(reward_time, 1_795_400_000);
+    assert!(reward_time >= srv_time.saturating_sub(10));
+
+    // BabelTower valid NPC IDs in 1..=371 (38, 46, 74 instead of 1011, 1013, 1021)
+    let babel_env = client.call_rpc("babeltower.getBabeltowerInfo", vec![], false);
+    assert_eq!(babel_env.err, "ok");
+    let npc_info = babel_env
+        .ret
+        .get_field("floorInfo")
+        .and_then(|f| f.get_field("npcInfo"))
+        .expect("floorInfo.npcInfo");
+    let npc3 = npc_info.get_field("3").and_then(|n| n.get_field("npc")).and_then(Value::as_i64);
+    let npc4 = npc_info.get_field("4").and_then(|n| n.get_field("npc")).and_then(Value::as_i64);
+    let npc5 = npc_info.get_field("5").and_then(|n| n.get_field("npc")).and_then(Value::as_i64);
+    assert_eq!((npc3, npc4, npc5), (Some(38), Some(46), Some(74)));
+
+    // DotaTower normal cap 270
+    assert_eq!(
+        client.call_rpc("dota.attack", vec![Value::Int(270)], false).err,
+        "ok"
+    );
+    assert_eq!(
+        client.call_rpc("dota.attack", vec![Value::Int(271)], false).err,
+        "invalid_tower_layer"
+    );
+
+    // FindBack (`recoverReward.*`): getInfo -> recover (type 1) -> recoverAll (type 2) -> persisted empty
+    let fb_info = client.call_rpc("recoverReward.getInfo", vec![], false);
+    assert_eq!(fb_info.err, "ok");
+    let Value::Array { dense: ref fb_rows, .. } = fb_info.ret else {
+        panic!("recoverReward.getInfo must return dense array");
+    };
+    assert_eq!(fb_rows.len(), 3);
+    assert_eq!(
+        client
+            .call_rpc("recoverReward.recover", vec![Value::Int(1), Value::Int(1)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "recoverReward.recoverAll",
+                vec![Value::Int(2), Value::dense_array(vec![Value::Int(4), Value::Int(5)])],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let fb_after = client.call_rpc("recoverReward.getInfo", vec![], false);
+    assert_eq!(fb_after.err, "ok");
+    assert_eq!(fb_after.ret, Value::empty_array());
+
+    // 4. Lv80 & Lv90: Sweep ALL 33+ MainProxy:essentialData() RPCs under --strict-all (ZERO unsupported_method!)
+    for lv in [50i32, 80, 90] {
+        assert_eq!(
+            client
+                .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String(format!("/level {lv}"))], false)
+                .err,
+            "ok"
+        );
+        let sw = client.call_rpc("switchfunc.getSwitch", vec![], false);
+        assert_eq!(sw.err, "ok");
+    }
+
+    let essential_rpcs: &[(&str, Vec<Value>)] = &[
+        ("classicWar.getClassicWarInfo", vec![]),
+        ("recoverReward.getInfo", vec![]),
+        ("activityFestivalCouplet.getInfo", vec![]),
+        ("kingRoad.getInfo", vec![]),
+        ("guild.getMemberInfo", vec![Value::Int(uid as i32)]),
+        ("mine.getSelfInfo", vec![]),
+        ("guildarmy.getInfo", vec![Value::empty_array()]),
+        ("celebration.getInfo", vec![]),
+        ("activityFestivalFireworks.getInfo", vec![]),
+        ("worldarena.getWorldArenaState", vec![]),
+        ("book.getAllData", vec![Value::String("spirit".into())]),
+        ("book.getAllData", vec![Value::String("godarm".into())]),
+        ("book.getAllData", vec![Value::String("pet".into())]),
+        ("book.getBaseData", vec![Value::String("godanimal".into())]),
+        ("book.getBaseData", vec![Value::String("brochure".into())]),
+        ("passcity.getInfo", vec![]),
+        ("crossClanBattle.getMyInfo", vec![Value::Int(uid as i32)]),
+        ("heroLegend.getInfo", vec![]),
+        ("heroLegendCopy.getList", vec![]),
+        ("worldTrinity.getNoticeInfo", vec![]),
+        ("worldRank.getInfo", vec![Value::Int(1)]),
+        ("starSoul.getStarSoul", vec![]),
+        ("worldperson.getInfo", vec![]),
+        ("godarmMonster.getInfo", vec![]),
+        ("survival.getInfo", vec![]),
+        ("contest.getContestInfo", vec![]),
+        ("worldMine.getMyInfo", vec![]),
+        ("animalCopy.getInfo", vec![]),
+        ("trialRoad.getInfo", vec![]),
+        ("brochureCopy.getInfo", vec![]),
+        ("activityDiagramsWheel.getInfo", vec![]),
+        ("happyLottery.getInfo", vec![]),
+        ("activityMonsterNian.getInfo", vec![]),
+        ("activity3KCelebration.getInfo", vec![]),
+        ("activityBack.getInfo", vec![]),
+        ("activityFestivalCeremony.getInfo", vec![]),
+        ("activitySaveGoldExchange.getInfo", vec![]),
+    ];
+
+    for (method, args) in essential_rpcs {
+        let resp = client.call_rpc(method, args.clone(), false);
+        assert_ne!(
+            resp.err, "unsupported_method",
+            "{method} returned unsupported_method under --strict-all"
+        );
+        assert_eq!(resp.err, "ok", "{method} failed with err={}", resp.err);
+    }
+
+    // Spot-check critical Lua parseData schema contracts on responses
+    let tr = client.call_rpc("trialRoad.getInfo", vec![], false).ret;
+    assert_eq!(tr.get_field("errCode").and_then(Value::as_str), Some("ok"));
+    assert!(tr.get_field("va_task").and_then(|t| t.get_field("typeData")).is_some());
+    assert!(tr.get_field("va_task").and_then(|t| t.get_field("rewardData")).is_some());
+
+    let cp = client.call_rpc("activityFestivalCouplet.getInfo", vec![], false).ret;
+    assert_eq!(cp.get_field("reward").and_then(Value::as_i64), Some(0));
+    assert!(cp.get_field("today").is_some());
+
+    let gd = client.call_rpc("guild.getMemberInfo", vec![Value::Int(uid as i32)], false).ret;
+    assert_eq!(gd.as_str(), Some("not_In_Guild"));
+
+    let pc = client.call_rpc("passcity.getInfo", vec![], false).ret;
+    assert!(pc.get_field("va_team").and_then(|t| t.get_field("arrHero")).is_some());
+
+    drop(client);
+    server.shutdown();
+
+    // 5. Cold WAL restart: recoverReward claimed state & shop free_num must persist!
+    let server2 = RunningServer::start(cfg).expect("cold restart server");
+    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter2_acc", "TamQuoc@2026");
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid)),
+                    ("qid", Value::String("m3_iter2_acc".into())),
+                    ("hash", Value::String(hash2)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let fb_cold = client2.call_rpc("recoverReward.getInfo", vec![], false);
+    assert_eq!(fb_cold.err, "ok");
+    assert_eq!(fb_cold.ret, Value::empty_array());
+    let shop_cold = client2.call_rpc("shop.getInfo", vec![Value::Int(10)], false);
+    assert_eq!(shop_cold.err, "ok");
+    assert_eq!(shop_cold.ret.get_field("free_num").and_then(Value::as_i64), Some(9));
+    drop(client2);
+    server2.shutdown();
+}

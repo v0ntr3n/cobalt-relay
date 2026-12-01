@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::battle_copy::{
     AchievementEngine, ArenaEngine, AwakeCopyEngine, BabelTowerEngine, CopyCampaignEngine,
     DailyCopyEngine, DailyTaskEngine, DevilCopyEngine, DiscoverEngine, DotaTowerEngine,
-    EatChickenService, EliteCopyEngine, SignAndOnlineService, SoaringCopyEngine,
+    EatChickenService, EliteCopyEngine, FindBackEngine, SignAndOnlineService, SoaringCopyEngine,
     WorldBossAndRebelEngine,
 };
 use crate::chat_gm::{ChatChannel, ChatMsgType, ChatService};
@@ -57,6 +57,7 @@ pub struct GameplayEngine {
     pub daily_task: DailyTaskEngine,
     pub achievements: AchievementEngine,
     pub eat_chicken: EatChickenService,
+    pub find_back: FindBackEngine,
     pub bound_tcp_port: u16,
 }
 
@@ -191,6 +192,7 @@ impl GameplayEngine {
             daily_task: DailyTaskEngine::default(),
             achievements: AchievementEngine::default(),
             eat_chicken: EatChickenService::default(),
+            find_back: FindBackEngine::default(),
             bound_tcp_port: 9001,
         }
     }
@@ -1312,7 +1314,7 @@ impl GameplayEngine {
                 | "purgatory.attackPurgatory" => {
                     let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     self.dota_tower
-                        .attack(&self.players[&uid], layer, &mut self.copy)
+                        .attack_ext(&self.players[&uid], layer, is_tm, &mut self.copy)
                 }
                 "dota.pass" | "dota.battleResult" => {
                     let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
@@ -1347,10 +1349,12 @@ impl GameplayEngine {
                 }
                 "dota.openBox" | "purgatory.openBox" => {
                     let player = self.players.get_mut(&uid).unwrap();
-                    self.dota_tower.open_box(player, now_ts).map(|(ret, pushes)| {
-                        client_pushes.extend(pushes);
-                        ret
-                    })
+                    self.dota_tower
+                        .open_box_ext(player, is_tm, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
                 }
                 "dota.sweep" => {
                     let player = self.players.get_mut(&uid).unwrap();
@@ -1588,7 +1592,7 @@ impl GameplayEngine {
 
                 // --- Arena (`arena.*`, `timeMachineArena.*`, `tmArena.*`) ---
                 rpc::ARENA_ENTER | rpc::ARENA_GET_BASE_DATA | rpc::ARENA_GET_ARENA_INFO => {
-                    Ok(self.arena.enter_arena(&self.players[&uid]))
+                    Ok(self.arena.enter_arena_at(&self.players[&uid], now_ts))
                 }
                 rpc::ARENA_GET_RANK_LIST => Ok(self.arena.get_rank_list()),
                 rpc::ARENA_LEAVE | "tmArena.leaveArena" | "timeMachineArena.leaveArena" => {
@@ -1913,6 +1917,29 @@ impl GameplayEngine {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.eat_chicken
                         .eat_chicken(player, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "recoverReward.getInfo" => Ok(self.find_back.get_info(&self.players[&uid], now_ts)),
+                "recoverReward.recover" => {
+                    let recover_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.find_back
+                        .recover(player, recover_type, id, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "recoverReward.recoverAll" => {
+                    let recover_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let ids = dto_to_u32_vec(req.args.get(1));
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.find_back
+                        .recover_all(player, recover_type, &ids, now_ts)
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret
