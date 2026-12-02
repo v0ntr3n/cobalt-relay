@@ -359,6 +359,9 @@ impl ServerWorld {
         // ------------------------------------------------------------------
         match norm_world_method.as_str() {
             "user.login" => {
+                if session.is_secondary_channel {
+                    return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+                }
                 let login_tbl = req.args.first();
                 let pid_opt = login_tbl
                     .and_then(|v| v.get_field("pid"))
@@ -435,6 +438,8 @@ impl ServerWorld {
                     group_id
                 };
                 session.session_token = tok.clone();
+                session.logged_in_uid = None;
+                session.is_royal_city = false;
                 session.is_secondary_channel = false;
                 if req_is_tm {
                     session.is_tm = true;
@@ -453,6 +458,9 @@ impl ServerWorld {
                 let Some(ref pid) = session.authenticated_pid else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if session.is_secondary_channel {
+                    return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+                }
                 if self.config.strict_session
                     && !session.session_token.is_empty()
                     && req.token != session.session_token
@@ -470,6 +478,9 @@ impl ServerWorld {
             }
 
             "user.getRandomName" => {
+                if session.is_secondary_channel {
+                    return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+                }
                 if self.config.strict_session
                     && !session.session_token.is_empty()
                     && req.token != session.session_token
@@ -494,13 +505,22 @@ impl ServerWorld {
                 let Some(pid) = session.authenticated_pid.clone() else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if session.is_secondary_channel {
+                    return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+                }
                 if self.config.strict_session
                     && !session.session_token.is_empty()
                     && req.token != session.session_token
                 {
                     return Self::err_reply(req, "invalid_session_token", now_i64);
                 }
-                let utid = req.args.first().and_then(Value::as_i64).unwrap_or(1) as u32;
+                let utid = match req.args.first() {
+                    None | Some(Value::Null | Value::Undefined) => 1u32,
+                    Some(v) => match v.as_i64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(u) if u > 0 => u,
+                        _ => return Self::err_reply(req, "invalid_utid", now_i64),
+                    },
+                };
                 if protagonist_by_utid(utid).is_none() {
                     return Self::err_reply(req, "invalid_utid", now_i64);
                 }
@@ -593,14 +613,42 @@ impl ServerWorld {
                 let Some(pid) = session.authenticated_pid.clone() else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if session.is_secondary_channel {
+                    return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+                }
                 if self.config.strict_session
                     && !session.session_token.is_empty()
                     && req.token != session.session_token
                 {
                     return Self::err_reply(req, "invalid_session_token", now_i64);
                 }
-                let requested_uid = req.args.first().and_then(Value::as_i64).unwrap_or(0) as u64;
+                let requested_uid = match req.args.first() {
+                    None | Some(Value::Null | Value::Undefined) => 0u64,
+                    Some(v) => match v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    {
+                        Some(n) if n >= 0 => n as u64,
+                        _ => return Self::err_reply(req, "forbidden_uid", now_i64),
+                    },
+                };
                 let resolved_uid = if requested_uid > 0 {
+                    let Some(player) = guard.store.get_player(requested_uid) else {
+                        return Self::err_reply(req, "forbidden_uid", now_i64);
+                    };
+                    let session_group = session
+                        .group_id
+                        .strip_prefix("game")
+                        .unwrap_or(&session.group_id);
+                    let player_group = player
+                        .group_id
+                        .strip_prefix("game")
+                        .unwrap_or(&player.group_id);
+                    if player.pid != pid
+                        || (!session_group.is_empty() && player_group != session_group)
+                    {
+                        return Self::err_reply(req, "forbidden_uid", now_i64);
+                    }
                     requested_uid
                 } else {
                     guard
@@ -680,7 +728,13 @@ impl ServerWorld {
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     })
                     .unwrap_or_default();
-                let explicit_uid_arg = req.args.get(2).and_then(Value::as_i64).map(|n| n as u64);
+                let explicit_uid_arg = match req.args.get(2) {
+                    None | Some(Value::Null | Value::Undefined) => None,
+                    Some(v) => match v.as_i64().and_then(|n| u64::try_from(n).ok()) {
+                        Some(u) if u > 0 => Some(u),
+                        _ => return Self::err_reply(req, "not_authenticated", now_i64),
+                    },
+                };
 
                 let matched = if let Some(cur_uid) = session.logged_in_uid {
                     if self.config.strict_session
@@ -694,6 +748,13 @@ impl ServerWorld {
                     })
                 } else {
                     if pid_arg.is_empty() {
+                        return Self::err_reply(req, "not_authenticated", now_i64);
+                    }
+                    if session
+                        .authenticated_pid
+                        .as_deref()
+                        .is_some_and(|auth_pid| auth_pid != pid_arg)
+                    {
                         return Self::err_reply(req, "not_authenticated", now_i64);
                     }
                     let prof_opt = guard

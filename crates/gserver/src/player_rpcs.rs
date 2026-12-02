@@ -186,6 +186,20 @@ pub(crate) fn resync_gameplay_with_store(
     }
 }
 
+/// Reads a raw argument trying Lua 0-indexed `arg_zero` / `arg_at_lua0(idx)` when `arg_zero` is present,
+/// or 0-based `args[idx]` otherwise.
+pub(crate) fn arg_val(req: &RpcRequest, idx: usize) -> Option<&Value> {
+    if req.arg_zero().is_some() {
+        if idx == 0 {
+            req.arg_zero()
+        } else {
+            req.arg_at_lua0(idx)
+        }
+    } else {
+        req.args.get(idx)
+    }
+}
+
 /// Reads an integer argument trying 1-based `args[idx]` first, or `arg_zero` when `idx == 0` and `args` is empty.
 pub(crate) fn arg_i64(req: &RpcRequest, idx: usize) -> Option<i64> {
     if let Some(v) = req.args.get(idx) {
@@ -278,20 +292,23 @@ fn parse_optional_positive_u32(val: Option<&Value>, err_code: &str) -> Result<Op
         return Ok(None);
     }
     match val_as_i64_loose(v) {
-        Some(n) if n > 0 && n <= i64::from(u32::MAX) => Ok(Some(n as u32)),
+        Some(n) if n > 0 => u32::try_from(n).map(Some).map_err(|_| err_code.to_string()),
         _ => Err(err_code.to_string()),
     }
 }
 
 /// Parses a single sell tuple `{ [0]=gid, [1]=item_id, [2]=num }` OR `[gid, item_id, num]` OR `[gid]`.
 fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> {
-    if let Some(gid) = val_as_i64_loose(val).filter(|&g| g > 0) {
-        return Ok(Some(SellBagEntry::gid_only(gid as u32)));
+    if let Some(gid) = val_as_i64_loose(val).and_then(|g| (g > 0).then(|| u32::try_from(g).ok()).flatten()) {
+        return Ok(Some(SellBagEntry::gid_only(gid)));
     }
     match val {
         Value::Array { dense, assoc } => {
             if let Some((_, v0)) = assoc.iter().find(|(k, _)| k == "0") {
-                let Some(gid) = val_as_i64_loose(v0).filter(|&g| g > 0) else {
+                let Some(gid) = val_as_i64_loose(v0)
+                    .filter(|&g| g > 0)
+                    .and_then(|g| u32::try_from(g).ok())
+                else {
                     return Ok(None);
                 };
                 let item_id = dense
@@ -305,12 +322,15 @@ fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> 
                     .or_else(|| assoc.iter().find(|(k, _)| k == "2").map(|(_, v)| v));
                 let num = parse_optional_positive_u32(num_val, "invalid_sell_quantity")?;
                 Ok(Some(SellBagEntry {
-                    gid: gid as u32,
+                    gid,
                     item_id,
                     num,
                 }))
             } else if !dense.is_empty() {
-                let Some(gid) = val_as_i64_loose(&dense[0]).filter(|&g| g > 0) else {
+                let Some(gid) = val_as_i64_loose(&dense[0])
+                    .filter(|&g| g > 0)
+                    .and_then(|g| u32::try_from(g).ok())
+                else {
                     return Ok(None);
                 };
                 let (item_id, num) = if dense.len() >= 3 {
@@ -329,7 +349,7 @@ fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> 
                     (None, None)
                 };
                 Ok(Some(SellBagEntry {
-                    gid: gid as u32,
+                    gid,
                     item_id,
                     num,
                 }))
@@ -339,7 +359,10 @@ fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> 
         }
         Value::Object(obj) => {
             if let Some(v0) = obj.get("0") {
-                let Some(gid) = val_as_i64_loose(v0).filter(|&g| g > 0) else {
+                let Some(gid) = val_as_i64_loose(v0)
+                    .filter(|&g| g > 0)
+                    .and_then(|g| u32::try_from(g).ok())
+                else {
                     return Ok(None);
                 };
                 let item_id = obj
@@ -349,12 +372,15 @@ fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> 
                     .map(|id| id as u64);
                 let num = parse_optional_positive_u32(obj.get("2"), "invalid_sell_quantity")?;
                 Ok(Some(SellBagEntry {
-                    gid: gid as u32,
+                    gid,
                     item_id,
                     num,
                 }))
             } else if let Some(v1) = obj.get("1") {
-                let Some(gid) = val_as_i64_loose(v1).filter(|&g| g > 0) else {
+                let Some(gid) = val_as_i64_loose(v1)
+                    .filter(|&g| g > 0)
+                    .and_then(|g| u32::try_from(g).ok())
+                else {
                     return Ok(None);
                 };
                 let item_id = obj
@@ -364,7 +390,7 @@ fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> 
                     .map(|id| id as u64);
                 let num = parse_optional_positive_u32(obj.get("3"), "invalid_sell_quantity")?;
                 Ok(Some(SellBagEntry {
-                    gid: gid as u32,
+                    gid,
                     item_id,
                     num,
                 }))
@@ -381,7 +407,10 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
 
     // Case 1: 0-indexed flat `{ [0] = gid, [1] = item_id, [2] = num }` directly on `args`
     if let Some(z) = req.arg_zero() {
-        if let Some(gid) = val_as_i64_loose(z).filter(|&g| g > 0) {
+        if let Some(gid) = val_as_i64_loose(z)
+            .filter(|&g| g > 0)
+            .and_then(|g| u32::try_from(g).ok())
+        {
             let item_id = req
                 .arg_at_lua0(1)
                 .and_then(val_as_i64_loose)
@@ -389,7 +418,7 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                 .map(|id| id as u64);
             let num = parse_optional_positive_u32(req.arg_at_lua0(2), "invalid_sell_quantity")?;
             return Ok(vec![SellBagEntry {
-                gid: gid as u32,
+                gid,
                 item_id,
                 num,
             }]);
@@ -444,30 +473,30 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                 }
             }
             _ => {
-                // Scalar `(gid, item_id, num)` (`bag.sellItem`)
-                let gid = val_as_i64_loose(first).unwrap_or(0);
-                let num = req
-                    .args
-                    .get(2)
-                    .or_else(|| req.args.get(1))
-                    .and_then(val_as_i64_loose)
-                    .unwrap_or(1);
-                if gid <= 0 || num <= 0 {
+                // Scalar `(gid, item_id, num)` or `(gid, num)` (`bag.sellItem`)
+                let Some(gid) = parse_optional_positive_u32(Some(first), "invalid_sell_entry")?
+                else {
                     return Err("invalid_sell_entry".to_string());
-                }
-                let item_id = if req.args.len() >= 3 {
-                    req.args
-                        .get(1)
-                        .and_then(val_as_i64_loose)
-                        .filter(|&id| id > 0)
-                        .map(|id| id as u64)
-                } else {
-                    None
                 };
+                let (item_id, raw_num) = if req.args.len() >= 3 {
+                    (
+                        req.args
+                            .get(1)
+                            .and_then(val_as_i64_loose)
+                            .filter(|&id| id > 0)
+                            .map(|id| id as u64),
+                        req.args.get(2),
+                    )
+                } else if req.args.len() == 2 {
+                    (None, req.args.get(1))
+                } else {
+                    (None, None)
+                };
+                let num = parse_optional_positive_u32(raw_num, "invalid_sell_quantity")?;
                 entries.push(SellBagEntry {
-                    gid: gid as u32,
+                    gid,
                     item_id,
-                    num: Some(num as u32),
+                    num,
                 });
             }
         }
@@ -488,7 +517,7 @@ fn resolve_bag_type_from_val(v: &Value) -> Option<BagType> {
     if id <= 0 {
         return None;
     }
-    let u = id as u32;
+    let u = u32::try_from(id).ok()?;
     // Match `bag_v2/bag.json` row ID (`2..=43`) or legacy `1..=4`
     if let Some(bt) = BagType::ALL.into_iter().find(|b| b.bag_db_id() == u) {
         return Some(bt);
@@ -501,7 +530,10 @@ fn resolve_bag_type_from_val(v: &Value) -> Option<BagType> {
 
 /// Parses `(BagType, steps, optional_item_tid)` for `bag.openGridByGold` / `bag.openGridByItem`,
 /// supporting BOTH `BagProxy.lua` (`[bag_db_id_or_key, open_steps_or_grids]`) AND legacy `[add_grids, bag_key]`.
-fn parse_bag_expand_args(req: &RpcRequest) -> (BagType, u32, Option<u32>) {
+fn parse_bag_expand_args(
+    req: &RpcRequest,
+    allow_item_tid: bool,
+) -> Result<(BagType, u32, Option<u32>), String> {
     let a0 = req.arg_zero().or_else(|| req.args.first());
     let a1 = if req.arg_zero().is_some() {
         req.arg_at_lua0(1)
@@ -516,42 +548,45 @@ fn parse_bag_expand_args(req: &RpcRequest) -> (BagType, u32, Option<u32>) {
 
     // Legacy `[add_grids, "arm"]` when `a1` is a string bag key
     if let Some(bt) = a1.and_then(|v| v.as_str().and_then(BagType::from_key)) {
-        let raw_n = a0.and_then(val_as_i64_loose).unwrap_or(5).max(1) as u32;
+        let raw_n = parse_optional_positive_u32(a0, "invalid_expand_count")?.unwrap_or(5);
         let step_sz = bt.buy_storage_step().unwrap_or(5).max(1);
         let steps = if raw_n >= step_sz {
             (raw_n / step_sz).max(1)
         } else {
             raw_n
         };
-        let item_tid = a2
-            .and_then(val_as_i64_loose)
-            .filter(|&t| t >= 10_000)
-            .map(|t| t as u32);
-        return (bt, steps, item_tid);
+        let item_tid = if allow_item_tid {
+            parse_optional_positive_u32(a2, "invalid_item_tid")?.filter(|&t| t >= 10_000)
+        } else {
+            None
+        };
+        return Ok((bt, steps, item_tid));
     }
 
     // Standard `BagProxy.lua`: `a0` = `bag_type` (`"arm"` or `bag_db_id` `2..=43`), `a1` = `steps` (or `[item_tid, steps]`)
     if let Some(bt) = a0.and_then(resolve_bag_type_from_val) {
-        let n1 = a1.and_then(val_as_i64_loose).unwrap_or(1).max(1) as u32;
-        if n1 >= 10_000 {
-            let steps = a2.and_then(val_as_i64_loose).unwrap_or(1).max(1) as u32;
-            return (bt, steps, Some(n1));
+        let n1 = parse_optional_positive_u32(a1, "invalid_expand_count")?.unwrap_or(1);
+        if allow_item_tid && n1 >= 10_000 {
+            let steps = parse_optional_positive_u32(a2, "invalid_expand_count")?
+                .unwrap_or(1)
+                .min(20);
+            return Ok((bt, steps, Some(n1)));
         }
-        return (bt, n1.clamp(1, 20), None);
+        return Ok((bt, n1.min(20), None));
     }
 
     // Fallback `[add_grids, numeric_bag_code]`
-    let bt = a1
-        .and_then(resolve_bag_type_from_val)
-        .unwrap_or(BagType::Arm);
-    let raw_n = a0.and_then(val_as_i64_loose).unwrap_or(1).max(1) as u32;
+    let Some(bt) = a1.and_then(resolve_bag_type_from_val) else {
+        return Err("invalid_bag_type".to_string());
+    };
+    let raw_n = parse_optional_positive_u32(a0, "invalid_expand_count")?.unwrap_or(1);
     let step_sz = bt.buy_storage_step().unwrap_or(5).max(1);
     let steps = if raw_n >= step_sz {
         (raw_n / step_sz).max(1)
     } else {
         raw_n
     };
-    (bt, steps, None)
+    Ok((bt, steps, None))
 }
 
 fn extract_option_idx(val: Option<&Value>) -> Option<usize> {
@@ -1163,7 +1198,11 @@ pub fn try_handle_player_rpc(
         }
 
         "user.buyCopper" => {
-            let count = arg_i64(req, 0).unwrap_or(1).clamp(1, 50) as u64;
+            let count = match parse_optional_positive_u32(arg_val(req, 0), "invalid_buy_count") {
+                Ok(Some(n)) => u64::from(n.min(50)),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let unit_copper = 100_000u64;
             let gold_cost = 20 * count;
             let copper_gain = unit_copper * count;
@@ -1194,7 +1233,11 @@ pub fn try_handle_player_rpc(
         }
 
         "user.buyExecution" => {
-            let count = arg_i64(req, 0).unwrap_or(1).clamp(1, 20) as u64;
+            let count = match parse_optional_positive_u32(arg_val(req, 0), "invalid_buy_count") {
+                Ok(Some(n)) => u64::from(n.min(20)),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.consume_currency(CurrencyType::Gold, 20 * count, now_ts)?;
                 p.grant_currency(CurrencyType::Execution, 25 * count, now_ts);
@@ -1216,7 +1259,11 @@ pub fn try_handle_player_rpc(
         }
 
         "user.addEnergy" | "user.buyStamina" => {
-            let count = arg_i64(req, 0).unwrap_or(1).clamp(1, 20) as u64;
+            let count = match parse_optional_positive_u32(arg_val(req, 0), "invalid_buy_count") {
+                Ok(Some(n)) => u64::from(n.min(20)),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.consume_currency(CurrencyType::Gold, 20 * count, now_ts)?;
                 p.grant_currency(CurrencyType::Energy, 10 * count, now_ts);
@@ -1236,7 +1283,11 @@ pub fn try_handle_player_rpc(
         }
 
         "user.openHeroBag" | "user.openHeroGrid" => {
-            let times = arg_i64(req, 0).unwrap_or(1).clamp(1, 10) as u32;
+            let times = match parse_optional_positive_u32(arg_val(req, 0), "invalid_expand_count") {
+                Ok(Some(n)) => n.min(10),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.open_hero_bag_by_gold(times, now_ts)?;
                 Ok(())
@@ -1323,7 +1374,10 @@ pub fn try_handle_player_rpc(
         // Bag Expansion, Selling, Item Use, OpenBox & Fragment Synthesis
         // ====================================================================
         "bag.openGridByGold" => {
-            let (bag_type, steps, _) = parse_bag_expand_args(req);
+            let (bag_type, steps, _) = match parse_bag_expand_args(req, false) {
+                Ok(parsed) => parsed,
+                Err(code) => return Some(Err(code)),
+            };
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.open_bag_grid_by_gold(bag_type, steps, now_ts)?;
                 Ok(())
@@ -1342,7 +1396,10 @@ pub fn try_handle_player_rpc(
         }
 
         "bag.openGridByItem" => {
-            let (bag_type, steps, item_tid) = parse_bag_expand_args(req);
+            let (bag_type, steps, item_tid) = match parse_bag_expand_args(req, true) {
+                Ok(parsed) => parsed,
+                Err(code) => return Some(Err(code)),
+            };
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
                 let out = p.open_bag_grid_by_item(bag_type, item_tid, steps, now_ts)?;
@@ -1473,26 +1530,35 @@ pub fn try_handle_player_rpc(
                 req.args.get(3)
             };
 
-            let (count_i64, option_idx) = if let Some(a1_num) = a1_val.and_then(val_as_i64_loose) {
-                if a1_num as u64 == existing.item_id
-                    || (a1_num >= 1_000_000 && a2_val.and_then(val_as_i64_loose).is_some())
+            let (count, option_idx) = if let Some(a1_num) = a1_val.and_then(val_as_i64_loose) {
+                if (a1_num >= 0 && a1_num as u64 == existing.item_id)
+                    || (a1_num >= 1_000_000 && a2_val.is_some())
                 {
-                    if a1_num as u64 != existing.item_id {
+                    if a1_num < 0 || a1_num as u64 != existing.item_id {
                         return Some(Err("item_id_mismatch".to_string()));
                     }
-                    let c = a2_val.and_then(val_as_i64_loose).unwrap_or(1);
+                    let c = match parse_optional_positive_u32(a2_val, "invalid_item_count") {
+                        Ok(Some(n)) => n,
+                        Ok(None) => 1,
+                        Err(code) => return Some(Err(code)),
+                    };
                     (c, extract_option_idx(a3_val))
                 } else {
-                    (a1_num, extract_option_idx(a2_val))
+                    let c = match parse_optional_positive_u32(a1_val, "invalid_item_count") {
+                        Ok(Some(n)) => n,
+                        Ok(None) => 1,
+                        Err(code) => return Some(Err(code)),
+                    };
+                    (c, extract_option_idx(a2_val))
                 }
             } else {
-                (1, extract_option_idx(a2_val))
+                let c = match parse_optional_positive_u32(a1_val, "invalid_item_count") {
+                    Ok(Some(n)) => n,
+                    Ok(None) => 1,
+                    Err(code) => return Some(Err(code)),
+                };
+                (c, extract_option_idx(a2_val))
             };
-
-            if count_i64 <= 0 {
-                return Some(Err("invalid_item_count".to_string()));
-            }
-            let count = count_i64 as u32;
 
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
@@ -1530,17 +1596,21 @@ pub fn try_handle_player_rpc(
         }
 
         "exchange.useItemInBagByTpl" => {
-            let tid_i64 = arg_i64(req, 0).unwrap_or(0);
-            let count_i64 = arg_i64(req, 1).unwrap_or(1);
-            if tid_i64 <= 0 || count_i64 <= 0 {
-                return Some(Err("invalid_item_args".to_string()));
-            }
-            let option_idx = extract_option_idx(req.args.get(2));
+            let tid = match parse_optional_positive_u32(arg_val(req, 0), "invalid_item_args") {
+                Ok(Some(t)) => t,
+                _ => return Some(Err("invalid_item_args".to_string())),
+            };
+            let count = match parse_optional_positive_u32(arg_val(req, 1), "invalid_item_count") {
+                Ok(Some(n)) => n,
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
+            let option_idx = extract_option_idx(arg_val(req, 2));
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
                 let out = p.use_item_by_tpl(
-                    tid_i64 as u32,
-                    count_i64 as u32,
+                    tid,
+                    count,
                     option_idx,
                     Some(data_store),
                     now_ts,
@@ -1583,8 +1653,16 @@ pub fn try_handle_player_rpc(
         }
 
         "exchange.openRandgiftBoxByKey" | "exchange.openRandgiftBoxByGold" => {
-            let chest_tid = arg_i64(req, 0).unwrap_or(33_001).max(1) as u32;
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let chest_tid = match parse_optional_positive_u32(arg_val(req, 0), "invalid_box_id") {
+                Ok(Some(t)) => t,
+                Ok(None) => 33_001,
+                Err(code) => return Some(Err(code)),
+            };
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_open_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let by_gold = m == "exchange.openRandgiftBoxByGold";
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
@@ -1628,10 +1706,14 @@ pub fn try_handle_player_rpc(
         // ====================================================================
         "exchange.composeHero" => {
             let raw_id = arg_i64(req, 0).unwrap_or(0);
-            let count = arg_i64(req, 1).unwrap_or(1).clamp(1, 20) as u32;
             if raw_id <= 0 {
                 return Some(Err("invalid_fragment_id".to_string()));
             }
+            let count = match parse_optional_positive_u32(arg_val(req, 1), "invalid_compose_count") {
+                Ok(Some(n)) => n.min(20),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let Some(cur) = store.get_player(uid) else {
                 return Some(Err("player_missing".to_string()));
             };
@@ -1724,10 +1806,14 @@ pub fn try_handle_player_rpc(
         | "exchange.composeHeroLegend"
         | "forge.composeSoulSkill" => {
             let raw_id = arg_i64(req, 0).unwrap_or(0);
-            let count = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
             if raw_id <= 0 {
                 return Some(Err("invalid_fragment_id".to_string()));
             }
+            let count = match parse_optional_positive_u32(arg_val(req, 1), "invalid_compose_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let Some(cur) = store.get_player(uid) else {
                 return Some(Err("player_missing".to_string()));
             };
@@ -1784,12 +1870,15 @@ pub fn try_handle_player_rpc(
         }
 
         "exchange.composeTreasure" => {
-            let raw_id = arg_i64(req, 0).unwrap_or(0);
-            let count = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
-            if raw_id <= 0 {
-                return Some(Err("invalid_treasure_id".to_string()));
-            }
-            let tid = raw_id as u32;
+            let tid = match parse_optional_positive_u32(arg_val(req, 0), "invalid_treasure_id") {
+                Ok(Some(t)) => t,
+                _ => return Some(Err("invalid_treasure_id".to_string())),
+            };
+            let count = match parse_optional_positive_u32(arg_val(req, 1), "invalid_compose_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
                 let out = if (400_000_001..=500_000_000).contains(&tid) {
@@ -2064,9 +2153,10 @@ pub fn try_handle_player_rpc(
             if hid <= 0 {
                 return Some(Err("invalid_hid".to_string()));
             }
-            let explicit_skill_id = arg_i64(req, 1)
-                .filter(|&v| v > 0)
-                .and_then(|v| u32::try_from(v).ok());
+            let explicit_skill_id = match parse_optional_positive_u32(arg_val(req, 1), "invalid_skill_id") {
+                Ok(v) => v,
+                Err(code) => return Some(Err(code)),
+            };
             let mut new_star_lv = 1u32;
             let res = store.mutate_player(uid, now_ts, |p| {
                 if !p.heroes.contains_key(&(hid as u64)) {
@@ -2323,7 +2413,11 @@ pub fn try_handle_player_rpc(
             let times = if m == "wash.oneKeyWash" {
                 5u32
             } else {
-                arg_i64(req, 1).unwrap_or(1).clamp(1, 10) as u32
+                match parse_optional_positive_u32(arg_val(req, 1), "invalid_wash_times") {
+                    Ok(Some(n)) => n.min(10),
+                    Ok(None) => 1,
+                    Err(code) => return Some(Err(code)),
+                }
             };
             let use_gold = arg_i64(req, 2).unwrap_or(0) != 0;
             let mut wash_json = PlayerJson::Null;
@@ -3434,24 +3528,51 @@ pub fn try_handle_player_rpc(
 
             // Check if `args[1]` is a refine-stone material table `{ [tid]: count }` (`ArmProxy.lua`)
             let mut mat_map: BTreeMap<u32, u32> = BTreeMap::new();
-            if let Some(second) = req.args.get(1) {
+            let second_opt = arg_val(req, 1);
+            if let Some(second) = second_opt {
                 match second {
                     Value::Object(obj) => {
                         for (k, v) in obj.iter() {
-                            if let (Ok(tid), Some(cnt)) =
-                                (k.parse::<u32>(), val_as_i64_loose(v).filter(|&n| n > 0))
-                            {
-                                mat_map.insert(tid, cnt as u32);
+                            let Ok(tid) = k.parse::<u32>() else {
+                                return Some(Err("invalid_material_tid".to_string()));
+                            };
+                            if tid == 0 {
+                                return Some(Err("invalid_material_tid".to_string()));
                             }
+                            let cnt = match parse_optional_positive_u32(Some(v), "invalid_material_count") {
+                                Ok(Some(n)) => n,
+                                Ok(None) | Err(_) => {
+                                    return Some(Err("invalid_material_count".to_string()));
+                                }
+                            };
+                            mat_map.insert(tid, cnt);
+                        }
+                        if mat_map.is_empty() {
+                            return Some(Err("empty_material_map".to_string()));
                         }
                     }
-                    Value::Array { assoc, .. } if !assoc.is_empty() => {
-                        for (k, v) in assoc {
-                            if let (Ok(tid), Some(cnt)) =
-                                (k.parse::<u32>(), val_as_i64_loose(v).filter(|&n| n > 0))
-                            {
-                                mat_map.insert(tid, cnt as u32);
+                    Value::Array { dense, assoc } => {
+                        if !assoc.is_empty() {
+                            for (k, v) in assoc {
+                                let Ok(tid) = k.parse::<u32>() else {
+                                    return Some(Err("invalid_material_tid".to_string()));
+                                };
+                                if tid == 0 {
+                                    return Some(Err("invalid_material_tid".to_string()));
+                                }
+                                let cnt = match parse_optional_positive_u32(
+                                    Some(v),
+                                    "invalid_material_count",
+                                ) {
+                                    Ok(Some(n)) => n,
+                                    Ok(None) | Err(_) => {
+                                        return Some(Err("invalid_material_count".to_string()));
+                                    }
+                                };
+                                mat_map.insert(tid, cnt);
                             }
+                        } else if !dense.is_empty() || assoc.is_empty() {
+                            return Some(Err("invalid_upgrade_levels".to_string()));
                         }
                     }
                     _ => {}
@@ -3496,7 +3617,11 @@ pub fn try_handle_player_rpc(
             }
 
             // Fallback multi-step reinforce when `args[1]` is an integer step count (`[gid_or_item_id, levels]`)
-            let levels = arg_i64(req, 1).unwrap_or(1).clamp(1, 20) as u32;
+            let levels = match parse_optional_positive_u32(second_opt, "invalid_upgrade_levels") {
+                Ok(Some(n)) => n.min(20),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let cost_copper = u64::from(levels) * 1_500;
             let mut new_reinforce_lv = 1u32;
             let mut bag_upserted: Vec<BagItem> = Vec::new();
@@ -3710,7 +3835,11 @@ pub fn try_handle_player_rpc(
             else {
                 return Some(Err("item_not_found".to_string()));
             };
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_reinforce_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let mut new_lv = 1u32;
             let mut new_exp = 0u64;
             let mut delta = BagDelta::new();
@@ -3816,7 +3945,11 @@ pub fn try_handle_player_rpc(
             else {
                 return Some(Err("item_not_found".to_string()));
             };
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_reinforce_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let mut new_lv = 1u32;
             let mut new_exp = 0u64;
             let mut delta = BagDelta::new();
@@ -3856,7 +3989,11 @@ pub fn try_handle_player_rpc(
             else {
                 return Some(Err("item_not_found".to_string()));
             };
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_upgrade_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let mut new_lv = 1u32;
             let mut new_exp = 0u64;
             let mut delta = BagDelta::new();
@@ -4112,7 +4249,15 @@ pub fn try_handle_player_rpc(
                 })),
                 _ => GodArmAction::Upgrade,
             };
-            let is_ten = m == "forge.godArmOneKeyWash" || arg_i64(req, 1).unwrap_or(1) >= 10;
+            let is_ten = if m == "forge.godArmOneKeyWash" {
+                true
+            } else {
+                match parse_optional_positive_u32(arg_val(req, 1), "invalid_wash_count") {
+                    Ok(Some(n)) => n >= 10,
+                    Ok(None) => false,
+                    Err(code) => return Some(Err(code)),
+                }
+            };
             let mut res_json = PlayerJson::Null;
             let mut delta = BagDelta::new();
             let res = store.mutate_player(uid, now_ts, |p| {
@@ -4162,7 +4307,16 @@ pub fn try_handle_player_rpc(
                     .collect();
             }
             let spirit_coin_exp = if mat_ids.is_empty() {
-                arg_i64(req, 1).unwrap_or(100).max(1) as u64
+                let second_opt = arg_val(req, 1);
+                if matches!(second_opt, Some(Value::Array { .. } | Value::Object(_))) {
+                    100
+                } else {
+                    match parse_optional_positive_u32(second_opt, "invalid_spirit_exp") {
+                        Ok(Some(n)) => u64::from(n),
+                        Ok(None) => 100,
+                        Err(code) => return Some(Err(code)),
+                    }
+                }
             } else {
                 0
             };
@@ -4219,7 +4373,11 @@ pub fn try_handle_player_rpc(
             let times = if quick {
                 5u32
             } else {
-                arg_i64(req, 0).unwrap_or(1).clamp(1, 10) as u32
+                match parse_optional_positive_u32(arg_val(req, 0), "invalid_explore_count") {
+                    Ok(Some(n)) => n.min(10),
+                    Ok(None) => 1,
+                    Err(code) => return Some(Err(code)),
+                }
             };
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {

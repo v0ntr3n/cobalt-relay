@@ -161,6 +161,30 @@ fn dto_to_u32_vec(val: Option<&DtoValue>) -> Vec<u32> {
     }
 }
 
+fn parse_optional_positive_dto_u32(
+    val: Option<&DtoValue>,
+    err_code: &'static str,
+) -> Result<Option<u32>, &'static str> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, DtoValue::Null) {
+        return Ok(None);
+    }
+    let parsed = match v {
+        DtoValue::Int(n) => Some(*n),
+        DtoValue::Float(d) if d.is_finite() && d.fract() == 0.0 && (*d as i64 as f64) == *d => {
+            Some(*d as i64)
+        }
+        DtoValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if n > 0 => u32::try_from(n).map(Some).map_err(|_| err_code),
+        _ => Err(err_code),
+    }
+}
+
 fn parse_pos_and_count(req: &RpcRequest, default_count: u32) -> (u32, u32) {
     if let Some(z) = req.arg_zero() {
         let pos = z.as_u32().unwrap_or(0);
@@ -623,16 +647,10 @@ impl GameplayEngine {
                     let goods_key = dto_to_key_string(req.args.get(1));
                     let idx = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
                     let id = req.args.get(3).and_then(DtoValue::as_u32).unwrap_or(0);
-                    let parsed_buy_num = match req.args.get(4) {
-                        None | Some(DtoValue::Null) => Ok(1u32),
-                        Some(val) => match val.as_i64() {
-                            Some(n) if n > 0 && n <= i64::from(u32::MAX) => Ok(n as u32),
-                            _ => Err("invalid_buy_num"),
-                        },
-                    };
-                    match parsed_buy_num {
+                    match parse_optional_positive_dto_u32(req.args.get(4), "invalid_buy_num") {
                         Err(code) => Err(code),
-                        Ok(buy_num) => {
+                        Ok(buy_num_opt) => {
+                            let buy_num = buy_num_opt.unwrap_or(1);
                             let player = self.players.get_mut(&uid).unwrap();
                             let out = self.shop.buy_ext(
                                 player,
@@ -698,7 +716,7 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                rpc::SHOP_AUTO_BUY => {
+                rpc::SHOP_AUTO_BUY => (|| -> Result<DtoValue, &'static str> {
                     let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let mut quick_tb = Vec::new();
                     if let Some(DtoValue::Array(arr)) = req.args.get(1) {
@@ -706,7 +724,8 @@ impl GameplayEngine {
                             if let Some(sub) = entry.as_array() {
                                 let g = sub.first().and_then(DtoValue::as_u32).unwrap_or(1);
                                 let d = sub.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
-                                let n = sub.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
+                                let n = parse_optional_positive_dto_u32(sub.get(2), "invalid_buy_num")?
+                                    .unwrap_or(1);
                                 quick_tb.push((g, d, n));
                             }
                         }
@@ -719,7 +738,7 @@ impl GameplayEngine {
                             client_pushes.extend(pushes);
                             ret
                         })
-                }
+                })(),
                 "timeMachineTrader.getInfo" | "traderShop.getInfo" => {
                     Ok(self.trader_shop.get_info(uid, now_ts))
                 }
@@ -748,17 +767,19 @@ impl GameplayEngine {
                 "babeltowerShop.getShopInfo" | "babeltowerShop.getInfo" => {
                     Ok(self.babel_shop.get_shop_info(uid))
                 }
-                "babeltowerShop.buy" | "babeltower.buy" => {
+                "babeltowerShop.buy" | "babeltower.buy" => (|| -> Result<DtoValue, &'static str> {
                     // `babeltowerShop.buy` passes `[layer, floorIndex, goodsId, num]` or `[goodsId, num]`
                     let (goods_id, num) = if req.args.len() >= 4 {
                         (
                             req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1001),
-                            req.args.get(3).and_then(DtoValue::as_u32).unwrap_or(1),
+                            parse_optional_positive_dto_u32(req.args.get(3), "invalid_buy_num")?
+                                .unwrap_or(1),
                         )
                     } else {
                         (
                             req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001),
-                            req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1),
+                            parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
+                                .unwrap_or(1),
                         )
                     };
                     let player = self.players.get_mut(&uid).unwrap();
@@ -768,19 +789,21 @@ impl GameplayEngine {
                             client_pushes.extend(pushes);
                             ret
                         })
-                }
-                "babeltowerShop.buyGoods" => {
+                })(),
+                "babeltowerShop.buyGoods" => (|| -> Result<DtoValue, &'static str> {
                     let mut buy_tb = Vec::new();
                     if let Some(DtoValue::Map(map)) = req.args.first() {
                         for (k, v) in map {
-                            if let (Ok(gid), Some(qty)) = (k.parse::<u32>(), v.as_u32()) {
-                                if qty > 0 {
-                                    buy_tb.push((gid, qty));
-                                }
-                            }
+                            let Ok(gid) = k.parse::<u32>() else {
+                                return Err("invalid_buy_num");
+                            };
+                            let qty = parse_optional_positive_dto_u32(Some(v), "invalid_buy_num")?
+                                .ok_or("invalid_buy_num")?;
+                            buy_tb.push((gid, qty));
                         }
                     } else if let Some(gid) = req.args.first().and_then(DtoValue::as_u32) {
-                        let qty = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                        let qty = parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
+                            .unwrap_or(1);
                         buy_tb.push((gid, qty));
                     }
                     let player = self.players.get_mut(&uid).unwrap();
@@ -790,7 +813,7 @@ impl GameplayEngine {
                             client_pushes.extend(pushes);
                             ret
                         })
-                }
+                })(),
                 "limitShop.getInfo"
                 | "discount.getInfo"
                 | "mergeDiscount.getInfo"
@@ -808,25 +831,35 @@ impl GameplayEngine {
                 | "dailyDiscount.buy"
                 | "activityBusinessman.buy" => {
                     let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let qty = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.activity_shop
-                        .buy_pack(player, "limit", pack_id, qty, 100, 10, 16012, 1, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(qty_opt) => {
+                            let qty = qty_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.activity_shop
+                                .buy_pack(player, "limit", pack_id, qty, 100, 10, 16012, 1, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "weekendShop.buy" | "weekGift.buy" | "activityWeekGift.buy" => {
                     let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let qty = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.activity_shop
-                        .buy_pack(player, "weekend", pack_id, qty, 150, 5, 22102, 2, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(qty_opt) => {
+                            let qty = qty_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.activity_shop
+                                .buy_pack(player, "weekend", pack_id, qty, 150, 5, 22102, 2, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "scoreShop.buy"
                 | "scoreShop.exchange"
@@ -840,14 +873,19 @@ impl GameplayEngine {
                 | "activityRareTreasure.exchangeByDailyScore"
                 | "activityDoubleGift.exchange" => {
                     let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let qty = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.activity_shop
-                        .buy_pack(player, "score", pack_id, qty, 50, 20, 17002, 5, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(qty_opt) => {
+                            let qty = qty_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.activity_shop
+                                .buy_pack(player, "score", pack_id, qty, 50, 20, 17002, 5, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
 
                 // --- Tavern Raffle & Recruitment ---
@@ -919,11 +957,18 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                rpc::RAFFLE_BUY_TOKEN | "raffle.buyRaffleToken" => {
+                rpc::RAFFLE_BUY_TOKEN | "raffle.buyRaffleToken" => (|| -> Result<DtoValue, &'static str> {
                     let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let qty_opt = if req.args.len() >= 2 && a0 >= 10_000 {
+                        Some(
+                            parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
+                                .unwrap_or(1),
+                        )
+                    } else {
+                        None
+                    };
                     let player = self.players.get_mut(&uid).unwrap();
-                    let res = if req.args.len() >= 2 && a0 >= 10_000 {
-                        let qty = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let res = if let Some(qty) = qty_opt {
                         self.raffle.buy_token_by_tid(player, a0, qty, now_ts)
                     } else {
                         self.raffle.buy_token(player, a0, now_ts)
@@ -932,7 +977,7 @@ impl GameplayEngine {
                         client_pushes.extend(pushes);
                         ret
                     })
-                }
+                })(),
                 rpc::RAFFLE_RECEIVE_LUCK => {
                     let luck_or_idx = req.args.first().and_then(DtoValue::as_u32).unwrap_or(500);
                     let choice_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
@@ -1084,18 +1129,23 @@ impl GameplayEngine {
                 rpc::COPY_SWEEP | "timeMachineCopy.sweep" => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
                     let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
-                    let num = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    let out = self
-                        .copy
-                        .sweep_stage_ext(player, chapter_id, copy_id, num, now_ts, is_tm);
-                    if out.is_ok() {
-                        self.daily_task.record_progress(uid, 1, num, 1);
+                    match parse_optional_positive_dto_u32(req.args.get(2), "invalid_sweep_count") {
+                        Err(code) => Err(code),
+                        Ok(num_opt) => {
+                            let num = num_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            let out = self
+                                .copy
+                                .sweep_stage_ext(player, chapter_id, copy_id, num, now_ts, is_tm);
+                            if out.is_ok() {
+                                self.daily_task.record_progress(uid, 1, num, 1);
+                            }
+                            out.map(|(ret, pushes)| {
+                                client_pushes.extend(pushes);
+                                ret
+                            })
+                        }
                     }
-                    out.map(|(ret, pushes)| {
-                        client_pushes.extend(pushes);
-                        ret
-                    })
                 }
                 "timeMachineCopy.oneKeySweepCopy" => {
                     let player = self.players.get_mut(&uid).unwrap();
@@ -1196,14 +1246,18 @@ impl GameplayEngine {
                 "ecopy.sweep" | "copy_elite.sweep" => {
                     let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
                     let stage = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(200_101);
-                    let num = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    EliteCopyEngine::sweep(&mut self.copy, player, ch, stage, num, now_ts).map(
-                        |(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        },
-                    )
+                    match parse_optional_positive_dto_u32(req.args.get(2), "invalid_sweep_count") {
+                        Err(code) => Err(code),
+                        Ok(num_opt) => {
+                            let num = num_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            EliteCopyEngine::sweep(&mut self.copy, player, ch, stage, num, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "ecopy.reset"
                 | "ecopy.resetAtkNum"
@@ -1262,14 +1316,19 @@ impl GameplayEngine {
                 | "copyDaily.buyAtkNum"
                 | "acopy.buyAtkNum" => {
                     let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let count = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.daily_copy
-                        .buy_atk_num(player, cid, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.daily_copy
+                                .buy_atk_num(player, cid, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
 
                 // --- Babel Tower (`babeltower.*` — all 12 RPCs) ---

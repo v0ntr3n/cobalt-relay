@@ -8911,3 +8911,586 @@ fn strict_all_security_hardening_all_5_challenger_fixes() {
     drop(replay_sock);
     server.shutdown();
 }
+
+#[test]
+fn strict_all_security_hardening_user_login_ownership_and_adjacent_quantities() {
+    let dir = TempDirGuard::new("challenger2_fixes");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    // -------------------------------------------------------------------------
+    // Defect 1: Cross-account UID hijack & secondary-channel user.userLogin
+    // -------------------------------------------------------------------------
+    let (mut victim_a, uid_a, pid_a) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "c2_victim_a",
+        "game2900161",
+        "C2VictimA",
+    );
+    let (mut attacker_b, uid_b, pid_b) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "c2_attacker_b",
+        "game2900161",
+        "C2AttackerB",
+    );
+    assert_ne!(uid_a, uid_b);
+    assert_ne!(pid_a, pid_b);
+
+    // 1a. Primary socket cross-account UID hijack attempts
+    assert_eq!(
+        attacker_b
+            .call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false)
+            .err,
+        "forbidden_uid"
+    );
+    assert_eq!(
+        attacker_b
+            .call_rpc("user.userLogin", vec![Value::Int(999_999)], false)
+            .err,
+        "forbidden_uid"
+    );
+    assert_eq!(
+        attacker_b
+            .call_rpc("user.userLogin", vec![Value::Int(-5)], false)
+            .err,
+        "forbidden_uid"
+    );
+    assert_eq!(
+        attacker_b
+            .call_rpc("user.userLogin", vec![Value::String("abc".into())], false)
+            .err,
+        "forbidden_uid"
+    );
+    // Attacker session MUST remain bound to uid_b
+    assert_eq!(
+        attacker_b
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("uid")
+            .and_then(Value::as_i64),
+        Some(uid_b as i64)
+    );
+
+    // 1b. Pre-userLogin primary socket cannot hijack victim UID either
+    let ticket_b2 = strict_auth_account(server.http_addr, "c2_attacker_b", "TamQuoc@2026");
+    let mut b2_sock = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        b2_sock
+            .call_rpc("user.login", vec![ticket_b2.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        b2_sock
+            .call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false)
+            .err,
+        "forbidden_uid"
+    );
+    assert_eq!(
+        b2_sock.call_rpc("user.getUser", vec![], false).err,
+        "user_not_logged_in"
+    );
+    // Own account omitted / 0 UID resolution still works cleanly
+    assert_eq!(
+        b2_sock
+            .call_rpc("user.userLogin", vec![Value::Int(0)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        b2_sock
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("uid")
+            .and_then(Value::as_i64),
+        Some(uid_b as i64)
+    );
+    drop(b2_sock);
+
+    // 1c. Cross-group ticket (same account pid_a on game2900162) cannot userLogin into uid_a (game2900161)
+    let ticket_a_s162 = strict_auth_account_for_group(
+        server.http_addr,
+        "c2_victim_a",
+        "TamQuoc@2026",
+        "2900162",
+    );
+    let mut a_s162_sock = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        a_s162_sock
+            .call_rpc("user.login", vec![ticket_a_s162.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        a_s162_sock
+            .call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false)
+            .err,
+        "forbidden_uid"
+    );
+    drop(a_s162_sock);
+
+    // 1d. Secondary channel sockets (imperialcity.login & crossGuildWar.login) MUST reject Stage A RPCs
+    assert_eq!(
+        attacker_b
+            .call_rpc("imperialcity.getImperialCityHost", vec![], false)
+            .err,
+        "ok"
+    );
+    let mut sec_ic = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        sec_ic
+            .call_rpc(
+                "imperialcity.login",
+                vec![Value::String("game2900161".into()), Value::String(pid_b.clone())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sec_ic
+            .call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false)
+            .err,
+        "secondary_channel_forbidden"
+    );
+    assert_eq!(
+        sec_ic
+            .call_rpc("user.userLogin", vec![Value::Int(uid_b as i32)], false)
+            .err,
+        "secondary_channel_forbidden"
+    );
+    assert_eq!(
+        sec_ic.call_rpc("user.getUserBeforLogin", vec![], false).err,
+        "secondary_channel_forbidden"
+    );
+    assert_eq!(
+        sec_ic
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("SecHack".into())],
+                false,
+            )
+            .err,
+        "secondary_channel_forbidden"
+    );
+    assert_eq!(
+        sec_ic.call_rpc("user.getUser", vec![], false).err,
+        "secondary_channel_forbidden"
+    );
+    assert_eq!(
+        sec_ic
+            .call_rpc("imperialcity.enter", vec![Value::Int(100), Value::Int(100)], false)
+            .err,
+        "ok"
+    );
+    drop(sec_ic);
+
+    assert_eq!(
+        attacker_b
+            .call_rpc("crossGuildWar.getHostInfo", vec![], false)
+            .err,
+        "ok"
+    );
+    let mut sec_cgw = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        sec_cgw
+            .call_rpc(
+                "crossGuildWar.login",
+                vec![Value::String("game2900161".into()), Value::String(pid_b.clone())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sec_cgw
+            .call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false)
+            .err,
+        "secondary_channel_forbidden"
+    );
+    drop(sec_cgw);
+
+    // -------------------------------------------------------------------------
+    // Defect 2: Adjacent quantity coercion & u32 integer truncation
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/gold 50000".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/silver 100000".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/item 22102 10".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/item 10014 10".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/item 10028 5".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/item 33001 5".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/item 33002 5".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+
+    let bag_0 = victim_a.call_rpc("bag.bagInfo", vec![], false).ret;
+    let (gid_22102, iid_22102) = find_bag_entry_by_tid(&bag_0, "item", 22_102).unwrap();
+    let (gid_16012, iid_16012) = find_bag_entry_by_tid(&bag_0, "item", 16_012).unwrap();
+    let qty_22102_before = bag_0
+        .get_field("item")
+        .and_then(|m| m.get_field(&gid_22102.to_string()))
+        .and_then(|it| it.get_field("item_num"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    let qty_16012_before = bag_0
+        .get_field("item")
+        .and_then(|m| m.get_field(&gid_16012.to_string()))
+        .and_then(|it| it.get_field("item_num"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    let arm_bag = bag_0.get_field("arm").unwrap();
+    let arm_id = match arm_bag {
+        Value::Object(m) => m
+            .iter()
+            .next()
+            .and_then(|(_, it)| it.get_field("item_id"))
+            .and_then(Value::as_i64)
+            .unwrap(),
+        _ => panic!("expected arm item in starter bag"),
+    };
+    let user_0 = victim_a.call_rpc("user.getUser", vec![], false).ret;
+    let gold_0 = user_0.get_field("gold_num").and_then(Value::as_i64).unwrap();
+    let copper_0 = user_0.get_field("silver_num").and_then(Value::as_i64).unwrap();
+    let arm_max_0 = bag_0
+        .get_field("gridMaxNum")
+        .and_then(|g| g.get_field("arm"))
+        .and_then(Value::as_i64)
+        .unwrap();
+
+    let bad_vals: Vec<Value> = vec![
+        Value::Int(0),
+        Value::Int(-5),
+        Value::String("abc".into()),
+        Value::Double(4_294_967_296.0),
+        Value::Double(4_294_967_297.0),
+    ];
+
+    for bad in &bad_vals {
+        // bag.sellItem (scalar)
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "bag.sellItem",
+                    vec![
+                        Value::Int(gid_16012),
+                        Value::Double(iid_16012 as f64),
+                        bad.clone(),
+                    ],
+                    false,
+                )
+                .err,
+            "invalid_sell_quantity"
+        );
+        // bag.useItem (2-arg and 3-arg legacy)
+        assert_eq!(
+            victim_a
+                .call_rpc("bag.useItem", vec![Value::Int(gid_22102), bad.clone()], false)
+                .err,
+            "invalid_item_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "bag.useItem",
+                    vec![
+                        Value::Int(gid_22102),
+                        Value::Double(iid_22102 as f64),
+                        bad.clone(),
+                    ],
+                    false,
+                )
+                .err,
+            "invalid_item_count"
+        );
+        // exchange.useItemInBagByTpl
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "exchange.useItemInBagByTpl",
+                    vec![Value::Int(22_102), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_item_count"
+        );
+        // bag.openGridByGold (both arg orders) & bag.openGridByItem
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "bag.openGridByGold",
+                    vec![Value::String("arm".into()), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_expand_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "bag.openGridByGold",
+                    vec![bad.clone(), Value::String("arm".into())],
+                    false,
+                )
+                .err,
+            "invalid_expand_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "bag.openGridByItem",
+                    vec![Value::String("arm".into()), Value::Int(10_028), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_expand_count"
+        );
+        // exchange.openRandgiftBoxByKey & ByGold
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "exchange.openRandgiftBoxByKey",
+                    vec![Value::Int(33_001), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_open_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "exchange.openRandgiftBoxByGold",
+                    vec![Value::Int(33_001), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_open_count"
+        );
+        // forge.upgradeArm (scalar and map)
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "forge.upgradeArm",
+                    vec![Value::Double(arm_id as f64), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_upgrade_levels"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "forge.upgradeArm",
+                    vec![
+                        Value::Double(arm_id as f64),
+                        Value::map([("10014", bad.clone())]),
+                    ],
+                    false,
+                )
+                .err,
+            "invalid_material_count"
+        );
+        // Sibling quantity endpoints
+        assert_eq!(
+            victim_a
+                .call_rpc("user.buyCopper", vec![bad.clone()], false)
+                .err,
+            "invalid_buy_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc("user.buyExecution", vec![bad.clone()], false)
+                .err,
+            "invalid_buy_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc("user.openHeroBag", vec![bad.clone()], false)
+                .err,
+            "invalid_expand_count"
+        );
+        assert_eq!(
+            victim_a
+                .call_rpc(
+                    "exchange.composeHero",
+                    vec![Value::Int(50_101), bad.clone()],
+                    false,
+                )
+                .err,
+            "invalid_compose_count"
+        );
+    }
+
+    // Empty material map in forge.upgradeArm must also fail instead of falling through
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "forge.upgradeArm",
+                vec![Value::Double(arm_id as f64), Value::map(Vec::<(&str, Value)>::new())],
+                false,
+            )
+            .err,
+        "empty_material_map"
+    );
+
+    // Verify ZERO state mutation after all rejected probes
+    let bag_1 = victim_a.call_rpc("bag.bagInfo", vec![], false).ret;
+    let qty_22102_after = bag_1
+        .get_field("item")
+        .and_then(|m| m.get_field(&gid_22102.to_string()))
+        .and_then(|it| it.get_field("item_num"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    let qty_16012_after = bag_1
+        .get_field("item")
+        .and_then(|m| m.get_field(&gid_16012.to_string()))
+        .and_then(|it| it.get_field("item_num"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(qty_22102_after, qty_22102_before);
+    assert_eq!(qty_16012_after, qty_16012_before);
+    let user_1 = victim_a.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(user_1.get_field("gold_num").and_then(Value::as_i64), Some(gold_0));
+    assert_eq!(user_1.get_field("silver_num").and_then(Value::as_i64), Some(copper_0));
+    assert_eq!(
+        bag_1
+            .get_field("gridMaxNum")
+            .and_then(|g| g.get_field("arm"))
+            .and_then(Value::as_i64),
+        Some(arm_max_0)
+    );
+
+    // Verify omitted / null optional defaults & valid positive quantities still succeed cleanly
+    assert_eq!(
+        victim_a
+            .call_rpc("bag.useItem", vec![Value::Int(gid_22102)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc("bag.useItem", vec![Value::Int(gid_22102), Value::Null], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "exchange.useItemInBagByTpl",
+                vec![Value::Int(22_102)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "bag.openGridByGold",
+                vec![Value::String("arm".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "exchange.openRandgiftBoxByKey",
+                vec![Value::Int(33_001)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "forge.upgradeArm",
+                vec![Value::Double(arm_id as f64)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        victim_a
+            .call_rpc(
+                "bag.sellItem",
+                vec![
+                    Value::Int(gid_16012),
+                    Value::Double(iid_16012 as f64),
+                    Value::Int(1),
+                ],
+                false,
+            )
+            .err,
+        "ok"
+    );
+
+    drop(victim_a);
+    drop(attacker_b);
+    server.shutdown();
+}
