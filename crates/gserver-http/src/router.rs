@@ -75,7 +75,7 @@ impl MapiService {
         }
     }
 
-    /// Verifies a game ticket `hash` issued by `/phone/gethash/`.
+    /// Verifies a game ticket `hash` issued by `/phone/gethash/` without consuming it.
     pub fn verify_issued_game_hash(&self, hash: &str, pid: &str) -> Option<IssuedGameHash> {
         let guard = self.store.read().ok()?;
         let now = guard.now_secs();
@@ -85,6 +85,41 @@ impl MapiService {
         } else {
             None
         }
+    }
+
+    /// Verifies and consumes a single-use game ticket `hash` issued by `/phone/gethash/`,
+    /// enforcing `pid`, `qid`, `serverID`/`group_id`, and `uuid` bindings.
+    pub fn consume_issued_game_hash(
+        &self,
+        hash: &str,
+        pid: &str,
+        qid: Option<&str>,
+        server_id: Option<&str>,
+        uuid: Option<&str>,
+    ) -> Option<IssuedGameHash> {
+        let mut guard = self.store.write().ok()?;
+        let now = guard.now_secs();
+        let ticket = guard.issued_hashes.get(hash)?.clone();
+        if now > ticket.expires_at || ticket.pid != pid {
+            return None;
+        }
+        if !ticket.qid.is_empty() && qid != Some(ticket.qid.as_str()) {
+            return None;
+        }
+        let expected_sid_ok = server_id.is_some_and(|sid| {
+            sid == ticket.server_id.as_str() || sid == ticket.group_id.as_str()
+        });
+        if !expected_sid_ok {
+            return None;
+        }
+        if !ticket.uuid.is_empty() {
+            if uuid != Some(ticket.uuid.as_str()) {
+                return None;
+            }
+        } else if uuid.is_some_and(|u| !u.is_empty()) {
+            return None;
+        }
+        guard.issued_hashes.remove(hash)
     }
 
     fn check_mapi_signature(&self, req: &HttpRequest) -> Result<(), HttpResponse> {
@@ -676,8 +711,8 @@ impl MapiService {
         let params = req.merged_params();
 
         // Also support direct Win32 Guest or custom username+password login on `/phone/login`
-        // if caller supplies `username`+`password` or `guest=1` without `userid`.
-        if !params.contains_key("userid") {
+        // if caller supplies `username`+`password` or `guest=1` without `userid` or MAPI `sign`.
+        if !params.contains_key("userid") && !req.query.contains_key("sign") {
             if params.contains_key("username") || params.contains_key("u") {
                 return self.handle_account_auth(req);
             }
@@ -692,14 +727,27 @@ impl MapiService {
             return resp;
         }
 
-        let user_id = params.get("userid").map(|s| s.trim()).unwrap_or("");
-        let session_id = params.get("sessionid").map(|s| s.trim()).unwrap_or("");
-        let uuid = params
+        if self.config.strict_sign && req.method == HttpMethod::Post && !req.body.is_empty() {
+            let mut obj = JsonObject::new();
+            obj.insert("errornu", "1");
+            obj.insert("err_code", 403);
+            obj.insert("errordesc", "invalid signature");
+            return HttpResponse::json(200, &JsonValue::Object(obj));
+        }
+
+        let source_params = if self.config.strict_sign {
+            &req.query
+        } else {
+            &params
+        };
+        let user_id = source_params.get("userid").map(|s| s.trim()).unwrap_or("");
+        let session_id = source_params.get("sessionid").map(|s| s.trim()).unwrap_or("");
+        let uuid = source_params
             .get("uuid")
-            .or_else(|| params.get("bind"))
+            .or_else(|| source_params.get("bind"))
             .map(|s| s.trim())
             .unwrap_or("");
-        let plname = params.get("pl").map(String::as_str).unwrap_or("android");
+        let plname = source_params.get("pl").map(String::as_str).unwrap_or("android");
 
         if user_id.is_empty() || session_id.is_empty() {
             let mut err = JsonObject::new();

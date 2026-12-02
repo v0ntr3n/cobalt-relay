@@ -623,18 +623,36 @@ impl GameplayEngine {
                     let goods_key = dto_to_key_string(req.args.get(1));
                     let idx = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
                     let id = req.args.get(3).and_then(DtoValue::as_u32).unwrap_or(0);
-                    let buy_num = req.args.get(4).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    let out = self
-                        .shop
-                        .buy_ext(player, shop_type, is_tm, &goods_key, idx, id, buy_num, now_ts);
-                    if out.is_ok() {
-                        self.daily_task.record_progress(uid, 4, 1, 1);
+                    let parsed_buy_num = match req.args.get(4) {
+                        None | Some(DtoValue::Null) => Ok(1u32),
+                        Some(val) => match val.as_i64() {
+                            Some(n) if n > 0 && n <= i64::from(u32::MAX) => Ok(n as u32),
+                            _ => Err("invalid_buy_num"),
+                        },
+                    };
+                    match parsed_buy_num {
+                        Err(code) => Err(code),
+                        Ok(buy_num) => {
+                            let player = self.players.get_mut(&uid).unwrap();
+                            let out = self.shop.buy_ext(
+                                player,
+                                shop_type,
+                                is_tm,
+                                &goods_key,
+                                idx,
+                                id,
+                                buy_num,
+                                now_ts,
+                            );
+                            if out.is_ok() {
+                                self.daily_task.record_progress(uid, 4, 1, 1);
+                            }
+                            out.map(|(ret, pushes)| {
+                                client_pushes.extend(pushes);
+                                ret
+                            })
+                        }
                     }
-                    out.map(|(ret, pushes)| {
-                        client_pushes.extend(pushes);
-                        ret
-                    })
                 }
                 rpc::SHOP_REFRESH => {
                     let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);

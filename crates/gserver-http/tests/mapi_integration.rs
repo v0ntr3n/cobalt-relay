@@ -1274,3 +1274,137 @@ fn test_31_http_head_and_options_headers_and_method_not_allowed() {
     );
     assert_eq!(del.status, 405);
 }
+
+#[test]
+fn test_32_post_phone_login_body_smuggling_and_duplicate_sign_rejected() {
+    let mut cfg = ServerConfig::default();
+    cfg.strict_sign = true;
+    cfg.strict_auth_sig = false;
+    cfg.strict_auth_token = false;
+    let (_svc, handle) = start_mapi_server("127.0.0.1:0", cfg).expect("bind server");
+    let addr = handle.local_addr();
+
+    // 1. POST /phone/login with query-only signature + unsigned form body smuggling userid/sessionid MUST be rejected!
+    let query_only = sign_mapi_url(
+        "/phone/login?pl=android&os=win32&gn=vnsg2",
+        1_795_500_900,
+        VNSG2_MAPI_APP_KEY,
+    );
+    let smuggle = http_post(
+        addr,
+        &query_only,
+        "application/x-www-form-urlencoded",
+        b"userid=1243831974477471744&sessionid=SID_smuggled",
+        None,
+    );
+    assert_eq!(
+        smuggle.json().get("err_code").and_then(JsonValue::as_i64),
+        Some(403),
+        "unsigned POST body smuggling userid/sessionid must be rejected under strict_sign"
+    );
+    assert!(
+        smuggle.cookies.is_empty(),
+        "rejected smuggled POST /phone/login must not issue session cookies"
+    );
+
+    // 2. Signed POST /phone/login with extra unsigned body parameter (`uuid=evil`) MUST also be rejected!
+    let signed_query = sign_mapi_url(
+        "/phone/login?userid=1243831974477471744&sessionid=SID_tok1&pl=android&os=win32&gn=vnsg2",
+        1_795_500_901,
+        VNSG2_MAPI_APP_KEY,
+    );
+    let extra_body = http_post(
+        addr,
+        &signed_query,
+        "application/x-www-form-urlencoded",
+        b"uuid=smuggled_uuid",
+        None,
+    );
+    assert_eq!(
+        extra_body.json().get("err_code").and_then(JsonValue::as_i64),
+        Some(403)
+    );
+
+    // 3. Duplicate `sign=` query keys (bad first OR valid first) MUST be rejected!
+    let valid_signed = sign_mapi_url(
+        "/phone/serverlist/?pl=android&os=win32&gn=vnsg2",
+        1_795_500_902,
+        VNSG2_MAPI_APP_KEY,
+    );
+    let dup_valid_first = format!("{}&sign={}", valid_signed, "0".repeat(32));
+    let r_vf = http_get(addr, &dup_valid_first, None);
+    assert_eq!(
+        r_vf.json().get("err_code").and_then(JsonValue::as_i64),
+        Some(403),
+        "duplicate sign= with valid first must be rejected"
+    );
+    let (_, raw_q) = valid_signed.split_once('?').unwrap();
+    let base_without_sign = raw_q.rsplit_once("&sign=").unwrap().0;
+    let valid_sig = raw_q.rsplit_once("&sign=").unwrap().1;
+    let dup_bad_first = format!(
+        "/phone/serverlist/?{}&sign={}&sign={}",
+        base_without_sign,
+        "0".repeat(32),
+        valid_sig
+    );
+    let r_bf = http_get(addr, &dup_bad_first, None);
+    assert_eq!(
+        r_bf.json().get("err_code").and_then(JsonValue::as_i64),
+        Some(403),
+        "duplicate sign= with bad first must be rejected"
+    );
+    assert!(!verify_mapi_query_signature(
+        &format!("{}&sign={}&sign={}", base_without_sign, valid_sig, valid_sig),
+        &[VNSG2_MAPI_APP_KEY.to_string()]
+    ));
+}
+
+#[test]
+fn test_33_consume_issued_game_hash_single_use_and_bindings() {
+    let (svc, handle) =
+        start_mapi_server("127.0.0.1:0", ServerConfig::default()).expect("bind server");
+    let addr = handle.local_addr();
+
+    let login = http_get(
+        addr,
+        "/phone/login?userid=1243831974477471744&sessionid=SID_t33&uuid=dev_t33",
+        None,
+    );
+    let sess = login.cookies.get(COOKIE_PHPSESSID).unwrap().clone();
+    let cookie_hdr = format!("PHPSESSID={sess}");
+    let gh = http_get(
+        addr,
+        "/phone/gethash?pid=636df6782106606d&group_id=2900161&uuid=dev_t33",
+        Some(&cookie_hdr),
+    )
+    .json();
+    let hash = gh.get("hash").and_then(JsonValue::as_str).unwrap();
+    let pid = gh.get("pid").and_then(JsonValue::as_str).unwrap();
+    let qid = gh.get("qid").and_then(JsonValue::as_str).unwrap();
+    let sid = gh.get("serverID").and_then(JsonValue::as_str).unwrap();
+
+    // Non-consuming `/admin/verify_hash` still sees the ticket before login
+    assert!(svc.verify_issued_game_hash(hash, pid).is_some());
+
+    // Tampered qid, serverID, or uuid must fail without consuming the ticket
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, Some("999999999"), Some(sid), Some("dev_t33"))
+        .is_none());
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, Some(qid), Some("game9999999"), Some("dev_t33"))
+        .is_none());
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, Some(qid), Some(sid), Some("tampered_uuid"))
+        .is_none());
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, None, Some(sid), Some("dev_t33"))
+        .is_none());
+
+    // Exact match succeeds ONCE, then replay fails
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, Some(qid), Some(sid), Some("dev_t33"))
+        .is_some());
+    assert!(svc
+        .consume_issued_game_hash(hash, pid, Some(qid), Some(sid), Some("dev_t33"))
+        .is_none());
+}

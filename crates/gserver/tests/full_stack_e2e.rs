@@ -237,12 +237,35 @@ impl SimulatedGameClient {
     }
 }
 
+struct TestTicket {
+    pid: String,
+    qid: String,
+    uuid: String,
+    server_id: String,
+    hash: String,
+    _host: String,
+    port: u16,
+}
+
+impl TestTicket {
+    fn login_map(&self) -> Value {
+        Value::map([
+            ("AMF", Value::Int(3)),
+            ("pid", Value::String(self.pid.clone())),
+            ("qid", Value::String(self.qid.clone())),
+            ("hash", Value::String(self.hash.clone())),
+            ("serverID", Value::String(self.server_id.clone())),
+            ("uuid", Value::String(self.uuid.clone())),
+        ])
+    }
+}
+
 /// Performs the full HTTP SDK guest auth + `/phone/login` + `/phone/gethash` handshake.
 fn http_authenticate_guest(
     http_addr: SocketAddr,
     device_id: &str,
     verify_cookie_102: bool,
-) -> (String, String, String, u16) {
+) -> TestTicket {
     let (_, _, guest_json) = raw_http_get(
         http_addr,
         &format!("/api/login/createUser/guest?deviceID={device_id}&gameID=GCLIENT"),
@@ -295,6 +318,20 @@ fn http_authenticate_guest(
 
     let (_, _, hash_json) = raw_http_get(http_addr, gethash_target, &cookies);
     assert_eq!(hash_json.get("errornu").and_then(JsonValue::as_str), Some("0"));
+    let qid = hash_json
+        .get("qid")
+        .and_then(JsonValue::as_scalar_string)
+        .unwrap();
+    let uuid = hash_json
+        .get("uuid")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    let server_id = hash_json
+        .get("serverID")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
     let hash = hash_json
         .get("hash")
         .and_then(JsonValue::as_str)
@@ -310,7 +347,15 @@ fn http_authenticate_guest(
         .and_then(JsonValue::as_u64)
         .unwrap() as u16;
 
-    (pid, hash, host, port)
+    TestTicket {
+        pid,
+        qid,
+        uuid,
+        server_id,
+        hash,
+        _host: host,
+        port,
+    }
 }
 
 fn assert_catalog_valid(method: &str, args: &[Value], env: &S2cEnvelope) {
@@ -368,9 +413,9 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
     assert_eq!(hot_port, tcp_addr.port(), "serverlist port must match live TCP port");
 
     // 2. Authenticate Client A via HTTP SDK + verify cookie `102` + invalid hash rejection
-    let (pid_a, hash_a, _host_a, port_a) =
-        http_authenticate_guest(http_addr, "win32_dev_alpha", true);
-    assert_eq!(port_a, tcp_addr.port());
+    let ticket_a = http_authenticate_guest(http_addr, "win32_dev_alpha", true);
+    let pid_a = ticket_a.pid.clone();
+    assert_eq!(ticket_a.port, tcp_addr.port());
 
     let mut client_a = SimulatedGameClient::connect(tcp_addr);
 
@@ -379,9 +424,10 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
         "user.login",
         vec![Value::map([
             ("pid", Value::String(pid_a.clone())),
-            ("qid", Value::String(pid_a.clone())),
+            ("qid", Value::String(ticket_a.qid.clone())),
             ("hash", Value::String("forged_bad_hash".into())),
-            ("serverID", Value::String("game2900161".into())),
+            ("serverID", Value::String(ticket_a.server_id.clone())),
+            ("uuid", Value::String(ticket_a.uuid.clone())),
         ])],
         false,
     );
@@ -391,14 +437,8 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
     assert_eq!(BOOTSTRAP_SEQUENCE.len(), 28);
 
     let login_args = vec![
-        Value::map([
-            ("AMF", Value::Int(3)),
-            ("pid", Value::String(pid_a.clone())),
-            ("qid", Value::String(pid_a.clone())),
-            ("hash", Value::String(hash_a.clone())),
-            ("serverID", Value::String("game2900161".into())),
-        ]),
-        Value::String("uuid_alpha".into()),
+        ticket_a.login_map(),
+        Value::String(ticket_a.uuid.clone()),
         Value::String("1.8.68".into()),
     ];
     let env = client_a.call_rpc("user.login", login_args.clone(), true);
@@ -451,18 +491,9 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
     }
 
     // 4. Connect Client B, create character, and verify real-time multiplayer town + chat + GM pushes!
-    let (pid_b, hash_b, _, _) = http_authenticate_guest(http_addr, "win32_dev_bravo", false);
+    let ticket_b = http_authenticate_guest(http_addr, "win32_dev_bravo", false);
     let mut client_b = SimulatedGameClient::connect(tcp_addr);
-    client_b.call_rpc(
-        "user.login",
-        vec![Value::map([
-            ("pid", Value::String(pid_b)),
-            ("qid", Value::String("bravo".into())),
-            ("hash", Value::String(hash_b)),
-            ("serverID", Value::String("game2900161".into())),
-        ])],
-        false,
-    );
+    client_b.call_rpc("user.login", vec![ticket_b.login_map()], false);
     client_b.call_rpc(
         "user.createUser",
         vec![Value::Int(2), Value::String("ĐiêuThuyền".into())],
@@ -657,7 +688,7 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
 
     // 6. Restart a brand-new `RunningServer` over the same `data_dir` and verify 100% state recovery!
     let server2 = RunningServer::start(cfg).expect("restart RunningServer from WAL + snapshots");
-    let (_, hash_a2, _, _) = http_authenticate_guest(server2.http_addr, "win32_dev_alpha", false);
+    let ticket_a2 = http_authenticate_guest(server2.http_addr, "win32_dev_alpha", false);
 
     // Check `/phone/loginrole/` with `pid` includes persisted Lv.55 VIP 12 role summary!
     let (_, _, lr2) = raw_http_get(
@@ -679,16 +710,7 @@ fn full_stack_bootstrap_multiplayer_gm_gameplay_and_restart_recovery() {
     );
 
     let mut client_a2 = SimulatedGameClient::connect(server2.tcp_addr);
-    client_a2.call_rpc(
-        "user.login",
-        vec![Value::map([
-            ("pid", Value::String(pid_a)),
-            ("qid", Value::String("alpha".into())),
-            ("hash", Value::String(hash_a2)),
-            ("serverID", Value::String("game2900161".into())),
-        ])],
-        false,
-    );
+    client_a2.call_rpc("user.login", vec![ticket_a2.login_map()], false);
     let ul2 = client_a2.call_rpc("user.userLogin", vec![Value::Int(uid_a as i32)], false);
     assert_eq!(ul2.ret.as_str(), Some("ok"));
 

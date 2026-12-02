@@ -241,7 +241,30 @@ impl StrictWireClient {
     }
 }
 
-fn strict_auth_guest(http_addr: SocketAddr, device_id: &str) -> (String, String, u16) {
+#[derive(Clone, Debug)]
+struct StrictTicket {
+    pid: String,
+    qid: String,
+    uuid: String,
+    server_id: String,
+    hash: String,
+    port: u16,
+}
+
+impl StrictTicket {
+    fn login_map(&self) -> Value {
+        Value::map([
+            ("AMF", Value::Int(3)),
+            ("pid", Value::String(self.pid.clone())),
+            ("qid", Value::String(self.qid.clone())),
+            ("hash", Value::String(self.hash.clone())),
+            ("serverID", Value::String(self.server_id.clone())),
+            ("uuid", Value::String(self.uuid.clone())),
+        ])
+    }
+}
+
+fn strict_auth_guest(http_addr: SocketAddr, device_id: &str) -> StrictTicket {
     let ts = "1795501000";
     let sig = compute_guest_auth_sig(
         DEFAULT_AUTH_SECRET,
@@ -298,6 +321,20 @@ fn strict_auth_guest(http_addr: SocketAddr, device_id: &str) -> (String, String,
         hash_json.get("errornu").and_then(JsonValue::as_str),
         Some("0")
     );
+    let qid = hash_json
+        .get("qid")
+        .and_then(JsonValue::as_scalar_string)
+        .unwrap();
+    let uuid = hash_json
+        .get("uuid")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    let server_id = hash_json
+        .get("serverID")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
     let hash = hash_json
         .get("hash")
         .and_then(JsonValue::as_str)
@@ -307,14 +344,30 @@ fn strict_auth_guest(http_addr: SocketAddr, device_id: &str) -> (String, String,
         .get("port")
         .and_then(JsonValue::as_u64)
         .unwrap() as u16;
-    (pid, hash, port)
+    StrictTicket {
+        pid,
+        qid,
+        uuid,
+        server_id,
+        hash,
+        port,
+    }
 }
 
 fn strict_auth_account(
     http_addr: SocketAddr,
     username: &str,
     plaintext_pw: &str,
-) -> (String, String, u16) {
+) -> StrictTicket {
+    strict_auth_account_for_group(http_addr, username, plaintext_pw, "2900161")
+}
+
+fn strict_auth_account_for_group(
+    http_addr: SocketAddr,
+    username: &str,
+    plaintext_pw: &str,
+    group_id: &str,
+) -> StrictTicket {
     let ts = "1795501010";
     let pw_md5 = md5_hex(plaintext_pw);
     let sig = compute_account_auth_sig(
@@ -357,7 +410,7 @@ fn strict_auth_account(
     let gethash_target = signed_mapi_target(
         http_addr,
         &format!(
-            "/phone/gethash/?pl=android_vnsg2&gn=vnsg2&pid={pid}&group_id=2900161&uuid=uuid_{username}"
+            "/phone/gethash/?pl=android_vnsg2&gn=vnsg2&pid={pid}&group_id={group_id}&uuid=uuid_{username}"
         ),
         1_795_501_011,
     );
@@ -366,6 +419,20 @@ fn strict_auth_account(
         hash_json.get("errornu").and_then(JsonValue::as_str),
         Some("0")
     );
+    let qid = hash_json
+        .get("qid")
+        .and_then(JsonValue::as_scalar_string)
+        .unwrap();
+    let uuid = hash_json
+        .get("uuid")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    let server_id = hash_json
+        .get("serverID")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
     let hash = hash_json
         .get("hash")
         .and_then(JsonValue::as_str)
@@ -375,7 +442,14 @@ fn strict_auth_account(
         .get("port")
         .and_then(JsonValue::as_u64)
         .unwrap() as u16;
-    (pid, hash, port)
+    StrictTicket {
+        pid,
+        qid,
+        uuid,
+        server_id,
+        hash,
+        port,
+    }
 }
 
 fn assert_catalog_valid(method: &str, args: &[Value], env: &S2cEnvelope) {
@@ -485,8 +559,9 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
     );
 
     // 1e. Authenticate Client A (Guest) & Client B (Account) strictly + verify cookie `102`
-    let (pid_a, hash_a, port_a) = strict_auth_guest(http_addr, "strict_dev_alpha");
-    assert_eq!(port_a, tcp_addr.port());
+    let ticket_a = strict_auth_guest(http_addr, "strict_dev_alpha");
+    let pid_a = ticket_a.pid.clone();
+    assert_eq!(ticket_a.port, tcp_addr.port());
     let gethash_no_cookie = signed_mapi_target(
         http_addr,
         &format!(
@@ -500,7 +575,7 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
         Some("102")
     );
 
-    let (pid_b, hash_b, _) = strict_auth_account(http_addr, "quanvu_strict", "TamQuoc@2026");
+    let ticket_b = strict_auth_account(http_addr, "quanvu_strict", "TamQuoc@2026");
 
     // 1f. Pre-login TCP negative guards
     let mut client_a = StrictWireClient::connect(tcp_addr);
@@ -511,9 +586,10 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
         "user.login",
         vec![Value::map([
             ("pid", Value::String(pid_a.clone())),
-            ("qid", Value::String(pid_a.clone())),
+            ("qid", Value::String(ticket_a.qid.clone())),
             ("hash", Value::String("bad_ticket_000".into())),
-            ("serverID", Value::String("game2900161".into())),
+            ("serverID", Value::String(ticket_a.server_id.clone())),
+            ("uuid", Value::String(ticket_a.uuid.clone())),
         ])],
         false,
     );
@@ -527,14 +603,8 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
     // DOMAIN 2: 28-Step MainTown Bootstrap + Strict Unknown RPC Rejection
     // =========================================================================
     let login_args = vec![
-        Value::map([
-            ("AMF", Value::Int(3)),
-            ("pid", Value::String(pid_a.clone())),
-            ("qid", Value::String(pid_a.clone())),
-            ("hash", Value::String(hash_a)),
-            ("serverID", Value::String("game2900161".into())),
-        ]),
-        Value::String("uuid_strict_alpha".into()),
+        ticket_a.login_map(),
+        Value::String(ticket_a.uuid.clone()),
         Value::String("1.0.1194".into()),
     ];
     let env_login = client_a.call_rpc("user.login", login_args.clone(), true);
@@ -585,16 +655,7 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
 
     // Bring Client B online on the same server (`QuanVũVIP`)
     let mut client_b = StrictWireClient::connect(tcp_addr);
-    client_b.call_rpc(
-        "user.login",
-        vec![Value::map([
-            ("pid", Value::String(pid_b)),
-            ("qid", Value::String("quanvu".into())),
-            ("hash", Value::String(hash_b)),
-            ("serverID", Value::String("game2900161".into())),
-        ])],
-        false,
-    );
+    client_b.call_rpc("user.login", vec![ticket_b.login_map()], false);
     // Negative: duplicate character name on creation
     let dup_create = client_b.call_rpc(
         "user.createUser",
@@ -1672,20 +1733,11 @@ fn strict_all_12_domains_gameplay_security_and_wal_recovery() {
 
     // Cold-restart `RunningServer` over the exact same `data_dir` under `--strict-all`
     let server2 = RunningServer::start(cfg).expect("cold restart strict RunningServer");
-    let (_, hash_a2, _) = strict_auth_guest(server2.http_addr, "strict_dev_alpha");
+    let ticket_a2 = strict_auth_guest(server2.http_addr, "strict_dev_alpha");
     let mut client_a2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client_a2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid_a)),
-                    ("qid", Value::String("alpha".into())),
-                    ("hash", Value::String(hash_a2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false
-            )
+            .call_rpc("user.login", vec![ticket_a2.login_map()], false)
             .err,
         "ok"
     );
@@ -1772,19 +1824,10 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
                            uname: &str,
                            existing_uid: Option<u64>|
      -> (StrictWireClient, String, u64) {
-        let (pid, hash, _) = strict_auth_guest(http, dev);
+        let ticket = strict_auth_guest(http, dev);
+        let pid = ticket.pid.clone();
         let mut cli = StrictWireClient::connect(tcp);
-        let login_env = cli.call_rpc(
-            "user.login",
-            vec![Value::map([
-                ("AMF", Value::Int(3)),
-                ("pid", Value::String(pid.clone())),
-                ("qid", Value::String(pid.clone())),
-                ("hash", Value::String(hash)),
-                ("serverID", Value::String("game2900161".into())),
-            ])],
-            true,
-        );
+        let login_env = cli.call_rpc("user.login", vec![ticket.login_map()], true);
         assert_eq!(login_env.err, "ok");
         let uid = if let Some(u) = existing_uid {
             u
@@ -2293,19 +2336,14 @@ fn wave2_login_and_enter(
     uname: &str,
     existing_uid: Option<u64>,
 ) -> (StrictWireClient, u64, String) {
-    let (pid, hash, _) = strict_auth_guest(http_addr, device_id);
+    let ticket = strict_auth_guest(http_addr, device_id);
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(tcp_addr);
     let env_login = client.call_rpc(
         "user.login",
         vec![
-            Value::map([
-                ("AMF", Value::Int(3)),
-                ("pid", Value::String(pid.clone())),
-                ("qid", Value::String(pid.clone())),
-                ("hash", Value::String(hash)),
-                ("serverID", Value::String("game2900161".into())),
-            ]),
-            Value::String(format!("uuid_{device_id}")),
+            ticket.login_map(),
+            Value::String(ticket.uuid.clone()),
             Value::String("1.0.1194".into()),
         ],
         false,
@@ -5427,21 +5465,13 @@ fn issue_10_and_issue_3_login_init_rpcs_db_ids_and_authentic_skills_e2e() {
     let tmp = TempDirGuard::new("issue10_3");
     let cfg = DaemonConfig::strict_all(tmp.path.clone());
     let server = RunningServer::start(cfg).expect("start strict RunningServer");
-    let (pid, hash, _) = strict_auth_account(server.http_addr, "issue10_acc", "TamQuoc@2026");
+    let ticket = strict_auth_account(server.http_addr, "issue10_acc", "TamQuoc@2026");
+    let _pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(server.tcp_addr);
 
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid)),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -5710,20 +5740,12 @@ fn m3_core_gameplay_hardening_all_rpcs_dual_socket_and_wal_restart_e2e() {
     let server = RunningServer::start(cfg.clone()).expect("start strict RunningServer");
     let (http_addr, tcp_addr) = (server.http_addr, server.tcp_addr);
 
-    let (pid, hash, _) = strict_auth_guest(http_addr, "m3_player_alpha");
+    let ticket = strict_auth_guest(http_addr, "m3_player_alpha");
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(tcp_addr);
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String("m3_alpha".into())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -6084,20 +6106,11 @@ fn m3_core_gameplay_hardening_all_rpcs_dual_socket_and_wal_restart_e2e() {
 
     // Cold WAL Restart: Verify Arena, Mail, Reward, Shop, DailyTask all survived!
     let server2 = RunningServer::start(cfg).expect("cold restart server");
-    let (_, hash2, _) = strict_auth_guest(server2.http_addr, "m3_player_alpha");
+    let ticket2 = strict_auth_guest(server2.http_addr, "m3_player_alpha");
     let mut client2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid)),
-                    ("qid", Value::String("m3_alpha".into())),
-                    ("hash", Value::String(hash2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false
-            )
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
             .err,
         "ok"
     );
@@ -6164,21 +6177,13 @@ fn m3_iter2_timers_babel_recover_reward_and_lv1_to_lv90_essential_rpcs_strict_al
     let tmp = TempDirGuard::new("m3_iter2_strict_all");
     let cfg = DaemonConfig::strict_all(tmp.path.clone());
     let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
-    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter2_acc", "TamQuoc@2026");
+    let ticket = strict_auth_account(server.http_addr, "m3_iter2_acc", "TamQuoc@2026");
+    let _pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(server.tcp_addr);
 
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid.clone())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -6439,20 +6444,11 @@ fn m3_iter2_timers_babel_recover_reward_and_lv1_to_lv90_essential_rpcs_strict_al
 
     // 5. Cold WAL restart: recoverReward claimed state & shop free_num must persist!
     let server2 = RunningServer::start(cfg).expect("cold restart server");
-    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter2_acc", "TamQuoc@2026");
+    let ticket2 = strict_auth_account(server2.http_addr, "m3_iter2_acc", "TamQuoc@2026");
     let mut client2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid)),
-                    ("qid", Value::String("m3_iter2_acc".into())),
-                    ("hash", Value::String(hash2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
             .err,
         "ok"
     );
@@ -6485,21 +6481,13 @@ fn m3_iter3_time_machine_and_dota_strict_all() {
     let tmp = TempDirGuard::new("m3_iter3_tm_strict_all");
     let cfg = DaemonConfig::strict_all(tmp.path.clone());
     let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
-    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter3_acc", "TamQuoc@2026");
+    let ticket = strict_auth_account(server.http_addr, "m3_iter3_acc", "TamQuoc@2026");
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(server.tcp_addr);
 
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid.clone())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -6929,20 +6917,11 @@ fn m3_iter3_time_machine_and_dota_strict_all() {
 
     // 7. Cold WAL restart parity for M3 Iter3 engines
     let server2 = RunningServer::start(cfg).expect("cold restart iter3 server");
-    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter3_acc", "TamQuoc@2026");
+    let ticket2 = strict_auth_account(server2.http_addr, "m3_iter3_acc", "TamQuoc@2026");
     let mut client2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid)),
-                    ("qid", Value::String("m3_iter3_acc".into())),
-                    ("hash", Value::String(hash2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
             .err,
         "ok"
     );
@@ -6999,21 +6978,13 @@ fn strict_m3_iter4_tm_and_main_fixes_e2e() {
     let tmp = TempDirGuard::new("m3_iter4_fixes_strict_all");
     let cfg = DaemonConfig::strict_all(tmp.path.clone());
     let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
-    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter4_acc", "TamQuoc@2026");
+    let ticket = strict_auth_account(server.http_addr, "m3_iter4_acc", "TamQuoc@2026");
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(server.tcp_addr);
 
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid.clone())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -7401,20 +7372,11 @@ fn strict_m3_iter4_tm_and_main_fixes_e2e() {
 
     // 6. Cold WAL restart verifies transferSex & SuperMap state persistence
     let server2 = RunningServer::start(cfg).expect("cold restart iter4 server");
-    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter4_acc", "TamQuoc@2026");
+    let ticket2 = strict_auth_account(server2.http_addr, "m3_iter4_acc", "TamQuoc@2026");
     let mut client2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid)),
-                    ("hash", Value::String(hash2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
             .err,
         "ok"
     );
@@ -7455,20 +7417,12 @@ fn e2e_m3_iter5_cross_guild_and_copy_isolation() {
     let cfg = DaemonConfig::strict_all(tmp.path.clone());
     let server = RunningServer::start(cfg.clone()).expect("start iter5 server");
 
-    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter5_acc", "TamQuoc@2026");
+    let ticket = strict_auth_account(server.http_addr, "m3_iter5_acc", "TamQuoc@2026");
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(server.tcp_addr);
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid.clone())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -7790,20 +7744,11 @@ fn e2e_m3_iter5_cross_guild_and_copy_isolation() {
 
     // 3. Cold WAL restart verifies both isolated TM copy progress and CrossGuild state
     let server2 = RunningServer::start(cfg).expect("cold restart iter5 server");
-    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter5_acc", "TamQuoc@2026");
+    let ticket2 = strict_auth_account(server2.http_addr, "m3_iter5_acc", "TamQuoc@2026");
     let mut client2 = StrictWireClient::connect(server2.tcp_addr);
     assert_eq!(
         client2
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid)),
-                    ("hash", Value::String(hash2)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
             .err,
         "ok"
     );
@@ -7891,20 +7836,13 @@ fn strict_login_or_create_on_server(
     server_id_str: &str,
     char_name: &str,
 ) -> (StrictWireClient, u64, String) {
-    let (pid, hash, _) = strict_auth_account(http_addr, acct_name, "TamQuoc@2026");
+    let group_id = server_id_str.strip_prefix("game").unwrap_or(server_id_str);
+    let ticket = strict_auth_account_for_group(http_addr, acct_name, "TamQuoc@2026", group_id);
+    let pid = ticket.pid.clone();
     let mut client = StrictWireClient::connect(tcp_addr);
     assert_eq!(
         client
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid.clone())),
-                    ("qid", Value::String(pid.clone())),
-                    ("hash", Value::String(hash)),
-                    ("serverID", Value::String(server_id_str.into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket.login_map()], false)
             .err,
         "ok"
     );
@@ -8460,20 +8398,10 @@ fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
     );
 
     // 2. Socket B: Mixed TM reconnect handshake (`user.login` -> `tmUser.getUserBeforLogin` -> `tmUser.userLogin`)
-    let (pid_b, hash_b, _) =
-        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
-    assert_eq!(pid_b, pid);
+    let ticket_b = strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    assert_eq!(ticket_b.pid, pid);
     let mut client_b = StrictWireClient::connect(server.tcp_addr);
-    let login_b = client_b.call_rpc(
-        "user.login",
-        vec![Value::map([
-            ("pid", Value::String(pid_b.clone())),
-            ("qid", Value::String(pid_b.clone())),
-            ("hash", Value::String(hash_b)),
-            ("serverID", Value::String("game2900161".into())),
-        ])],
-        false,
-    );
+    let login_b = client_b.call_rpc("user.login", vec![ticket_b.login_map()], false);
     assert_eq!(login_b.err, "ok");
     assert_eq!(login_b.ret.as_str(), Some("ok"));
 
@@ -8563,19 +8491,9 @@ fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
 
     // 3. Socket C: Pure TM reconnect handshake (`tmUser.login` -> `tmUser.getUserBeforLogin` -> `tmUser.userLogin` -> `tmUser.getUser`)
     //    plus `user.ping` & `tmUser.ping` liveness on authenticated TM socket
-    let (pid_c, hash_c, _) =
-        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    let ticket_c = strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
     let mut client_c = StrictWireClient::connect(server.tcp_addr);
-    let login_c = client_c.call_rpc(
-        "tmUser.login",
-        vec![Value::map([
-            ("pid", Value::String(pid_c.clone())),
-            ("qid", Value::String(pid_c)),
-            ("hash", Value::String(hash_c)),
-            ("serverID", Value::String("game2900161".into())),
-        ])],
-        false,
-    );
+    let login_c = client_c.call_rpc("tmUser.login", vec![ticket_c.login_map()], false);
     assert_eq!(login_c.err, "ok");
     assert_eq!(login_c.ret.as_str(), Some("ok"));
 
@@ -8616,21 +8534,11 @@ fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
 
     // 4. Socket D: Main handshake (`user.login` -> `user.getUserBeforLogin` -> `user.userLogin`)
     //    immediately followed by `tmUser.enter` (idempotent TM entry on reconnect socket)
-    let (pid_d, hash_d, _) =
-        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    let ticket_d = strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
     let mut client_d = StrictWireClient::connect(server.tcp_addr);
     assert_eq!(
         client_d
-            .call_rpc(
-                "user.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid_d.clone())),
-                    ("qid", Value::String(pid_d)),
-                    ("hash", Value::String(hash_d)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("user.login", vec![ticket_d.login_map()], false)
             .err,
         "ok"
     );
@@ -8684,21 +8592,11 @@ fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
     drop(client_d);
 
     // 5. Socket E: Pure TM Stage A creation & telemetry (`tmUser.getRandomName`, `tmUser.createUser`, `tmUser.stat`, `tmUser.guideEvent`)
-    let (pid_e, hash_e, _) =
-        strict_auth_account(server.http_addr, "iter9_tm_new_char", "TamQuoc@2026");
+    let ticket_e = strict_auth_account(server.http_addr, "iter9_tm_new_char", "TamQuoc@2026");
     let mut client_e = StrictWireClient::connect(server.tcp_addr);
     assert_eq!(
         client_e
-            .call_rpc(
-                "tmUser.login",
-                vec![Value::map([
-                    ("pid", Value::String(pid_e.clone())),
-                    ("qid", Value::String(pid_e)),
-                    ("hash", Value::String(hash_e)),
-                    ("serverID", Value::String("game2900161".into())),
-                ])],
-                false,
-            )
+            .call_rpc("tmUser.login", vec![ticket_e.login_map()], false)
             .err,
         "ok"
     );
@@ -8750,5 +8648,266 @@ fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
     assert_eq!(gu_e.ret.get_field("uid").and_then(Value::as_i64), Some(uid_e));
     drop(client_e);
 
+    server.shutdown();
+}
+
+#[test]
+fn strict_all_security_hardening_all_5_challenger_fixes() {
+    let dir = TempDirGuard::new("challenger_5_fixes");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    // Create legitimate victim player (uid ~50001)
+    let (mut victim, victim_uid, victim_pid) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "sec_victim_user",
+        "game2900161",
+        "VictimHero",
+    );
+
+    // -------------------------------------------------------------------------
+    // Fix 1: Pre-auth TCP session hijack (`imperialcity.login` & `crossGuildWar.login`)
+    // -------------------------------------------------------------------------
+    {
+        // Even while victim is online, a rogue socket without a gateway grant CANNOT hijack by uid OR pid!
+        let mut rogue = StrictWireClient::connect(server.tcp_addr);
+        let hijack_ic_uid = rogue.call_rpc(
+            "imperialcity.login",
+            vec![Value::String("game2900161".into()), Value::Int(victim_uid as i32)],
+            false,
+        );
+        assert_eq!(hijack_ic_uid.err, "not_authenticated");
+        assert_eq!(rogue.call_rpc("user.getUser", vec![], false).err, "user_not_logged_in");
+
+        let hijack_ic_pid = rogue.call_rpc(
+            "imperialcity.login",
+            vec![Value::String("game2900161".into()), Value::String(victim_pid.clone())],
+            false,
+        );
+        assert_eq!(hijack_ic_pid.err, "not_authenticated");
+        assert_eq!(rogue.call_rpc("user.getUser", vec![], false).err, "user_not_logged_in");
+
+        let hijack_cgw = rogue.call_rpc(
+            "crossGuildWar.login",
+            vec![Value::String("game2900161".into()), Value::Int(victim_uid as i32)],
+            false,
+        );
+        assert_eq!(hijack_cgw.err, "not_authenticated");
+        assert_eq!(rogue.call_rpc("user.getUser", vec![], false).err, "user_not_logged_in");
+    }
+
+    // Legitimate secondary socket flow (getImperialCityHost -> secondary imperialcity.login) works,
+    // is single-use, and forbids non-secondary account RPCs like user.getUser!
+    let host_ic = victim.call_rpc("imperialcity.getImperialCityHost", vec![], false);
+    assert_eq!(host_ic.err, "ok");
+    let mut rc_sock = StrictWireClient::connect(server.tcp_addr);
+    let rc_login = rc_sock.call_rpc(
+        "imperialcity.login",
+        vec![Value::String("game2900161".into()), Value::String(victim_pid.clone())],
+        false,
+    );
+    assert_eq!(rc_login.err, "ok");
+    assert_eq!(rc_sock.call_rpc("imperialcity.enter", vec![Value::Int(100), Value::Int(100)], false).err, "ok");
+    assert_eq!(rc_sock.call_rpc("user.getUser", vec![], false).err, "secondary_channel_forbidden");
+    // Single-use grant: second rogue socket trying to reuse without another getImperialCityHost fails!
+    let mut rogue2 = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        rogue2
+            .call_rpc(
+                "imperialcity.login",
+                vec![Value::String("game2900161".into()), Value::String(victim_pid.clone())],
+                false,
+            )
+            .err,
+        "not_authenticated"
+    );
+    drop(rc_sock);
+
+    // -------------------------------------------------------------------------
+    // Fix 2: Ticket single-use replay & qid/serverID/uuid binding
+    // -------------------------------------------------------------------------
+    let t2 = strict_auth_account(server.http_addr, "sec_ticket_user", "TamQuoc@2026");
+    let mut tamper_sock = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        tamper_sock
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("AMF", Value::Int(3)),
+                    ("pid", Value::String(t2.pid.clone())),
+                    ("qid", Value::String("999999999".into())),
+                    ("hash", Value::String(t2.hash.clone())),
+                    ("serverID", Value::String(t2.server_id.clone())),
+                    ("uuid", Value::String(t2.uuid.clone())),
+                ])],
+                false,
+            )
+            .err,
+        "invalid_login_hash"
+    );
+    assert_eq!(
+        tamper_sock
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("AMF", Value::Int(3)),
+                    ("pid", Value::String(t2.pid.clone())),
+                    ("qid", Value::String(t2.qid.clone())),
+                    ("hash", Value::String(t2.hash.clone())),
+                    ("serverID", Value::String(t2.server_id.clone())),
+                    ("uuid", Value::String("tampered_uuid".into())),
+                ])],
+                false,
+            )
+            .err,
+        "invalid_login_hash"
+    );
+    assert_eq!(
+        tamper_sock
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("AMF", Value::Int(3)),
+                    ("pid", Value::String(t2.pid.clone())),
+                    ("qid", Value::String(t2.qid.clone())),
+                    ("hash", Value::String(t2.hash.clone())),
+                    ("serverID", Value::String("game2900162".into())),
+                    ("uuid", Value::String(t2.uuid.clone())),
+                ])],
+                false,
+            )
+            .err,
+        "invalid_login_hash"
+    );
+    // Exact valid ticket succeeds once
+    assert_eq!(
+        tamper_sock.call_rpc("user.login", vec![t2.login_map()], false).err,
+        "ok"
+    );
+    // Replay on a second socket MUST fail!
+    let mut replay_sock = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        replay_sock.call_rpc("user.login", vec![t2.login_map()], false).err,
+        "invalid_login_hash"
+    );
+    // ReconnectProxy flow: re-fetching a fresh `/phone/gethash` ticket succeeds!
+    let t2_fresh = strict_auth_account(server.http_addr, "sec_ticket_user", "TamQuoc@2026");
+    assert_ne!(t2_fresh.hash, t2.hash);
+    assert_eq!(
+        replay_sock.call_rpc("user.login", vec![t2_fresh.login_map()], false).err,
+        "ok"
+    );
+
+    // -------------------------------------------------------------------------
+    // Fix 3: TCP `req.token` enforced on authenticated RPCs
+    // -------------------------------------------------------------------------
+    let saved_victim_tok = victim.token.clone();
+    victim.token = "forged_token_999".to_string();
+    assert_eq!(
+        victim.call_rpc("user.getUser", vec![], false).err,
+        "invalid_session_token"
+    );
+    victim.token = "0".to_string();
+    assert_eq!(
+        victim.call_rpc("shop.getInfo", vec![Value::Int(1)], false).err,
+        "invalid_session_token"
+    );
+    // Stage A post-user.login RPCs also enforce token
+    let saved_tamper_tok = tamper_sock.token.clone();
+    tamper_sock.token = "forged_stage_a_tok".to_string();
+    assert_eq!(
+        tamper_sock.call_rpc("user.getUserBeforLogin", vec![], false).err,
+        "invalid_session_token"
+    );
+    tamper_sock.token = saved_tamper_tok;
+    assert_eq!(
+        tamper_sock.call_rpc("user.getUserBeforLogin", vec![], false).err,
+        "ok"
+    );
+    victim.token = saved_victim_tok;
+
+    // -------------------------------------------------------------------------
+    // Fix 5: Negative / zero quantity rejection in `bag.sellItems`, `hero.heroLevelUp`, `shop.buy`
+    // -------------------------------------------------------------------------
+    let bag_before = victim.call_rpc("bag.bagInfo", vec![], false).ret;
+    let (gid_16012, _) = find_bag_entry_by_tid(&bag_before, "item", 16_012).unwrap();
+    let user_before = victim.call_rpc("user.getUser", vec![], false).ret;
+    let copper_before = user_before.get_field("silver_num").and_then(Value::as_i64).unwrap();
+    let gold_before = user_before.get_field("gold_num").and_then(Value::as_i64).unwrap();
+
+    for bad_qty in [-5i32, 0] {
+        let neg_sell = victim.call_rpc(
+            "bag.sellItems",
+            vec![Value::dense_array(vec![Value::dense_array(vec![
+                Value::Int(gid_16012),
+                Value::Int(0),
+                Value::Int(bad_qty),
+            ])])],
+            false,
+        );
+        assert_eq!(neg_sell.err, "invalid_sell_quantity");
+    }
+    let bag_after = victim.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert!(
+        find_bag_entry_by_tid(&bag_after, "item", 16_012).is_some(),
+        "item stack must NOT be deleted when negative/zero quantity is rejected"
+    );
+
+    let heroes_before = victim.call_rpc("hero.getAllHeroes", vec![], false).ret;
+    let lv_before = heroes_before
+        .get_field("10000002")
+        .and_then(|h| h.get_field("level"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    for bad_lv in [-5i32, 0] {
+        let neg_lv = victim.call_rpc(
+            "hero.heroLevelUp",
+            vec![Value::Int(10_000_002), Value::Int(bad_lv)],
+            false,
+        );
+        assert_eq!(neg_lv.err, "invalid_level_count");
+    }
+    let heroes_after = victim.call_rpc("hero.getAllHeroes", vec![], false).ret;
+    let lv_after = heroes_after
+        .get_field("10000002")
+        .and_then(|h| h.get_field("level"))
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(lv_after, lv_before, "hero level must remain unchanged");
+
+    let shop_info = victim.call_rpc("shop.getInfo", vec![Value::Int(1)], false).ret;
+    let gk = shop_info
+        .get_field("goods_key")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    for bad_buy in [-5i32, 0] {
+        let neg_shop = victim.call_rpc(
+            "shop.buy",
+            vec![
+                Value::Int(1),
+                Value::String(gk.clone()),
+                Value::Int(1),
+                Value::Int(101),
+                Value::Int(bad_buy),
+            ],
+            false,
+        );
+        assert_eq!(neg_shop.err, "invalid_buy_num");
+    }
+    let user_after = victim.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(
+        user_after.get_field("silver_num").and_then(Value::as_i64),
+        Some(copper_before)
+    );
+    assert_eq!(
+        user_after.get_field("gold_num").and_then(Value::as_i64),
+        Some(gold_before)
+    );
+
+    drop(victim);
+    drop(tamper_sock);
+    drop(replay_sock);
     server.shutdown();
 }

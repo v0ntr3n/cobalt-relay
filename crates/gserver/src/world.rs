@@ -44,6 +44,16 @@ pub struct ConnectionSession {
     pub session_token: String,
     pub is_tm: bool,
     pub is_royal_city: bool,
+    pub is_secondary_channel: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SecondaryGatewayGrant {
+    uid: u64,
+    pid: String,
+    is_super_map: bool,
+    token: String,
+    expires_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +83,7 @@ struct WorldInner {
     token_seq: u64,
     evaluates: BTreeMap<u32, Vec<HeroEvalEntry>>,
     eval_seq: u32,
+    secondary_grants: Vec<SecondaryGatewayGrant>,
 }
 
 /// Shared dual-protocol server state bridged across the HTTP MAPI listener and TCP Game Server.
@@ -154,6 +165,7 @@ impl ServerWorld {
                 token_seq: 1000,
                 evaluates: BTreeMap::new(),
                 eval_seq: 0,
+                secondary_grants: Vec::new(),
             }),
         }))
     }
@@ -348,40 +360,58 @@ impl ServerWorld {
         match norm_world_method.as_str() {
             "user.login" => {
                 let login_tbl = req.args.first();
-                let pid = login_tbl
+                let pid_opt = login_tbl
                     .and_then(|v| v.get_field("pid"))
                     .and_then(|v| {
                         v.as_str()
                             .map(ToOwned::to_owned)
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_else(|| "win32_guest_0001".to_string());
-                let qid = login_tbl
+                    });
+                let pid = match pid_opt {
+                    Some(p) if !p.is_empty() => p,
+                    _ if !self.config.verify_tickets => "win32_guest_0001".to_string(),
+                    _ => return Self::err_reply(req, "invalid_login_hash", now_i64),
+                };
+                let qid_opt = login_tbl
                     .and_then(|v| v.get_field("qid"))
                     .and_then(|v| {
                         v.as_str()
                             .map(ToOwned::to_owned)
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_else(|| pid.clone());
+                    });
                 let hash = login_tbl
                     .and_then(|v| v.get_field("hash"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let raw_server_id = login_tbl
+                let server_id_opt = login_tbl
                     .and_then(|v| v.get_field("serverID"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("game2900161");
+                    .and_then(Value::as_str);
+                let uuid_opt = match login_tbl.and_then(|v| v.get_field("uuid")) {
+                    Some(v) => v.as_str(),
+                    None => req.args.get(1).and_then(Value::as_str),
+                };
+
+                if self.config.verify_tickets
+                    && self
+                        .mapi
+                        .consume_issued_game_hash(
+                            hash,
+                            &pid,
+                            qid_opt.as_deref(),
+                            server_id_opt,
+                            uuid_opt,
+                        )
+                        .is_none()
+                {
+                    return Self::err_reply(req, "invalid_login_hash", now_i64);
+                }
+
+                let qid = qid_opt.unwrap_or_else(|| pid.clone());
+                let raw_server_id = server_id_opt.unwrap_or("game2900161");
                 let group_id = raw_server_id
                     .strip_prefix("game")
                     .unwrap_or(raw_server_id)
                     .to_string();
-
-                if self.config.verify_tickets
-                    && self.mapi.verify_issued_game_hash(hash, &pid).is_none()
-                {
-                    return Self::err_reply(req, "invalid_login_hash", now_i64);
-                }
 
                 // Ensure account exists in persistent store
                 if guard.store.get_account(&pid).is_none() {
@@ -405,6 +435,7 @@ impl ServerWorld {
                     group_id
                 };
                 session.session_token = tok.clone();
+                session.is_secondary_channel = false;
                 if req_is_tm {
                     session.is_tm = true;
                 }
@@ -422,6 +453,12 @@ impl ServerWorld {
                 let Some(ref pid) = session.authenticated_pid else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if self.config.strict_session
+                    && !session.session_token.is_empty()
+                    && req.token != session.session_token
+                {
+                    return Self::err_reply(req, "invalid_session_token", now_i64);
+                }
                 if req_is_tm {
                     session.is_tm = true;
                 }
@@ -433,6 +470,12 @@ impl ServerWorld {
             }
 
             "user.getRandomName" => {
+                if self.config.strict_session
+                    && !session.session_token.is_empty()
+                    && req.token != session.session_token
+                {
+                    return Self::err_reply(req, "invalid_session_token", now_i64);
+                }
                 if req_is_tm {
                     session.is_tm = true;
                 }
@@ -451,6 +494,12 @@ impl ServerWorld {
                 let Some(pid) = session.authenticated_pid.clone() else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if self.config.strict_session
+                    && !session.session_token.is_empty()
+                    && req.token != session.session_token
+                {
+                    return Self::err_reply(req, "invalid_session_token", now_i64);
+                }
                 let utid = req.args.first().and_then(Value::as_i64).unwrap_or(1) as u32;
                 if protagonist_by_utid(utid).is_none() {
                     return Self::err_reply(req, "invalid_utid", now_i64);
@@ -544,6 +593,12 @@ impl ServerWorld {
                 let Some(pid) = session.authenticated_pid.clone() else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if self.config.strict_session
+                    && !session.session_token.is_empty()
+                    && req.token != session.session_token
+                {
+                    return Self::err_reply(req, "invalid_session_token", now_i64);
+                }
                 let requested_uid = req.args.first().and_then(Value::as_i64).unwrap_or(0) as u64;
                 let resolved_uid = if requested_uid > 0 {
                     requested_uid
@@ -625,31 +680,61 @@ impl ServerWorld {
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     })
                     .unwrap_or_default();
-                let uid_arg = req.args.get(1).and_then(Value::as_i64).unwrap_or(0) as u64;
+                let explicit_uid_arg = req.args.get(2).and_then(Value::as_i64).map(|n| n as u64);
 
                 let matched = if let Some(cur_uid) = session.logged_in_uid {
-                    guard.store.get_player(cur_uid).cloned()
-                } else {
-                    let direct = if !pid_arg.is_empty() {
-                        guard
-                            .store
-                            .get_player_for_account(&pid_arg, group_id)
-                            .cloned()
-                            .or_else(|| {
-                                Self::collect_all_persisted_profiles(&guard.store)
-                                    .into_iter()
-                                    .find(|p| p.pid == pid_arg)
-                            })
-                    } else {
-                        None
-                    };
-                    direct.or_else(|| {
-                        if uid_arg > 0 {
-                            guard.store.get_player(uid_arg).cloned()
-                        } else {
-                            None
-                        }
+                    if self.config.strict_session
+                        && !session.session_token.is_empty()
+                        && req.token != session.session_token
+                    {
+                        return Self::err_reply(req, "invalid_session_token", now_i64);
+                    }
+                    guard.store.get_player(cur_uid).cloned().filter(|p| {
+                        pid_arg.is_empty() || p.pid == pid_arg
                     })
+                } else {
+                    if pid_arg.is_empty() {
+                        return Self::err_reply(req, "not_authenticated", now_i64);
+                    }
+                    let prof_opt = guard
+                        .store
+                        .get_player_for_account(&pid_arg, group_id)
+                        .cloned()
+                        .or_else(|| {
+                            Self::collect_all_persisted_profiles(&guard.store)
+                                .into_iter()
+                                .find(|p| p.pid == pid_arg)
+                        });
+                    let Some(prof) = prof_opt else {
+                        return Self::err_reply(req, "not_authenticated", now_i64);
+                    };
+                    if let Some(uid_check) = explicit_uid_arg {
+                        if uid_check != prof.uid {
+                            return Self::err_reply(req, "not_authenticated", now_i64);
+                        }
+                    }
+
+                    guard.secondary_grants.retain(|g| now_ts <= g.expires_at);
+                    let has_active_primary = guard
+                        .peers
+                        .get(&prof.uid)
+                        .is_some_and(|streams| !streams.is_empty());
+                    if !has_active_primary {
+                        return Self::err_reply(req, "not_authenticated", now_i64);
+                    }
+                    let grant_idx = guard.secondary_grants.iter().position(|g| {
+                        g.uid == prof.uid
+                            && g.pid == prof.pid
+                            && g.is_super_map == is_super_map
+                            && (req.token.is_empty()
+                                || req.token == "0"
+                                || req.token == g.token)
+                    });
+                    let Some(idx) = grant_idx else {
+                        return Self::err_reply(req, "not_authenticated", now_i64);
+                    };
+                    guard.secondary_grants.swap_remove(idx);
+                    Some(prof)
                 };
 
                 let Some(prof) = matched else {
@@ -694,6 +779,7 @@ impl ServerWorld {
                     session.authenticated_pid = Some(prof.pid.clone());
                     session.group_id = prof.group_id.clone();
                     session.logged_in_uid = Some(resolved_uid);
+                    session.is_secondary_channel = true;
                     if !is_super_map {
                         session.is_royal_city = true;
                     }
@@ -736,6 +822,12 @@ impl ServerWorld {
         let Some(uid) = session.logged_in_uid else {
             return Self::err_reply(req, "user_not_logged_in", now_i64);
         };
+        if self.config.strict_session && req.token != session.session_token {
+            return Self::err_reply(req, "invalid_session_token", now_i64);
+        }
+        if session.is_secondary_channel && !is_allowed_secondary_rpc(&norm_world_method) {
+            return Self::err_reply(req, "secondary_channel_forbidden", now_i64);
+        }
 
         if req_is_tm || req.method.starts_with("timeMachine") {
             session.is_tm = true;
@@ -2411,7 +2503,25 @@ impl ServerWorld {
                 Self::ok_reply(req, session, Value::empty_array(), now_i64)
             }
 
-            "crossGuildWar.getHostInfo" => {
+            "imperialcity.getImperialCityHost"
+            | "imperialcity.getEnterInfo"
+            | "crossGuildWar.getHostInfo" => {
+                let is_super_map = norm_world_method == "crossGuildWar.getHostInfo";
+                let pid_for_grant = session
+                    .authenticated_pid
+                    .clone()
+                    .or_else(|| guard.store.get_player(uid).map(|p| p.pid.clone()))
+                    .unwrap_or_default();
+                guard.secondary_grants.retain(|g| now_ts <= g.expires_at);
+                if !pid_for_grant.is_empty() {
+                    guard.secondary_grants.push(SecondaryGatewayGrant {
+                        uid,
+                        pid: pid_for_grant,
+                        is_super_map,
+                        token: session.session_token.clone(),
+                        expires_at: now_ts.saturating_add(60),
+                    });
+                }
                 let host = if self.config.public_host.is_empty() {
                     "127.0.0.1"
                 } else {
@@ -2653,6 +2763,17 @@ fn assemble_ordered_caller_envelopes(
     out.push(main_env);
     out.extend(post_pushes);
     out
+}
+
+fn is_allowed_secondary_rpc(norm_method: &str) -> bool {
+    norm_method.starts_with("imperialcity.")
+        || norm_method.starts_with("town.")
+        || norm_method.starts_with("barrage.")
+        || norm_method.starts_with("crossGuildWar.")
+        || norm_method.starts_with("guildWar.")
+        || norm_method.starts_with("royalcity.")
+        || norm_method.starts_with("formation.getOther")
+        || norm_method.starts_with("chat.")
 }
 
 fn is_mutating_cross_guild_method(norm_method: &str) -> bool {

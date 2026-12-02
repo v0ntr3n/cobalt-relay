@@ -275,11 +275,19 @@ pub fn sign_mapi_url(url: &str, timestamp_sec: i64, app_key: &str) -> String {
 }
 
 /// Verifies the `sign` parameter in `raw_query` against one or more accepted `app_keys`.
-/// Returns `true` if `sign` is present and matches at least one configured `app_key`.
+/// Returns `true` if a single `sign` parameter is present and matches at least one configured `app_key`.
 pub fn verify_mapi_query_signature(raw_query: &str, accepted_keys: &[String]) -> bool {
-    let provided_sign = raw_query
-        .split('&')
-        .find_map(|seg| seg.strip_prefix("sign="));
+    let mut provided_sign: Option<&str> = None;
+    for seg in raw_query.split('&').filter(|s| !s.is_empty()) {
+        if let Some(val) = seg.strip_prefix("sign=") {
+            if provided_sign.is_some() {
+                return false;
+            }
+            provided_sign = Some(val);
+        } else if seg == "sign" {
+            return false;
+        }
+    }
     let Some(sig) = provided_sign else {
         return false;
     };

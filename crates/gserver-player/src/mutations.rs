@@ -97,11 +97,18 @@ impl SellBagEntry {
                 .get(1)
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
                 .filter(|&id| id > 0);
-            let num = arr
-                .get(2)
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0);
+            let num = match arr.get(2) {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let parsed = v
+                        .as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| PlayerError::InvalidParameter("invalid sell quantity".into()))?;
+                    Some(parsed)
+                }
+            };
             return Ok(Self { gid, item_id, num });
         }
         Err(PlayerError::InvalidParameter(
@@ -1030,6 +1037,11 @@ impl PlayerProfile {
                         entry.gid, item.item_id
                     )));
                 }
+            }
+            if entry.num == Some(0) {
+                return Err(PlayerError::InvalidParameter(
+                    "sell quantity must be positive".into(),
+                ));
             }
             let add_num = entry.num.unwrap_or(item.item_num).max(1);
             let slot = requested_by_gid

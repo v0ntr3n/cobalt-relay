@@ -270,86 +270,109 @@ fn parse_target_id_list(req: &RpcRequest) -> Vec<u64> {
     ids
 }
 
+fn parse_optional_positive_u32(val: Option<&Value>, err_code: &str) -> Result<Option<u32>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, Value::Null | Value::Undefined) {
+        return Ok(None);
+    }
+    match val_as_i64_loose(v) {
+        Some(n) if n > 0 && n <= i64::from(u32::MAX) => Ok(Some(n as u32)),
+        _ => Err(err_code.to_string()),
+    }
+}
+
 /// Parses a single sell tuple `{ [0]=gid, [1]=item_id, [2]=num }` OR `[gid, item_id, num]` OR `[gid]`.
-fn parse_single_sell_entry(val: &Value) -> Option<SellBagEntry> {
+fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> {
     if let Some(gid) = val_as_i64_loose(val).filter(|&g| g > 0) {
-        return Some(SellBagEntry::gid_only(gid as u32));
+        return Ok(Some(SellBagEntry::gid_only(gid as u32)));
     }
     match val {
         Value::Array { dense, assoc } => {
             if let Some((_, v0)) = assoc.iter().find(|(k, _)| k == "0") {
-                let gid = val_as_i64_loose(v0).filter(|&g| g > 0)? as u32;
+                let Some(gid) = val_as_i64_loose(v0).filter(|&g| g > 0) else {
+                    return Ok(None);
+                };
                 let item_id = dense
                     .first()
                     .or_else(|| assoc.iter().find(|(k, _)| k == "1").map(|(_, v)| v))
                     .and_then(val_as_i64_loose)
                     .filter(|&id| id > 0)
                     .map(|id| id as u64);
-                let num = dense
+                let num_val = dense
                     .get(1)
-                    .or_else(|| assoc.iter().find(|(k, _)| k == "2").map(|(_, v)| v))
-                    .and_then(val_as_i64_loose)
-                    .filter(|&n| n > 0)
-                    .map(|n| n as u32);
-                Some(SellBagEntry { gid, item_id, num })
+                    .or_else(|| assoc.iter().find(|(k, _)| k == "2").map(|(_, v)| v));
+                let num = parse_optional_positive_u32(num_val, "invalid_sell_quantity")?;
+                Ok(Some(SellBagEntry {
+                    gid: gid as u32,
+                    item_id,
+                    num,
+                }))
             } else if !dense.is_empty() {
-                let gid = val_as_i64_loose(&dense[0]).filter(|&g| g > 0)? as u32;
+                let Some(gid) = val_as_i64_loose(&dense[0]).filter(|&g| g > 0) else {
+                    return Ok(None);
+                };
                 let (item_id, num) = if dense.len() >= 3 {
                     (
                         val_as_i64_loose(&dense[1])
                             .filter(|&id| id > 0)
                             .map(|id| id as u64),
-                        val_as_i64_loose(&dense[2])
-                            .filter(|&n| n > 0)
-                            .map(|n| n as u32),
+                        parse_optional_positive_u32(dense.get(2), "invalid_sell_quantity")?,
                     )
                 } else if dense.len() == 2 {
                     (
                         None,
-                        val_as_i64_loose(&dense[1])
-                            .filter(|&n| n > 0)
-                            .map(|n| n as u32),
+                        parse_optional_positive_u32(dense.get(1), "invalid_sell_quantity")?,
                     )
                 } else {
                     (None, None)
                 };
-                Some(SellBagEntry { gid, item_id, num })
+                Ok(Some(SellBagEntry {
+                    gid: gid as u32,
+                    item_id,
+                    num,
+                }))
             } else {
-                None
+                Ok(None)
             }
         }
         Value::Object(obj) => {
             if let Some(v0) = obj.get("0") {
-                let gid = val_as_i64_loose(v0).filter(|&g| g > 0)? as u32;
+                let Some(gid) = val_as_i64_loose(v0).filter(|&g| g > 0) else {
+                    return Ok(None);
+                };
                 let item_id = obj
                     .get("1")
                     .and_then(val_as_i64_loose)
                     .filter(|&id| id > 0)
                     .map(|id| id as u64);
-                let num = obj
-                    .get("2")
-                    .and_then(val_as_i64_loose)
-                    .filter(|&n| n > 0)
-                    .map(|n| n as u32);
-                Some(SellBagEntry { gid, item_id, num })
+                let num = parse_optional_positive_u32(obj.get("2"), "invalid_sell_quantity")?;
+                Ok(Some(SellBagEntry {
+                    gid: gid as u32,
+                    item_id,
+                    num,
+                }))
             } else if let Some(v1) = obj.get("1") {
-                let gid = val_as_i64_loose(v1).filter(|&g| g > 0)? as u32;
+                let Some(gid) = val_as_i64_loose(v1).filter(|&g| g > 0) else {
+                    return Ok(None);
+                };
                 let item_id = obj
                     .get("2")
                     .and_then(val_as_i64_loose)
                     .filter(|&id| id > 0)
                     .map(|id| id as u64);
-                let num = obj
-                    .get("3")
-                    .and_then(val_as_i64_loose)
-                    .filter(|&n| n > 0)
-                    .map(|n| n as u32);
-                Some(SellBagEntry { gid, item_id, num })
+                let num = parse_optional_positive_u32(obj.get("3"), "invalid_sell_quantity")?;
+                Ok(Some(SellBagEntry {
+                    gid: gid as u32,
+                    item_id,
+                    num,
+                }))
             } else {
-                None
+                Ok(None)
             }
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -364,18 +387,14 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                 .and_then(val_as_i64_loose)
                 .filter(|&id| id > 0)
                 .map(|id| id as u64);
-            let num = req
-                .arg_at_lua0(2)
-                .and_then(val_as_i64_loose)
-                .filter(|&n| n > 0)
-                .map(|n| n as u32);
+            let num = parse_optional_positive_u32(req.arg_at_lua0(2), "invalid_sell_quantity")?;
             return Ok(vec![SellBagEntry {
                 gid: gid as u32,
                 item_id,
                 num,
             }]);
         }
-        if let Some(e) = parse_single_sell_entry(z) {
+        if let Some(e) = parse_single_sell_entry(z)? {
             entries.push(e);
         }
     }
@@ -385,17 +404,17 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
         match first {
             Value::Array { dense, assoc } => {
                 if let Some((_, v0)) = assoc.iter().find(|(k, _)| k == "0") {
-                    if let Some(e0) = parse_single_sell_entry(v0) {
+                    if let Some(e0) = parse_single_sell_entry(v0)? {
                         if val_as_i64_loose(v0).is_none() {
                             entries.push(e0);
-                        } else if let Some(single) = parse_single_sell_entry(first) {
+                        } else if let Some(single) = parse_single_sell_entry(first)? {
                             entries.push(single);
                             return Ok(entries);
                         }
                     }
                 }
                 for item in dense {
-                    let e = parse_single_sell_entry(item)
+                    let e = parse_single_sell_entry(item)?
                         .ok_or_else(|| "invalid_sell_entry".to_string())?;
                     entries.push(e);
                 }
@@ -405,7 +424,7 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
             }
             Value::Object(obj) => {
                 if obj.get("0").and_then(val_as_i64_loose).is_some() {
-                    if let Some(single) = parse_single_sell_entry(first) {
+                    if let Some(single) = parse_single_sell_entry(first)? {
                         entries.push(single);
                         return Ok(entries);
                     }
@@ -416,7 +435,7 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                     .collect();
                 keyed.sort_by_key(|(idx, _)| *idx);
                 for (_, item) in keyed {
-                    let e = parse_single_sell_entry(item)
+                    let e = parse_single_sell_entry(item)?
                         .ok_or_else(|| "invalid_sell_entry".to_string())?;
                     entries.push(e);
                 }
@@ -1988,7 +2007,15 @@ pub fn try_handle_player_rpc(
             if hid <= 0 {
                 return Some(Err("invalid_hid".to_string()));
             }
-            let levels = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let raw_levels_arg = req
+                .args
+                .get(1)
+                .or_else(|| if req.arg_zero().is_some() { req.arg_at_lua0(2) } else { None });
+            let levels = match parse_optional_positive_u32(raw_levels_arg, "invalid_level_count") {
+                Ok(Some(n)) => n.min(50),
+                Ok(None) => 1,
+                Err(code) => return Some(Err(code)),
+            };
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
                 let out = p.hero_level_up_vnsg2(hid as u64, levels, now_ts)?;
