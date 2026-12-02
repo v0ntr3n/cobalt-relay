@@ -98,16 +98,18 @@ impl Md5 {
         self.update(&bits);
 
         let mut out = [0u8; 16];
-        for (chunk, &word) in out.chunks_exact_mut(4).zip(self.state.iter()) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        for (i, &word) in self.state.iter().enumerate() {
+            let off = i * 4;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
         }
         out
     }
 
     fn transform(&mut self, block: &[u8; 64]) {
         let mut m = [0u32; 16];
-        for (dst, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
-            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, dst) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            *dst = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
         }
 
         let mut a = self.state[0];
