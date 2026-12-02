@@ -9747,3 +9747,399 @@ fn m4_t2_challenger_4_findings_regression_strict_all() {
     drop(client);
     server.shutdown();
 }
+
+#[test]
+fn m4_t3_challenger_3_cross_feature_defects_regression_strict_all() {
+    let dir = TempDirGuard::new("m4_t3_challenger_3_defects");
+    let cfg = DaemonConfig {
+        http_bind: "127.0.0.1:0".to_string(),
+        tcp_bind: "127.0.0.1:0".to_string(),
+        data_dir: dir.path.clone(),
+        strict_session: true,
+        strict_sign: true,
+        strict_auth_sig: true,
+        strict_auth_token: true,
+        verify_tickets: true,
+        strict_rpc: true,
+        ..DaemonConfig::default()
+    };
+
+    let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
+
+    // 1. F1xF2xF8: Register password account + guest account, create characters, mutate gold
+    let victim_user = "probe_vic_a";
+    let victim_pw = "VicPassword1!";
+    let vic_ticket = strict_auth_account(server.http_addr, victim_user, victim_pw);
+    let mut vic_client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        vic_client
+            .call_rpc("user.login", vec![vic_ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        vic_client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("VicProbeA".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let vic_uid = vic_client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        vic_client
+            .call_rpc("user.userLogin", vec![Value::Int(vic_uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        vic_client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/gold 54321".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let vic_gold = vic_client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(vic_gold, 143_209);
+
+    // 2. F4xF7xF8 (Direction A: Mail -> Reward blocked): welcome (50001/80001) + GM /mail (50002/80002)
+    assert_eq!(
+        vic_client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/mail 16012 3".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let draw_all = vic_client.call_rpc("mail.drawAllMailItems", vec![], false);
+    assert_eq!(draw_all.err, "ok");
+    let vic_gold_after_mail = vic_client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(vic_gold_after_mail, 143_209 + 10_000 + 500);
+    // Reward list must now be empty and claiming 80001/80002 must fail
+    let rl_after_mail = vic_client
+        .call_rpc(
+            "reward.getRewardList",
+            vec![Value::Int(0), Value::Int(50)],
+            false,
+        )
+        .ret;
+    assert!(matches!(
+        rl_after_mail,
+        Value::Array { ref dense, ref assoc } if dense.is_empty() && assoc.is_empty()
+    ));
+    assert_eq!(
+        vic_client
+            .call_rpc(
+                "reward.receiveByRidArr",
+                vec![Value::dense_array(vec![Value::Int(80001), Value::Int(80002)])],
+                false
+            )
+            .err,
+        "reward_not_found_or_claimed"
+    );
+    assert_eq!(
+        vic_client
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("gold")
+            .and_then(Value::as_i64),
+        Some(vic_gold_after_mail)
+    );
+
+    // 3. F4xF7xF8 (Direction B: Reward -> Mail blocked) + F5xF6xF8 (copy.sweep level-up) on Player B
+    let guest_dev = "m4t3_guest_dev";
+    let b_ticket = strict_auth_guest(server.http_addr, guest_dev);
+    let mut b_client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        b_client
+            .call_rpc("user.login", vec![b_ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        b_client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("ProbeB2".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let b_uid = b_client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        b_client
+            .call_rpc("user.userLogin", vec![Value::Int(b_uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        b_client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/mail 16012 3".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let b_mails = b_client.call_rpc("mail.getMailList", vec![], false).ret;
+    let b_first_mid = match b_mails {
+        Value::Array { ref dense, .. } => dense[0].get_field("mid").and_then(Value::as_i64).unwrap() as i32,
+        _ => panic!("expected mail array"),
+    };
+    let b_rl = b_client
+        .call_rpc(
+            "reward.getRewardList",
+            vec![Value::Int(0), Value::Int(50)],
+            false,
+        )
+        .ret;
+    let Value::Array { dense: b_bundles, .. } = b_rl else {
+        panic!("expected reward array");
+    };
+    assert_eq!(b_bundles.len(), 2);
+    let rids: Vec<Value> = b_bundles
+        .iter()
+        .map(|b| Value::Int(b.get_field("rid").and_then(Value::as_i64).unwrap() as i32))
+        .collect();
+    assert_eq!(
+        b_client
+            .call_rpc("reward.receiveByRidArr", vec![Value::dense_array(rids)], false)
+            .err,
+        "ok"
+    );
+    let b_gold_after_reward = b_client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(b_gold_after_reward, 88_888 + 10_000 + 500);
+    // Drawing mail items afterwards must be rejected / empty
+    assert_eq!(
+        b_client
+            .call_rpc("mail.drawMailItems", vec![Value::Int(b_first_mid)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+    let b_draw_all = b_client.call_rpc("mail.drawAllMailItems", vec![], false);
+    assert_eq!(b_draw_all.err, "ok");
+    assert!(matches!(
+        b_draw_all.ret.get_field("drawn_mids"),
+        Some(Value::Array { dense, assoc }) if dense.is_empty() && assoc.is_empty()
+    ));
+    assert_eq!(
+        b_client
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("gold")
+            .and_then(Value::as_i64),
+        Some(b_gold_after_reward)
+    );
+
+    // 4. F5xF6xF8: copy.pass through 100106 then copy.sweep x10 must trigger level-up
+    for st in [100_101, 100_102, 100_103, 100_105, 100_106] {
+        assert_eq!(
+            b_client
+                .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(st)], false)
+                .err,
+            "ok"
+        );
+        assert_eq!(
+            b_client
+                .call_rpc(
+                    "copy.pass",
+                    vec![Value::Int(1001), Value::Int(st), Value::empty_array()],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+    let pre_sweep = b_client.call_rpc("user.getUser", vec![], false).ret;
+    let lv_pre = pre_sweep.get_field("level").and_then(Value::as_i64).unwrap();
+    assert_eq!(lv_pre, 11);
+    let sweep_res = b_client.call_rpc(
+        "copy.sweep",
+        vec![Value::Int(1001), Value::Int(100_101), Value::Int(10), Value::Int(1)],
+        false,
+    );
+    assert_eq!(sweep_res.err, "ok");
+    let post_sweep = b_client.call_rpc("user.getUser", vec![], false).ret;
+    let lv_post = post_sweep.get_field("level").and_then(Value::as_i64).unwrap();
+    let exp_post = post_sweep.get_field("exp").and_then(Value::as_i64).unwrap();
+    assert!(
+        lv_post > lv_pre,
+        "copy.sweep must advance level past {lv_pre}, got lv={lv_post} exp={exp_post}"
+    );
+    assert!(
+        exp_post < lv_post * 200,
+        "exp={exp_post} must not overflow level={lv_post} threshold ({})",
+        lv_post * 200
+    );
+
+    drop(vic_client);
+    drop(b_client);
+    server.shutdown();
+
+    // Verify accounts.json stores salted pbkdf2_sha256 hash and NOT raw password/MD5
+    let acct_txt = fs::read_to_string(dir.path.join("accounts.json")).unwrap();
+    assert!(acct_txt.contains("pbkdf2_sha256$1000$"));
+    assert!(!acct_txt.contains(victim_pw));
+    assert!(!acct_txt.contains(&md5_hex(victim_pw)));
+
+    // === COLD RESTART ===
+    let server2 = RunningServer::start(cfg).expect("cold restart strict_all server");
+
+    // Wrong password after cold restart MUST be rejected and NOT overwrite password
+    let ts = "1795502000";
+    let wrong_pw_md5 = md5_hex("COMPLETELY_WRONG_PW_999");
+    let wrong_sig = compute_account_auth_sig(
+        DEFAULT_AUTH_SECRET,
+        DEFAULT_GTSDK_GAME_ID,
+        victim_user,
+        &wrong_pw_md5,
+        ts,
+    );
+    let (_, wrong_cookies, wrong_json) = raw_http_get(
+        server2.http_addr,
+        &format!(
+            "/api/login/auth/account?u={victim_user}&p={wrong_pw_md5}&gameID={DEFAULT_GTSDK_GAME_ID}&timestamp={ts}&sig={wrong_sig}"
+        ),
+        &[],
+    );
+    assert_eq!(wrong_json.get("returnCode").and_then(JsonValue::as_str), Some("-1"));
+    assert!(wrong_json.get("sessionID").is_none());
+    assert!(wrong_cookies.is_empty());
+
+    // Duplicate registration of victim_user after restart MUST be rejected
+    let (_, _, reg_dup) = raw_http_get(
+        server2.http_addr,
+        &format!("/api/login/register?username={victim_user}&password=AttackerPw999"),
+        &[],
+    );
+    assert_eq!(reg_dup.get("returnCode").and_then(JsonValue::as_str), Some("-2"));
+
+    // Legitimate owner still logs in cleanly with real password and enters victim's character
+    let owner_ticket = strict_auth_account(server2.http_addr, victim_user, victim_pw);
+    let mut owner_client = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        owner_client
+            .call_rpc("user.login", vec![owner_ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        owner_client
+            .call_rpc("user.userLogin", vec![Value::Int(vic_uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        owner_client
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("gold")
+            .and_then(Value::as_i64),
+        Some(vic_gold_after_mail)
+    );
+    // Mail->Reward exclusion survives cold restart
+    assert_eq!(
+        owner_client
+            .call_rpc(
+                "reward.receiveByRidArr",
+                vec![Value::dense_array(vec![Value::Int(80001), Value::Int(80002)])],
+                false
+            )
+            .err,
+        "reward_not_found_or_claimed"
+    );
+    drop(owner_client);
+
+    // Guest takeover via auth_account after cold restart rejected; guest device recovery succeeds
+    let guest_uname = format!("guest_{}", &md5_hex(guest_dev)[..12]);
+    let g_hijack_sig = compute_account_auth_sig(
+        DEFAULT_AUTH_SECRET,
+        DEFAULT_GTSDK_GAME_ID,
+        &guest_uname,
+        &wrong_pw_md5,
+        ts,
+    );
+    let (_, _, g_hijack) = raw_http_get(
+        server2.http_addr,
+        &format!(
+            "/api/login/auth/account?u={guest_uname}&p={wrong_pw_md5}&gameID={DEFAULT_GTSDK_GAME_ID}&timestamp={ts}&sig={g_hijack_sig}"
+        ),
+        &[],
+    );
+    assert_eq!(g_hijack.get("returnCode").and_then(JsonValue::as_str), Some("-1"));
+
+    let b_ticket2 = strict_auth_guest(server2.http_addr, guest_dev);
+    let mut b_client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        b_client2
+            .call_rpc("user.login", vec![b_ticket2.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        b_client2
+            .call_rpc("user.userLogin", vec![Value::Int(b_uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let b_cold_user = b_client2.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(b_cold_user.get_field("gold").and_then(Value::as_i64), Some(b_gold_after_reward));
+    assert_eq!(b_cold_user.get_field("level").and_then(Value::as_i64), Some(lv_post));
+    assert_eq!(b_cold_user.get_field("exp").and_then(Value::as_i64), Some(exp_post));
+    // Reward->Mail exclusion survives cold restart
+    assert_eq!(
+        b_client2
+            .call_rpc("mail.drawMailItems", vec![Value::Int(b_first_mid)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+    assert_eq!(
+        b_client2
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("gold")
+            .and_then(Value::as_i64),
+        Some(b_gold_after_reward)
+    );
+
+    drop(b_client2);
+    server2.shutdown();
+}

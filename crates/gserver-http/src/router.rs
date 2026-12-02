@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use crate::crypto::{generate_password_salt, hash_password_salted};
 use crate::http::{HttpHandler, HttpMethod, HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::md5::{
@@ -15,15 +16,16 @@ use crate::md5::{
 };
 use crate::protocol::{
     build_version_lua, build_version_response, derive_feign_role_id, derive_numeric_userid,
-    derive_pid_from_userid, AccountRecord, GameServerEntry, HttpCookieSession, IssuedGameHash,
-    MapiStore, RoleSummary, ServerConfig, ServerStatus, VersionPolicy, COOKIE_GAME_SESSION,
-    COOKIE_PHPSESSID,
+    derive_pid_from_userid, AccountPersistence, AccountRecord, GameServerEntry, HttpCookieSession,
+    IssuedGameHash, MapiStore, PersistedAccount, RoleSummary, ServerConfig, ServerStatus,
+    VersionPolicy, COOKIE_GAME_SESSION, COOKIE_PHPSESSID,
 };
 
 /// Thread-safe GServer (`vnsg2`) MAPI & Auth HTTP service.
 pub struct MapiService {
     config: ServerConfig,
     store: RwLock<MapiStore>,
+    persistence: RwLock<Option<Arc<dyn AccountPersistence>>>,
     started_at: Instant,
     total_requests: AtomicU64,
 }
@@ -34,6 +36,7 @@ impl MapiService {
         Self {
             config,
             store: RwLock::new(store),
+            persistence: RwLock::new(None),
             started_at: Instant::now(),
             total_requests: AtomicU64::new(0),
         }
@@ -41,6 +44,52 @@ impl MapiService {
 
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Binds a durable account persistence backend (invoked outside `self.store` locks).
+    pub fn set_persistence(&self, backend: Arc<dyn AccountPersistence>) {
+        if let Ok(mut guard) = self.persistence.write() {
+            *guard = Some(backend);
+        }
+    }
+
+    fn persistence_backend(&self) -> Option<Arc<dyn AccountPersistence>> {
+        self.persistence.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Hydrates a persisted account from `PlayerStore` during `ServerWorld::open` so credentials,
+    /// guest device bindings, and `pid` / `username` uniqueness survive cold restarts.
+    pub fn hydrate_account(&self, acct: PersistedAccount) {
+        let Ok(mut guard) = self.store.write() else {
+            return;
+        };
+        if let Some(existing) = guard.find_account_by_pid(&acct.pid) {
+            // Preserve seeded reference credentials if the stored account predates credential fields.
+            if acct.password_hash.is_none() && !existing.password_hash.is_empty() {
+                return;
+            }
+        }
+        let rec = AccountRecord {
+            user_id: acct.user_id,
+            pid: acct.pid,
+            username: acct.username,
+            password_salt: acct.password_salt.unwrap_or_default(),
+            password_hash: acct.password_hash.unwrap_or_default(),
+            is_guest: acct.is_guest,
+            device_id: acct.device_id,
+            auth_session_id: acct.auth_token,
+            created_at: acct.created_at,
+            last_login_time: acct.last_login_time,
+            login_count: acct.login_count,
+            reg_plosgn: acct.reg_plosgn,
+        };
+        guard.insert_account(rec);
+    }
+
+    /// Returns a snapshot of an in-memory MAPI account by `pid` (used by `ServerWorld` `user.login`).
+    pub fn get_account_snapshot_by_pid(&self, pid: &str) -> Option<PersistedAccount> {
+        let guard = self.store.read().ok()?;
+        guard.find_account_by_pid(pid).map(AccountRecord::to_persisted)
     }
 
     /// Sets or clears a deterministic mock clock (in Unix seconds) for session expiry tests.
@@ -396,57 +445,98 @@ impl MapiService {
             }
         }
 
-        let Ok(mut store) = self.store.write() else {
-            return HttpResponse::text(500, "store lock poisoned");
-        };
-
-        let now = store.now_secs();
-        let nonce = store.next_nonce();
         let uname_key = username.to_ascii_lowercase();
+        let derived_user_id = derive_numeric_userid(&uname_key);
+        let derived_pid = derive_pid_from_userid(&derived_user_id);
 
-        if let Some(existing) = store.accounts_by_username.get(&uname_key).cloned() {
-            if existing.is_guest
-                || existing.password_md5.is_empty()
-                || !constant_time_eq_hex(&existing.password_md5, &pass_md5)
+        enum AuthAction {
+            Found {
+                resp: HttpResponse,
+                persisted: PersistedAccount,
+            },
+            NotFound,
+            Immediate(HttpResponse),
+        }
+
+        let action = {
+            let Ok(mut store) = self.store.write() else {
+                return HttpResponse::text(500, "store lock poisoned");
+            };
+            let now = store.now_secs();
+            let nonce = store.next_nonce();
+
+            if let Some(existing) = store.accounts_by_username.get(&uname_key).cloned() {
+                if !existing.verify_password_md5(&pass_md5) {
+                    let mut err = JsonObject::new();
+                    err.insert("returnCode", "-1");
+                    err.insert("errornu", "1");
+                    err.insert("message", "Invalid username or password");
+                    err.insert("errordesc", "Invalid username or password");
+                    AuthAction::Immediate(HttpResponse::json(200, &JsonValue::Object(err)))
+                } else {
+                    let new_sid = format!(
+                        "SID_{}{}",
+                        md5_hex(format!("acct:{}:{}:{}", existing.user_id, now, nonce)),
+                        now
+                    );
+                    store
+                        .auth_sessions
+                        .insert(new_sid.clone(), existing.user_id.clone());
+                    let persisted = if let Some(acct_mut) = store.accounts_by_username.get_mut(&uname_key) {
+                        acct_mut.auth_session_id = new_sid.clone();
+                        acct_mut.last_login_time = now;
+                        acct_mut.login_count += 1;
+                        acct_mut.to_persisted()
+                    } else {
+                        existing.to_persisted()
+                    };
+                    let cookie_sess = self.issue_cookie_session(
+                        &mut store,
+                        &existing.pid,
+                        &existing.user_id,
+                        "",
+                        "android",
+                    );
+
+                    let mut out = JsonObject::new();
+                    out.insert("returnCode", "1");
+                    out.insert("errornu", "0");
+                    out.insert("errordesc", "OK");
+                    out.insert("message", "OK");
+                    out.insert("userID", existing.user_id);
+                    out.insert("pid", existing.pid.as_str());
+                    out.insert("uid", existing.pid);
+                    out.insert("sessionID", new_sid.as_str());
+                    out.insert("token", new_sid);
+                    out.insert("accountName", existing.username);
+                    out.insert("newuser", 0);
+                    let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+                    self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+                    AuthAction::Found { resp, persisted }
+                }
+            } else if store.username_by_pid.contains_key(&derived_pid)
+                || store.username_by_userid.contains_key(&derived_user_id)
             {
                 let mut err = JsonObject::new();
                 err.insert("returnCode", "-1");
                 err.insert("errornu", "1");
                 err.insert("message", "Invalid username or password");
                 err.insert("errordesc", "Invalid username or password");
-                return HttpResponse::json(200, &JsonValue::Object(err));
+                AuthAction::Immediate(HttpResponse::json(200, &JsonValue::Object(err)))
+            } else {
+                AuthAction::NotFound
             }
-            let new_sid = format!(
-                "SID_{}{}",
-                md5_hex(format!("acct:{}:{}:{}", existing.user_id, now, nonce)),
-                now
-            );
-            store
-                .auth_sessions
-                .insert(new_sid.clone(), existing.user_id.clone());
-            if let Some(acct_mut) = store.accounts_by_username.get_mut(&uname_key) {
-                acct_mut.auth_session_id = new_sid.clone();
-                acct_mut.last_login_time = now;
-                acct_mut.login_count += 1;
-            }
-            let cookie_sess =
-                self.issue_cookie_session(&mut store, &existing.pid, &existing.user_id, "", "android");
+        };
 
-            let mut out = JsonObject::new();
-            out.insert("returnCode", "1");
-            out.insert("errornu", "0");
-            out.insert("errordesc", "OK");
-            out.insert("message", "OK");
-            out.insert("userID", existing.user_id);
-            out.insert("pid", existing.pid.as_str());
-            out.insert("uid", existing.pid);
-            out.insert("sessionID", new_sid.as_str());
-            out.insert("token", new_sid);
-            out.insert("accountName", existing.username);
-            out.insert("newuser", 0);
-            let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
-            self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
-            return resp;
+        match action {
+            AuthAction::Immediate(resp) => return resp,
+            AuthAction::Found { resp, persisted } => {
+                if let Some(backend) = self.persistence_backend() {
+                    let _ = backend.on_account_login(&persisted);
+                }
+                return resp;
+            }
+            AuthAction::NotFound => {}
         }
 
         if !self.config.auto_register_on_account_login {
@@ -458,39 +548,137 @@ impl MapiService {
             return HttpResponse::json(200, &JsonValue::Object(err));
         }
 
-        let user_id = derive_numeric_userid(&uname_key);
-        let pid = derive_pid_from_userid(&user_id);
-        let sid = format!("SID_{}{}", md5_hex(format!("acct_new:{}:{}:{}", user_id, now, nonce)), now);
-        let acct = AccountRecord {
-            user_id: user_id.clone(),
-            pid: pid.clone(),
-            username: username.to_string(),
-            password_md5: pass_md5,
-            is_guest: false,
-            device_id: None,
-            auth_session_id: sid.clone(),
-            created_at: now,
-            last_login_time: now,
-            login_count: 1,
-            reg_plosgn: self.config.default_plosgn,
-        };
-        store.insert_account(acct);
-        let cookie_sess = self.issue_cookie_session(&mut store, &pid, &user_id, "", "android");
+        if let Some(backend) = self.persistence_backend() {
+            if backend.account_exists_by_pid_or_username(&derived_pid, username) {
+                let mut err = JsonObject::new();
+                err.insert("returnCode", "-1");
+                err.insert("errornu", "1");
+                err.insert("message", "Invalid username or password");
+                err.insert("errordesc", "Invalid username or password");
+                return HttpResponse::json(200, &JsonValue::Object(err));
+            }
+        }
 
-        let mut out = JsonObject::new();
-        out.insert("returnCode", "2");
-        out.insert("errornu", "0");
-        out.insert("errordesc", "OK");
-        out.insert("message", "Account registered and signed in");
-        out.insert("userID", user_id);
-        out.insert("pid", pid.as_str());
-        out.insert("uid", pid);
-        out.insert("sessionID", sid.as_str());
-        out.insert("token", sid);
-        out.insert("accountName", username);
-        out.insert("newuser", 1);
-        let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
-        self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+        let (resp, created_persisted) = {
+            let Ok(mut store) = self.store.write() else {
+                return HttpResponse::text(500, "store lock poisoned");
+            };
+            let now = store.now_secs();
+            let nonce = store.next_nonce();
+
+            // Re-check after reacquiring write lock in case of concurrent registration.
+            if let Some(existing) = store.accounts_by_username.get(&uname_key).cloned() {
+                if !existing.verify_password_md5(&pass_md5) {
+                    let mut err = JsonObject::new();
+                    err.insert("returnCode", "-1");
+                    err.insert("errornu", "1");
+                    err.insert("message", "Invalid username or password");
+                    err.insert("errordesc", "Invalid username or password");
+                    return HttpResponse::json(200, &JsonValue::Object(err));
+                }
+                let new_sid = format!(
+                    "SID_{}{}",
+                    md5_hex(format!("acct:{}:{}:{}", existing.user_id, now, nonce)),
+                    now
+                );
+                store
+                    .auth_sessions
+                    .insert(new_sid.clone(), existing.user_id.clone());
+                let persisted = if let Some(acct_mut) = store.accounts_by_username.get_mut(&uname_key) {
+                    acct_mut.auth_session_id = new_sid.clone();
+                    acct_mut.last_login_time = now;
+                    acct_mut.login_count += 1;
+                    acct_mut.to_persisted()
+                } else {
+                    existing.to_persisted()
+                };
+                let cookie_sess = self.issue_cookie_session(
+                    &mut store,
+                    &existing.pid,
+                    &existing.user_id,
+                    "",
+                    "android",
+                );
+                let mut out = JsonObject::new();
+                out.insert("returnCode", "1");
+                out.insert("errornu", "0");
+                out.insert("errordesc", "OK");
+                out.insert("message", "OK");
+                out.insert("userID", existing.user_id);
+                out.insert("pid", existing.pid.as_str());
+                out.insert("uid", existing.pid);
+                out.insert("sessionID", new_sid.as_str());
+                out.insert("token", new_sid);
+                out.insert("accountName", existing.username);
+                out.insert("newuser", 0);
+                let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+                self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+                (resp, Some((persisted, false)))
+            } else if store.username_by_pid.contains_key(&derived_pid)
+                || store.username_by_userid.contains_key(&derived_user_id)
+            {
+                let mut err = JsonObject::new();
+                err.insert("returnCode", "-1");
+                err.insert("errornu", "1");
+                err.insert("message", "Invalid username or password");
+                err.insert("errordesc", "Invalid username or password");
+                return HttpResponse::json(200, &JsonValue::Object(err));
+            } else {
+                let user_id = derived_user_id;
+                let pid = derived_pid;
+                let sid = format!(
+                    "SID_{}{}",
+                    md5_hex(format!("acct_new:{}:{}:{}", user_id, now, nonce)),
+                    now
+                );
+                let salt = generate_password_salt(&pid, now, nonce);
+                let password_hash = hash_password_salted(&salt, &pass_md5);
+                let acct = AccountRecord {
+                    user_id: user_id.clone(),
+                    pid: pid.clone(),
+                    username: username.to_string(),
+                    password_salt: salt,
+                    password_hash,
+                    is_guest: false,
+                    device_id: None,
+                    auth_session_id: sid.clone(),
+                    created_at: now,
+                    last_login_time: now,
+                    login_count: 1,
+                    reg_plosgn: self.config.default_plosgn,
+                };
+                let persisted = acct.to_persisted();
+                store.insert_account(acct);
+                let cookie_sess =
+                    self.issue_cookie_session(&mut store, &pid, &user_id, "", "android");
+
+                let mut out = JsonObject::new();
+                out.insert("returnCode", "2");
+                out.insert("errornu", "0");
+                out.insert("errordesc", "OK");
+                out.insert("message", "Account registered and signed in");
+                out.insert("userID", user_id);
+                out.insert("pid", pid.as_str());
+                out.insert("uid", pid);
+                out.insert("sessionID", sid.as_str());
+                out.insert("token", sid);
+                out.insert("accountName", username);
+                out.insert("newuser", 1);
+                let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+                self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+                (resp, Some((persisted, true)))
+            }
+        };
+
+        if let Some((persisted, is_new)) = created_persisted {
+            if let Some(backend) = self.persistence_backend() {
+                if is_new {
+                    let _ = backend.on_account_created(&persisted);
+                } else {
+                    let _ = backend.on_account_login(&persisted);
+                }
+            }
+        }
         resp
     }
 
@@ -522,57 +710,83 @@ impl MapiService {
             md5_hex(&raw_pw)
         };
 
-        let Ok(mut store) = self.store.write() else {
-            return HttpResponse::text(500, "store lock poisoned");
-        };
         let uname_key = username.to_ascii_lowercase();
-        if store.accounts_by_username.contains_key(&uname_key) {
-            let mut err = JsonObject::new();
-            err.insert("errornu", "1");
-            err.insert("returnCode", "-2");
-            err.insert("errordesc", "Username already exists");
-            err.insert("message", "Username already exists");
-            return HttpResponse::json(200, &JsonValue::Object(err));
-        }
-
-        let now = store.now_secs();
-        let nonce = store.next_nonce();
         let user_id = derive_numeric_userid(&uname_key);
         let pid = derive_pid_from_userid(&user_id);
-        let sid = format!("SID_{}{}", md5_hex(format!("reg:{}:{}:{}", user_id, now, nonce)), now);
+
+        if let Some(backend) = self.persistence_backend() {
+            if backend.account_exists_by_pid_or_username(&pid, username) {
+                let mut err = JsonObject::new();
+                err.insert("errornu", "1");
+                err.insert("returnCode", "-2");
+                err.insert("errordesc", "Username already exists");
+                err.insert("message", "Username already exists");
+                return HttpResponse::json(200, &JsonValue::Object(err));
+            }
+        }
+
         let uuid = params.get("uuid").cloned().unwrap_or_default();
+        let (resp, persisted) = {
+            let Ok(mut store) = self.store.write() else {
+                return HttpResponse::text(500, "store lock poisoned");
+            };
+            if store.accounts_by_username.contains_key(&uname_key)
+                || store.username_by_pid.contains_key(&pid)
+                || store.username_by_userid.contains_key(&user_id)
+            {
+                let mut err = JsonObject::new();
+                err.insert("errornu", "1");
+                err.insert("returnCode", "-2");
+                err.insert("errordesc", "Username already exists");
+                err.insert("message", "Username already exists");
+                return HttpResponse::json(200, &JsonValue::Object(err));
+            }
 
-        let acct = AccountRecord {
-            user_id: user_id.clone(),
-            pid: pid.clone(),
-            username: username.to_string(),
-            password_md5: pass_md5,
-            is_guest: false,
-            device_id: if uuid.is_empty() { None } else { Some(uuid.clone()) },
-            auth_session_id: sid.clone(),
-            created_at: now,
-            last_login_time: now,
-            login_count: 1,
-            reg_plosgn: self.config.default_plosgn,
+            let now = store.now_secs();
+            let nonce = store.next_nonce();
+            let sid = format!("SID_{}{}", md5_hex(format!("reg:{}:{}:{}", user_id, now, nonce)), now);
+            let salt = generate_password_salt(&pid, now, nonce);
+            let password_hash = hash_password_salted(&salt, &pass_md5);
+
+            let acct = AccountRecord {
+                user_id: user_id.clone(),
+                pid: pid.clone(),
+                username: username.to_string(),
+                password_salt: salt,
+                password_hash,
+                is_guest: false,
+                device_id: if uuid.is_empty() { None } else { Some(uuid.clone()) },
+                auth_session_id: sid.clone(),
+                created_at: now,
+                last_login_time: now,
+                login_count: 1,
+                reg_plosgn: self.config.default_plosgn,
+            };
+            let persisted = acct.to_persisted();
+            store.insert_account(acct);
+            let cookie_sess = self.issue_cookie_session(&mut store, &pid, &user_id, &uuid, "android");
+
+            let mut out = JsonObject::new();
+            out.insert("errornu", "0");
+            out.insert("errordesc", "OK");
+            out.insert("returnCode", "2");
+            out.insert("message", "Registered");
+            out.insert("userID", user_id);
+            out.insert("pid", pid.as_str());
+            out.insert("uid", pid);
+            out.insert("sessionID", sid.as_str());
+            out.insert("token", sid);
+            out.insert("accountName", username);
+            out.insert("newuser", 1);
+
+            let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+            self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+            (resp, persisted)
         };
-        store.insert_account(acct);
-        let cookie_sess = self.issue_cookie_session(&mut store, &pid, &user_id, &uuid, "android");
 
-        let mut out = JsonObject::new();
-        out.insert("errornu", "0");
-        out.insert("errordesc", "OK");
-        out.insert("returnCode", "2");
-        out.insert("message", "Registered");
-        out.insert("userID", user_id);
-        out.insert("pid", pid.as_str());
-        out.insert("uid", pid);
-        out.insert("sessionID", sid.as_str());
-        out.insert("token", sid);
-        out.insert("accountName", username);
-        out.insert("newuser", 1);
-
-        let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
-        self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+        if let Some(backend) = self.persistence_backend() {
+            let _ = backend.on_account_created(&persisted);
+        }
         resp
     }
 
@@ -615,94 +829,116 @@ impl MapiService {
             }
         }
 
-        let Ok(mut store) = self.store.write() else {
-            return HttpResponse::text(500, "store lock poisoned");
-        };
-        let now = store.now_secs();
-        let nonce = store.next_nonce();
+        let (resp, persisted, is_new) = {
+            let Ok(mut store) = self.store.write() else {
+                return HttpResponse::text(500, "store lock poisoned");
+            };
+            let now = store.now_secs();
+            let nonce = store.next_nonce();
 
-        if let Some(existing_uid) = store.guest_userid_by_device.get(device_id).cloned() {
-            if let Some(existing_uname) = store.username_by_userid.get(&existing_uid).cloned() {
-                if let Some(existing) = store.accounts_by_username.get(&existing_uname).cloned() {
-                    let sid = format!(
-                        "SID_{}{}",
-                        md5_hex(format!("guest:{}:{}:{}", existing.user_id, now, nonce)),
-                        now
-                    );
-                    store
-                        .auth_sessions
-                        .insert(sid.clone(), existing.user_id.clone());
-                    if let Some(acct_mut) = store.accounts_by_username.get_mut(&existing_uname) {
-                        acct_mut.auth_session_id = sid.clone();
-                        acct_mut.last_login_time = now;
-                        acct_mut.login_count += 1;
+            if let Some(existing_uid) = store.guest_userid_by_device.get(device_id).cloned() {
+                if let Some(existing_uname) = store.username_by_userid.get(&existing_uid).cloned() {
+                    if let Some(existing) = store.accounts_by_username.get(&existing_uname).cloned() {
+                        let sid = format!(
+                            "SID_{}{}",
+                            md5_hex(format!("guest:{}:{}:{}", existing.user_id, now, nonce)),
+                            now
+                        );
+                        store
+                            .auth_sessions
+                            .insert(sid.clone(), existing.user_id.clone());
+                        let persisted = if let Some(acct_mut) = store.accounts_by_username.get_mut(&existing_uname) {
+                            acct_mut.auth_session_id = sid.clone();
+                            acct_mut.last_login_time = now;
+                            acct_mut.login_count += 1;
+                            acct_mut.to_persisted()
+                        } else {
+                            existing.to_persisted()
+                        };
+                        let cookie_sess = self.issue_cookie_session(
+                            &mut store,
+                            &existing.pid,
+                            &existing.user_id,
+                            device_id,
+                            "android",
+                        );
+
+                        let mut out = JsonObject::new();
+                        out.insert("returnCode", "1");
+                        out.insert("errornu", "0");
+                        out.insert("errordesc", "OK");
+                        out.insert("message", "OK");
+                        out.insert("userID", existing.user_id);
+                        out.insert("pid", existing.pid.as_str());
+                        out.insert("uid", existing.pid);
+                        out.insert("sessionID", sid.as_str());
+                        out.insert("token", sid);
+                        out.insert("accountName", "Guest");
+                        out.insert("newuser", 0);
+                        let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+                        self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+                        (resp, Some(persisted), false)
+                    } else {
+                        (HttpResponse::text(500, "guest account index mismatch"), None, false)
                     }
-                    let cookie_sess = self.issue_cookie_session(
-                        &mut store,
-                        &existing.pid,
-                        &existing.user_id,
-                        device_id,
-                        "android",
-                    );
+                } else {
+                    (HttpResponse::text(500, "guest username index mismatch"), None, false)
+                }
+            } else {
+                let guest_uname = format!("guest_{}", &md5_hex(device_id)[..12]);
+                let user_id = derive_numeric_userid(&format!("guest:{}", device_id));
+                let pid = derive_pid_from_userid(&user_id);
+                let sid = format!(
+                    "SID_{}{}",
+                    md5_hex(format!("guest_new:{}:{}:{}", user_id, now, nonce)),
+                    now
+                );
+                let acct = AccountRecord {
+                    user_id: user_id.clone(),
+                    pid: pid.clone(),
+                    username: guest_uname,
+                    password_salt: String::new(),
+                    password_hash: String::new(),
+                    is_guest: true,
+                    device_id: Some(device_id.to_string()),
+                    auth_session_id: sid.clone(),
+                    created_at: now,
+                    last_login_time: now,
+                    login_count: 1,
+                    reg_plosgn: self.config.default_plosgn,
+                };
+                let persisted = acct.to_persisted();
+                store.insert_account(acct);
+                let cookie_sess =
+                    self.issue_cookie_session(&mut store, &pid, &user_id, device_id, "android");
 
-                    let mut out = JsonObject::new();
-                    out.insert("returnCode", "1");
-                    out.insert("errornu", "0");
-                    out.insert("errordesc", "OK");
-                    out.insert("message", "OK");
-                    out.insert("userID", existing.user_id);
-                    out.insert("pid", existing.pid.as_str());
-                    out.insert("uid", existing.pid);
-                    out.insert("sessionID", sid.as_str());
-                    out.insert("token", sid);
-                    out.insert("accountName", "Guest");
-                    out.insert("newuser", 0);
-                    let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
-                    self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
-                    return resp;
+                let mut out = JsonObject::new();
+                out.insert("returnCode", "2");
+                out.insert("errornu", "0");
+                out.insert("errordesc", "OK");
+                out.insert("message", "Guest created");
+                out.insert("userID", user_id);
+                out.insert("pid", pid.as_str());
+                out.insert("uid", pid);
+                out.insert("sessionID", sid.as_str());
+                out.insert("token", sid);
+                out.insert("accountName", "Guest");
+                out.insert("newuser", 1);
+                let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
+                self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+                (resp, Some(persisted), true)
+            }
+        };
+
+        if let Some(persisted) = persisted {
+            if let Some(backend) = self.persistence_backend() {
+                if is_new {
+                    let _ = backend.on_account_created(&persisted);
+                } else {
+                    let _ = backend.on_account_login(&persisted);
                 }
             }
         }
-
-        let guest_uname = format!("guest_{}", &md5_hex(device_id)[..12]);
-        let user_id = derive_numeric_userid(&format!("guest:{}", device_id));
-        let pid = derive_pid_from_userid(&user_id);
-        let sid = format!(
-            "SID_{}{}",
-            md5_hex(format!("guest_new:{}:{}:{}", user_id, now, nonce)),
-            now
-        );
-        let acct = AccountRecord {
-            user_id: user_id.clone(),
-            pid: pid.clone(),
-            username: guest_uname,
-            password_md5: String::new(),
-            is_guest: true,
-            device_id: Some(device_id.to_string()),
-            auth_session_id: sid.clone(),
-            created_at: now,
-            last_login_time: now,
-            login_count: 1,
-            reg_plosgn: self.config.default_plosgn,
-        };
-        store.insert_account(acct);
-        let cookie_sess =
-            self.issue_cookie_session(&mut store, &pid, &user_id, device_id, "android");
-
-        let mut out = JsonObject::new();
-        out.insert("returnCode", "2");
-        out.insert("errornu", "0");
-        out.insert("errordesc", "OK");
-        out.insert("message", "Guest created");
-        out.insert("userID", user_id);
-        out.insert("pid", pid.as_str());
-        out.insert("uid", pid);
-        out.insert("sessionID", sid.as_str());
-        out.insert("token", sid);
-        out.insert("accountName", "Guest");
-        out.insert("newuser", 1);
-        let mut resp = HttpResponse::json(200, &JsonValue::Object(out));
-        self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
         resp
     }
 
@@ -759,83 +995,118 @@ impl MapiService {
             return HttpResponse::json(200, &JsonValue::Object(err));
         }
 
-        let Ok(mut store) = self.store.write() else {
-            return HttpResponse::text(500, "store lock poisoned");
+        let derived_pid = derive_pid_from_userid(user_id);
+        let fallback_uname = format!("acct_{}", user_id);
+        let needs_store_check = {
+            let Ok(store) = self.store.read() else {
+                return HttpResponse::text(500, "store lock poisoned");
+            };
+            !store.username_by_userid.contains_key(user_id)
+                && !store.username_by_pid.contains_key(user_id)
+                && !store.username_by_pid.contains_key(&derived_pid)
         };
-
-        if self.config.strict_auth_token {
-            let resolved_uid = store
-                .find_account_by_pid(user_id)
-                .map(|a| a.user_id.clone());
-            let valid = store
-                .auth_sessions
-                .get(session_id)
-                .map(|bound_uid| {
-                    bound_uid == user_id
-                        || resolved_uid.as_deref() == Some(bound_uid.as_str())
-                })
-                .unwrap_or(false);
-            if !valid {
-                let mut err = JsonObject::new();
-                err.insert("errornu", "1");
-                err.insert("errordesc", "invalid or expired Platform sessionid");
-                return HttpResponse::json(401, &JsonValue::Object(err));
+        if needs_store_check {
+            if let Some(backend) = self.persistence_backend() {
+                if backend.account_exists_by_pid_or_username(&derived_pid, &fallback_uname) {
+                    let mut err = JsonObject::new();
+                    err.insert("errornu", "1");
+                    err.insert("errordesc", "account already exists");
+                    return HttpResponse::json(401, &JsonValue::Object(err));
+                }
             }
         }
 
-        let now = store.now_secs();
-        let (pid, new_user_flag, prev_login_time, reg_plosgn) =
-            if let Some(acct) = store.find_account_by_userid_or_pid_mut(user_id) {
-                let prev = acct.last_login_time;
-                acct.last_login_time = now;
-                acct.login_count += 1;
-                acct.auth_session_id = session_id.to_string();
-                let pid_cl = acct.pid.clone();
-                let plosgn = acct.reg_plosgn;
-                (pid_cl, 0u64, prev, plosgn)
-            } else {
-                // Dynamically bind unseen Platform / Win32 Guest `userid` (including `win32_guest_0001`).
-                let pid_cl = derive_pid_from_userid(user_id);
-                let acct = AccountRecord {
-                    user_id: user_id.to_string(),
-                    pid: pid_cl.clone(),
-                    username: format!("acct_{}", user_id),
-                    password_md5: String::new(),
-                    is_guest: user_id.starts_with("win32_guest"),
-                    device_id: if uuid.is_empty() {
-                        None
-                    } else {
-                        Some(uuid.to_string())
-                    },
-                    auth_session_id: session_id.to_string(),
-                    created_at: now,
-                    last_login_time: now,
-                    login_count: 1,
-                    reg_plosgn: self.config.default_plosgn,
-                };
-                store.insert_account(acct);
-                (pid_cl, 1u64, now, self.config.default_plosgn)
+        let (resp, persisted, is_new) = {
+            let Ok(mut store) = self.store.write() else {
+                return HttpResponse::text(500, "store lock poisoned");
             };
 
-        store
-            .auth_sessions
-            .insert(session_id.to_string(), user_id.to_string());
-        let cookie_sess = self.issue_cookie_session(&mut store, &pid, user_id, uuid, plname);
+            if self.config.strict_auth_token {
+                let resolved_uid = store
+                    .find_account_by_pid(user_id)
+                    .map(|a| a.user_id.clone());
+                let valid = store
+                    .auth_sessions
+                    .get(session_id)
+                    .map(|bound_uid| {
+                        bound_uid == user_id
+                            || resolved_uid.as_deref() == Some(bound_uid.as_str())
+                    })
+                    .unwrap_or(false);
+                if !valid {
+                    let mut err = JsonObject::new();
+                    err.insert("errornu", "1");
+                    err.insert("errordesc", "invalid or expired Platform sessionid");
+                    return HttpResponse::json(401, &JsonValue::Object(err));
+                }
+            }
 
-        // Exact schema matching `live_capture_filtered.log:57` + `BtPlatformWin32.cpp:1242-1288`:
-        // `{"errornu":"0","uid":"636df6782106606d","errordesc":"OK(1-0)","newuser":0,"lastLoginTime":1795455112,"regPlosgn":2,"env":"online"}`
-        let mut obj = JsonObject::new();
-        obj.insert("errornu", "0");
-        obj.insert("uid", pid.as_str());
-        obj.insert("pid", pid.as_str());
-        obj.insert("errordesc", "OK(1-0)");
-        obj.insert("newuser", new_user_flag);
-        obj.insert("lastLoginTime", prev_login_time);
-        obj.insert("regPlosgn", reg_plosgn);
-        obj.insert("env", "online");
+            let now = store.now_secs();
+            let (pid, new_user_flag, prev_login_time, reg_plosgn, persisted, is_new) =
+                if let Some(acct) = store.find_account_by_userid_or_pid_mut(user_id) {
+                    let prev = acct.last_login_time;
+                    acct.last_login_time = now;
+                    acct.login_count += 1;
+                    acct.auth_session_id = session_id.to_string();
+                    let pid_cl = acct.pid.clone();
+                    let plosgn = acct.reg_plosgn;
+                    let p = acct.to_persisted();
+                    (pid_cl, 0u64, prev, plosgn, p, false)
+                } else {
+                    // Dynamically bind unseen Platform / Win32 Guest `userid` (including `win32_guest_0001`).
+                    let pid_cl = derived_pid;
+                    let acct = AccountRecord {
+                        user_id: user_id.to_string(),
+                        pid: pid_cl.clone(),
+                        username: fallback_uname,
+                        password_salt: String::new(),
+                        password_hash: String::new(),
+                        is_guest: user_id.starts_with("win32_guest"),
+                        device_id: if uuid.is_empty() {
+                            None
+                        } else {
+                            Some(uuid.to_string())
+                        },
+                        auth_session_id: session_id.to_string(),
+                        created_at: now,
+                        last_login_time: now,
+                        login_count: 1,
+                        reg_plosgn: self.config.default_plosgn,
+                    };
+                    let p = acct.to_persisted();
+                    store.insert_account(acct);
+                    (pid_cl, 1u64, now, self.config.default_plosgn, p, true)
+                };
 
-        let mut resp = HttpResponse::json(200, &JsonValue::Object(obj));
-        self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+            store
+                .auth_sessions
+                .insert(session_id.to_string(), user_id.to_string());
+            let cookie_sess = self.issue_cookie_session(&mut store, &pid, user_id, uuid, plname);
+
+            // Exact schema matching `live_capture_filtered.log:57` + `BtPlatformWin32.cpp:1242-1288`:
+            // `{"errornu":"0","uid":"636df6782106606d","errordesc":"OK(1-0)","newuser":0,"lastLoginTime":1795455112,"regPlosgn":2,"env":"online"}`
+            let mut obj = JsonObject::new();
+            obj.insert("errornu", "0");
+            obj.insert("uid", pid.as_str());
+            obj.insert("pid", pid.as_str());
+            obj.insert("errordesc", "OK(1-0)");
+            obj.insert("newuser", new_user_flag);
+            obj.insert("lastLoginTime", prev_login_time);
+            obj.insert("regPlosgn", reg_plosgn);
+            obj.insert("env", "online");
+
+            let mut resp = HttpResponse::json(200, &JsonValue::Object(obj));
+            self.attach_session_cookies(&mut resp, &cookie_sess.session_id);
+            (resp, persisted, is_new)
+        };
+
+        if let Some(backend) = self.persistence_backend() {
+            if is_new {
+                let _ = backend.on_account_created(&persisted);
+            } else {
+                let _ = backend.on_account_login(&persisted);
+            }
+        }
         resp
     }
 

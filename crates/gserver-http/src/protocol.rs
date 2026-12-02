@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::crypto::{hash_password_salted, verify_password_salted};
 use crate::json::{JsonObject, JsonValue};
 use crate::md5::{
     md5_hex, DEFAULT_FALLBACK_SIGN_KEY, DEFAULT_GTSDK_GAME_ID, DEFAULT_AUTH_SECRET, VNSG2_MAPI_APP_KEY,
@@ -226,8 +227,10 @@ pub struct AccountRecord {
     /// 16-hex-char platform `pid` / `uid` (e.g. `"636df6782106606d"`).
     pub pid: String,
     pub username: String,
-    /// Lowercase MD5 hex of the plaintext password (empty for guest-only accounts).
-    pub password_md5: String,
+    /// Per-account hex salt (empty for guest-only or legacy accounts without credentials).
+    pub password_salt: String,
+    /// Salted PBKDF2-HMAC-SHA256 hash of `pass_md5` (empty for guest-only or legacy accounts).
+    pub password_hash: String,
     pub is_guest: bool,
     pub device_id: Option<String>,
     /// Active Platform `sessionID` token (`SID_<hex>`).
@@ -236,6 +239,65 @@ pub struct AccountRecord {
     pub last_login_time: i64,
     pub login_count: u64,
     pub reg_plosgn: u32,
+}
+
+impl AccountRecord {
+    pub fn verify_password_md5(&self, pass_md5: &str) -> bool {
+        if self.is_guest || self.password_salt.is_empty() || self.password_hash.is_empty() {
+            return false;
+        }
+        verify_password_salted(&self.password_salt, &self.password_hash, pass_md5)
+    }
+
+    pub fn to_persisted(&self) -> PersistedAccount {
+        PersistedAccount {
+            user_id: self.user_id.clone(),
+            pid: self.pid.clone(),
+            username: self.username.clone(),
+            password_salt: if self.password_salt.is_empty() {
+                None
+            } else {
+                Some(self.password_salt.clone())
+            },
+            password_hash: if self.password_hash.is_empty() {
+                None
+            } else {
+                Some(self.password_hash.clone())
+            },
+            is_guest: self.is_guest,
+            device_id: self.device_id.clone(),
+            auth_token: self.auth_session_id.clone(),
+            created_at: self.created_at,
+            last_login_time: self.last_login_time,
+            login_count: self.login_count,
+            reg_plosgn: self.reg_plosgn,
+        }
+    }
+}
+
+/// Serializable account credential & metadata DTO bridged between `MapiService` and `PlayerStore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedAccount {
+    pub user_id: String,
+    pub pid: String,
+    pub username: String,
+    pub password_salt: Option<String>,
+    pub password_hash: Option<String>,
+    pub is_guest: bool,
+    pub device_id: Option<String>,
+    pub auth_token: String,
+    pub created_at: i64,
+    pub last_login_time: i64,
+    pub login_count: u64,
+    pub reg_plosgn: u32,
+}
+
+/// Persistence hook allowing `MapiService` to durably save new accounts & login updates and
+/// verify existence against `PlayerStore` across cold restarts.
+pub trait AccountPersistence: Send + Sync {
+    fn on_account_created(&self, acct: &PersistedAccount) -> Result<(), String>;
+    fn on_account_login(&self, acct: &PersistedAccount) -> Result<(), String>;
+    fn account_exists_by_pid_or_username(&self, pid: &str, username: &str) -> bool;
 }
 
 /// Bound HTTP cookie session (`PHPSESSID` & `GSESS_ID`) created during `/phone/login`.
@@ -555,11 +617,14 @@ impl MapiStore {
         // Seed the exact reference account & role from `live_capture_filtered.log`
         // (`congvipxz123`, `userid = 1243831974477471744`, `pid = 636df6782106606d`,
         // role `Kaiaoaoa.s161.s161` Lv.121 VIP 3 on `2900161`).
+        let seeded_salt = "636df6782106606d0000000000000001".to_string();
+        let seeded_hash = hash_password_salted(&seeded_salt, &md5_hex("123456"));
         let seeded_acct = AccountRecord {
             user_id: "1243831974477471744".to_string(),
             pid: "636df6782106606d".to_string(),
             username: "congvipxz123".to_string(),
-            password_md5: md5_hex("123456"),
+            password_salt: seeded_salt,
+            password_hash: seeded_hash,
             is_guest: false,
             device_id: Some("21a23244ed44810da2d40c6d4455e686".to_string()),
             auth_session_id: "SID_56921a50f34cf49824123bfd56a62d70bb1e51795440318446".to_string(),

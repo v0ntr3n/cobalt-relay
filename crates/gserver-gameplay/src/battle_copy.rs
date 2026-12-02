@@ -1532,16 +1532,7 @@ impl CopyCampaignEngine {
         player.execution = player.execution.saturating_sub(exec_cost);
         player.execution_time = now_ts;
         let exp_gain = u64::from(player.level.max(1)) * 60;
-        player.exp += exp_gain;
-        if player.exp >= u64::from(player.level.max(1)) * 200 {
-            player.exp = 0;
-            player.level = (player.level + 1).min(200);
-            let main_hid = player.roster.formation[0];
-            if let Some(mh) = player.roster.heroes.get_mut(&main_hid) {
-                mh.level = player.level;
-                mh.recalculate_stats();
-            }
-        }
+        Self::add_player_exp_with_level_up(player, exp_gain);
 
         let new_stars = pending.sim.stars.max(1);
         let stage_list = if is_tm {
@@ -1646,6 +1637,29 @@ impl CopyCampaignEngine {
         DtoValue::map([("ret", DtoValue::from("ok"))])
     }
 
+    fn add_player_exp_with_level_up(player: &mut PlayerState, exp_gain: u64) {
+        player.exp = player.exp.saturating_add(exp_gain);
+        while player.level < 200 {
+            let threshold = u64::from(player.level.max(1)) * 200;
+            if player.exp >= threshold {
+                player.exp = 0;
+                player.level = (player.level + 1).min(200);
+            } else {
+                break;
+            }
+        }
+        if player.level >= 200 {
+            player.exp = 0;
+        }
+        let main_hid = player.roster.formation[0];
+        if let Some(mh) = player.roster.heroes.get_mut(&main_hid) {
+            if mh.level != player.level {
+                mh.level = player.level;
+                mh.recalculate_stats();
+            }
+        }
+    }
+
     /// Sweeps a 3-star cleared stage (`copy.sweep` / `timeMachineCopy.sweep`, `args = [chapterId, copyId, num, isMultiple]`).
     /// Returns a **top-level 1-indexed `DtoValue::Array`** of per-sweep drop dictionaries so
     /// `CopySweepPanel.lua:79` (`if type(c) == "table" and c[1] then`) displays every sweep round!
@@ -1691,10 +1705,35 @@ impl CopyCampaignEngine {
             }
         }
 
+        let mut all_rewards = Vec::with_capacity(n as usize * 3);
+        let mut round_drops = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let round_drop = [
+                RewardEntry::Copper(1_800),
+                RewardEntry::HeroSoul(50),
+                RewardEntry::Item { tid: 17002, qty: 1 },
+            ];
+            all_rewards.extend_from_slice(&round_drop);
+            round_drops.push(round_drop);
+        }
+
+        // Apply bag/reward grants before mutating execution/exp/level/attacks so `bag_full` rolls back cleanly.
+        let mut pushes = grant_rewards_to_player(player, &all_rewards, now_ts)?;
+
         player.execution -= needed_exec;
         player.execution_time = now_ts;
-        let exp_per_round = u64::from(player.level.max(1)) * 60;
-        player.exp += exp_per_round * u64::from(n);
+        let mut sweep_rounds = Vec::with_capacity(n as usize);
+        for round_drop in round_drops {
+            let exp_per_round = u64::from(player.level.max(1)) * 60;
+            Self::add_player_exp_with_level_up(player, exp_per_round);
+            let mut drop_map = match build_copy_drop_dto(&round_drop) {
+                DtoValue::Map(m) => m,
+                _ => BTreeMap::new(),
+            };
+            drop_map.insert("exp".to_owned(), DtoValue::from(exp_per_round));
+            drop_map.insert("extra".to_owned(), DtoValue::Map(BTreeMap::new()));
+            sweep_rounds.push(DtoValue::Map(drop_map));
+        }
         {
             let chapters = self.ensure_player_chapters(player.uid, is_tm, copy_type);
             if let Some(rec) = chapters
@@ -1707,32 +1746,15 @@ impl CopyCampaignEngine {
             }
         }
 
-        let mut all_rewards = Vec::new();
-        let mut sweep_rounds = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            let round_drop = [
-                RewardEntry::Copper(1_800),
-                RewardEntry::HeroSoul(50),
-                RewardEntry::Item { tid: 17002, qty: 1 },
-            ];
-            all_rewards.extend_from_slice(&round_drop);
-            let mut drop_map = match build_copy_drop_dto(&round_drop) {
-                DtoValue::Map(m) => m,
-                _ => BTreeMap::new(),
-            };
-            drop_map.insert("exp".to_owned(), DtoValue::from(exp_per_round));
-            drop_map.insert("extra".to_owned(), DtoValue::Map(BTreeMap::new()));
-            sweep_rounds.push(DtoValue::Map(drop_map));
-        }
-
-        let mut pushes = grant_rewards_to_player(player, &all_rewards, now_ts)?;
         pushes.insert(
             0,
             PlayerState::build_user_update_push(
                 [
                     ("execution", DtoValue::from(player.execution)),
                     ("execution_time", DtoValue::from(player.execution_time)),
+                    ("level", DtoValue::from(player.level)),
                     ("exp", DtoValue::from(player.exp)),
+                    ("fight_force", DtoValue::from(player.fight_force())),
                 ],
                 now_ts,
             ),
@@ -2045,16 +2067,7 @@ impl CopyCampaignEngine {
             player.execution_time = now_ts;
             let stage_exp = u64::from(player.level.max(1)) * 60;
             total_exp += stage_exp;
-            player.exp += stage_exp;
-            if player.exp >= u64::from(player.level.max(1)) * 200 {
-                player.exp = 0;
-                player.level = (player.level + 1).min(200);
-                let main_hid = player.roster.formation[0];
-                if let Some(mh) = player.roster.heroes.get_mut(&main_hid) {
-                    mh.level = player.level;
-                    mh.recalculate_stats();
-                }
-            }
+            Self::add_player_exp_with_level_up(player, stage_exp);
 
             all_drops.push(RewardEntry::Copper(1_500 + i64::from(stage_idx) * 250));
             all_drops.push(RewardEntry::HeroSoul(50 + u64::from(stage_idx) * 10));
@@ -2083,7 +2096,7 @@ impl CopyCampaignEngine {
             player.execution_time = now_ts;
             let stage_exp = u64::from(player.level.max(1)) * 60;
             total_exp += stage_exp;
-            player.exp += stage_exp;
+            Self::add_player_exp_with_level_up(player, stage_exp);
             all_drops.push(RewardEntry::Copper(1_800));
             all_drops.push(RewardEntry::HeroSoul(50));
             all_drops.push(RewardEntry::Item { tid: 17002, qty: 1 });
@@ -10081,5 +10094,58 @@ mod unit_tests {
         }
         assert!(copy.attack_stage(&p, 1002, 100201, false).is_ok());
         assert!(copy.pass_stage(&mut p, 1002, 100201, TS).is_ok());
+    }
+
+    #[test]
+    fn test_copy_sweep_triggers_level_up_matching_copy_pass() {
+        let mut p = PlayerState::new(9202, "SweepHero", 1);
+        p.level = 11;
+        p.exp = 660;
+        p.execution = 300;
+        let main_hid = p.roster.formation[0];
+        p.roster.heroes.get_mut(&main_hid).unwrap().level = 11;
+        p.roster.heroes.get_mut(&main_hid).unwrap().recalculate_stats();
+        let ff_before = p.fight_force();
+
+        let mut copy = CopyCampaignEngine::new();
+        assert!(copy.attack_stage(&p, 1001, 100101, false).is_ok());
+        assert!(copy.pass_stage(&mut p, 1001, 100101, TS).is_ok());
+        // After 1 pass at lv=11, exp = 660 + 660 = 1320 (< 2200)
+        assert_eq!(p.level, 11);
+        assert_eq!(p.exp, 1320);
+
+        // Build an identical shadow player and run 10 manual copy.pass calls to assert exact parity.
+        let mut p_pass = p.clone();
+        let mut copy_pass = CopyCampaignEngine::new();
+        assert!(copy_pass.attack_stage(&p_pass, 1001, 100101, false).is_ok());
+        assert!(copy_pass.pass_stage(&mut p_pass, 1001, 100101, TS).is_ok());
+        p_pass.level = p.level;
+        p_pass.exp = p.exp;
+        p_pass.execution = p.execution;
+        p_pass.roster.heroes.get_mut(&main_hid).unwrap().level = p.roster.heroes[&main_hid].level;
+        p_pass.roster.heroes.get_mut(&main_hid).unwrap().recalculate_stats();
+        for i in 0..10 {
+            assert!(copy_pass.attack_stage(&p_pass, 1001, 100101, false).is_ok());
+            assert!(copy_pass.pass_stage(&mut p_pass, 1001, 100101, TS + 1 + i).is_ok());
+        }
+
+        // 10 sweeps should cross lv=11 -> lv=12 -> lv=13 -> lv=14 matching 10 pass_stage calls.
+        let (sweep_ret, pushes) = copy.sweep_stage_ext(&mut p, 1001, 100101, 10, TS + 1, false).unwrap();
+        assert_eq!(sweep_ret.as_array().unwrap().len(), 10);
+        assert!(p.level > 11, "sweep must advance level past 11, got {}", p.level);
+        assert_eq!(p.level, 14);
+        assert_eq!(p.exp, 0);
+        assert_eq!(p.level, p_pass.level);
+        assert_eq!(p.exp, p_pass.exp);
+        assert_eq!(p.roster.heroes[&main_hid].level, 14);
+        assert!(p.fight_force() > ff_before);
+
+        let user_push = pushes
+            .iter()
+            .find(|pk| pk.callback_name == "user.updateUser")
+            .expect("user.updateUser push");
+        assert_eq!(user_push.ret.get("level").and_then(DtoValue::as_u32), Some(14));
+        assert_eq!(user_push.ret.get("exp").and_then(DtoValue::as_u64), Some(0));
+        assert!(user_push.ret.get("fight_force").and_then(DtoValue::as_u64).unwrap() > ff_before);
     }
 }

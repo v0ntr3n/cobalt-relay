@@ -163,6 +163,7 @@ impl PlayerStore {
         for rec in wal_scan.records {
             match rec.op {
                 WalOp::UpsertAccount(acc) => {
+                    let acc = *acc;
                     for &uid in acc.characters.values() {
                         if uid >= next_uid {
                             next_uid = uid + 1;
@@ -254,12 +255,22 @@ impl PlayerStore {
         &self.last_recovery
     }
 
+    pub fn accounts(&self) -> &BTreeMap<String, Account> {
+        &self.accounts
+    }
+
     pub fn get_account(&self, pid: &str) -> Option<&Account> {
         self.accounts.get(pid)
     }
 
     pub fn find_account_by_username(&self, username: &str) -> Option<&Account> {
         self.accounts.values().find(|a| a.username == username)
+    }
+
+    pub fn find_account_by_username_ci(&self, username: &str) -> Option<&Account> {
+        self.accounts
+            .values()
+            .find(|a| a.username.eq_ignore_ascii_case(username))
     }
 
     pub fn get_player(&self, uid: u64) -> Option<&PlayerProfile> {
@@ -334,12 +345,72 @@ impl PlayerStore {
             last_login_at: now_ts,
             banned_until: 0,
             ban_reason: None,
+            password_salt: None,
+            password_hash: None,
+            is_guest: None,
+            device_id: None,
+            reg_plosgn: None,
+            login_count: None,
         };
 
-        self.wal.append(now_ts, WalOp::UpsertAccount(acc.clone()))?;
+        self.wal
+            .append(now_ts, WalOp::UpsertAccount(Box::new(acc.clone())))?;
         self.accounts.insert(pid, acc.clone());
         self.write_accounts_snapshot()?;
         Ok(acc)
+    }
+
+    /// Durably inserts a MAPI-registered account (with salted credentials / guest binding) or
+    /// updates login metadata (`last_login_at`, `auth_token`, `login_count`) without EVER
+    /// overwriting existing credentials or `characters`.
+    pub fn upsert_account_from_mapi(&mut self, incoming: Account, now_ts: u64) -> Result<Account> {
+        if incoming.pid.trim().is_empty() || incoming.username.trim().is_empty() {
+            return Err(PlayerError::InvalidParameter(
+                "account pid and username must be non-empty".into(),
+            ));
+        }
+
+        let updated = if let Some(existing) = self.accounts.get(&incoming.pid) {
+            let mut merged = existing.clone();
+            merged.last_login_at = incoming.last_login_at.max(merged.last_login_at);
+            if !incoming.auth_token.is_empty() {
+                merged.auth_token = incoming.auth_token;
+            }
+            if let Some(cnt) = incoming.login_count {
+                merged.login_count = Some(cnt.max(merged.login_count.unwrap_or(0)));
+            }
+            // Only populate credentials/device metadata if the existing record had none;
+            // NEVER overwrite an existing password hash or guest flag.
+            if merged.password_hash.is_none()
+                && merged.is_guest.is_none()
+                && incoming.password_hash.is_some()
+            {
+                merged.password_salt = incoming.password_salt;
+                merged.password_hash = incoming.password_hash;
+                if merged.username.starts_with("acct_") && !incoming.username.is_empty() {
+                    merged.username = incoming.username;
+                }
+                merged.is_guest = incoming.is_guest;
+                if merged.device_id.is_none() {
+                    merged.device_id = incoming.device_id;
+                }
+            }
+            if merged.reg_plosgn.is_none() {
+                merged.reg_plosgn = incoming.reg_plosgn;
+            }
+            merged
+        } else {
+            if self.find_account_by_username_ci(&incoming.username).is_some() {
+                return Err(PlayerError::AccountAlreadyExists(incoming.username));
+            }
+            incoming
+        };
+
+        self.wal
+            .append(now_ts, WalOp::UpsertAccount(Box::new(updated.clone())))?;
+        self.accounts.insert(updated.pid.clone(), updated.clone());
+        self.write_accounts_snapshot()?;
+        Ok(updated)
     }
 
     /// Create a new character (`user.createUser`) with starter gift pack, writing WAL first and then
@@ -402,7 +473,7 @@ impl PlayerStore {
         self.wal
             .append(now_ts, WalOp::UpsertPlayer(Box::new(profile.clone())))?;
         self.wal
-            .append(now_ts, WalOp::UpsertAccount(updated_acc.clone()))?;
+            .append(now_ts, WalOp::UpsertAccount(Box::new(updated_acc.clone())))?;
 
         self.next_uid = uid + 1;
         self.players.insert(uid, profile.clone());

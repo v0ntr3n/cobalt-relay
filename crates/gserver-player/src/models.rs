@@ -406,6 +406,13 @@ pub struct Account {
     pub last_login_at: u64,
     pub banned_until: u64,
     pub ban_reason: Option<String>,
+    /// Optional salted credential fields persisted for MAPI `/api/login/*` across cold restarts.
+    pub password_salt: Option<String>,
+    pub password_hash: Option<String>,
+    pub is_guest: Option<bool>,
+    pub device_id: Option<String>,
+    pub reg_plosgn: Option<u32>,
+    pub login_count: Option<u64>,
 }
 
 impl Account {
@@ -434,6 +441,24 @@ impl Account {
             Some(r) => m.insert("ban_reason".into(), JsonValue::from(r.clone())),
             None => m.insert("ban_reason".into(), JsonValue::Null),
         };
+        if let Some(ref salt) = self.password_salt {
+            m.insert("password_salt".into(), JsonValue::from(salt.clone()));
+        }
+        if let Some(ref hash) = self.password_hash {
+            m.insert("password_hash".into(), JsonValue::from(hash.clone()));
+        }
+        if let Some(is_guest) = self.is_guest {
+            m.insert("is_guest".into(), JsonValue::from(is_guest));
+        }
+        if let Some(ref dev) = self.device_id {
+            m.insert("device_id".into(), JsonValue::from(dev.clone()));
+        }
+        if let Some(plosgn) = self.reg_plosgn {
+            m.insert("reg_plosgn".into(), JsonValue::from(plosgn));
+        }
+        if let Some(cnt) = self.login_count {
+            m.insert("login_count".into(), JsonValue::from(cnt));
+        }
         JsonValue::Object(m)
     }
 
@@ -448,6 +473,12 @@ impl Account {
                 characters.insert(k.clone(), uid);
             }
         }
+        let is_guest = match r.raw().get("is_guest") {
+            None | Some(JsonValue::Null) => None,
+            Some(_) => Some(r.opt_bool("is_guest", false)?),
+        };
+        let reg_plosgn = r.opt_u64_nullable("reg_plosgn")?.map(|v| v as u32);
+        let login_count = r.opt_u64_nullable("login_count")?;
         Ok(Self {
             pid: r.req_str("pid")?,
             qid: r.opt_str("qid")?.unwrap_or_default(),
@@ -458,6 +489,12 @@ impl Account {
             last_login_at: r.opt_u64("last_login_at", 0)?,
             banned_until: r.opt_u64("banned_until", 0)?,
             ban_reason: r.opt_str("ban_reason")?,
+            password_salt: r.opt_str("password_salt")?,
+            password_hash: r.opt_str("password_hash")?,
+            is_guest,
+            device_id: r.opt_str("device_id")?,
+            reg_plosgn,
+            login_count,
         })
     }
 }

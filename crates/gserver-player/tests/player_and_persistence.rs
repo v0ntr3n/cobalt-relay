@@ -2598,3 +2598,70 @@ fn test_wal_cross_guild_world_state_roundtrip() {
     );
     assert!(dir.path.join("cross_guilds.json").exists());
 }
+
+#[test]
+fn test_account_salted_credentials_persist_and_never_overwrite() {
+    let dir = TempTestDir::new("acct_creds");
+    let cfg = StarterPackConfig::default();
+    let pid = "ca9b5d75ebabe08b";
+    let qid = "1234567890123456789";
+    {
+        let mut store = PlayerStore::open(&dir.path, cfg.clone()).unwrap();
+        let acc = gserver_player::Account {
+            pid: pid.into(),
+            qid: qid.into(),
+            username: "probe_vic_a".into(),
+            auth_token: "SID_1".into(),
+            characters: std::collections::BTreeMap::new(),
+            created_at: 1_700_000_000,
+            last_login_at: 1_700_000_000,
+            banned_until: 0,
+            ban_reason: None,
+            password_salt: Some("salt_hex_1234".into()),
+            password_hash: Some("pbkdf2_sha256$1000$deadbeef".into()),
+            is_guest: Some(false),
+            device_id: None,
+            reg_plosgn: Some(2),
+            login_count: Some(1),
+        };
+        store.upsert_account_from_mapi(acc, 1_700_000_000).unwrap();
+
+        // Attempting to upsert again with different credentials must NOT overwrite existing password hash!
+        let attacker_acc = gserver_player::Account {
+            pid: pid.into(),
+            qid: qid.into(),
+            username: "probe_vic_a".into(),
+            auth_token: "SID_2".into(),
+            characters: std::collections::BTreeMap::new(),
+            created_at: 1_700_000_010,
+            last_login_at: 1_700_000_010,
+            banned_until: 0,
+            ban_reason: None,
+            password_salt: Some("attacker_salt".into()),
+            password_hash: Some("attacker_hash".into()),
+            is_guest: Some(false),
+            device_id: None,
+            reg_plosgn: Some(2),
+            login_count: Some(2),
+        };
+        let merged = store
+            .upsert_account_from_mapi(attacker_acc, 1_700_000_010)
+            .unwrap();
+        assert_eq!(merged.password_salt.as_deref(), Some("salt_hex_1234"));
+        assert_eq!(
+            merged.password_hash.as_deref(),
+            Some("pbkdf2_sha256$1000$deadbeef")
+        );
+    }
+
+    // Reopen from snapshot + WAL and verify credentials survived
+    let reopened = PlayerStore::open(&dir.path, cfg).unwrap();
+    let acc = reopened.get_account(pid).expect("persisted account");
+    assert_eq!(acc.username, "probe_vic_a");
+    assert_eq!(acc.password_salt.as_deref(), Some("salt_hex_1234"));
+    assert_eq!(
+        acc.password_hash.as_deref(),
+        Some("pbkdf2_sha256$1000$deadbeef")
+    );
+    assert_eq!(acc.is_guest, Some(false));
+}

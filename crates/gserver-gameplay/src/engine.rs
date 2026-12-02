@@ -525,7 +525,7 @@ impl GameplayEngine {
                     }
                     Ok(ret)
                 }
-                rpc::MAIL_DRAW_ITEMS | "mail.fetchItem" | "tmMail.drawMailItems" | "tmMail.fetchItem" => {
+                rpc::MAIL_DRAW_ITEMS | "mail.fetchItem" => {
                     let mid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.mail_center
@@ -535,13 +535,47 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                rpc::MAIL_DRAW_ALL_ITEMS
-                | "mail.fetchAllItems"
-                | "tmMail.drawAllMailItems"
-                | "tmMail.fetchAllItems" => {
+                "tmMail.drawMailItems" | "tmMail.fetchItem" => {
+                    let mid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.mail_center
+                        .draw_tm_mail_items(player, mid, now_ts)
+                        .or_else(|e| {
+                            if e == "mail_items_not_found" {
+                                self.mail_center.draw_mail_items(player, mid, now_ts)
+                            } else {
+                                Err(e)
+                            }
+                        })
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                rpc::MAIL_DRAW_ALL_ITEMS | "mail.fetchAllItems" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.mail_center
                         .draw_all_mail_items(player, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "tmMail.drawAllMailItems" | "tmMail.fetchAllItems" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.mail_center
+                        .draw_tm_all_mail_items(player, now_ts)
+                        .and_then(|(tm_ret, tm_pushes)| {
+                            let tm_empty = tm_ret
+                                .get("drawn_mids")
+                                .and_then(DtoValue::as_array)
+                                .is_none_or(|a| a.is_empty());
+                            if tm_empty {
+                                self.mail_center.draw_all_mail_items(player, now_ts)
+                            } else {
+                                Ok((tm_ret, tm_pushes))
+                            }
+                        })
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret
@@ -556,21 +590,29 @@ impl GameplayEngine {
                     let offset = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0) as usize;
                     let limit = req.args.get(1).and_then(DtoValue::as_u64).unwrap_or(100) as usize;
                     let tm_res = self.mail_center.get_tm_reward_list(uid, offset, limit, now_ts);
-                    let has_tm = tm_res
-                        .get("list")
-                        .and_then(DtoValue::as_array)
-                        .is_some_and(|a| !a.is_empty());
+                    let has_tm = tm_res.as_array().is_some_and(|a| !a.is_empty());
                     if has_tm {
                         Ok(tm_res)
                     } else {
                         Ok(self.mail_center.get_reward_list(uid, offset, limit, now_ts))
                     }
                 }
-                rpc::REWARD_RECEIVE | "tmReward.receiveReward" => {
+                rpc::REWARD_RECEIVE => {
                     let rid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.mail_center
                         .receive_reward(player, rid, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "tmReward.receiveReward" => {
+                    let rid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.mail_center
+                        .receive_tm_by_rid_arr(player, &[rid], now_ts)
+                        .or_else(|_| self.mail_center.receive_reward(player, rid, now_ts))
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret

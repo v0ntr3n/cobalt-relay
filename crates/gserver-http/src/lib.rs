@@ -20,6 +20,7 @@
 //!   `/phone/loginrole`, `/phone/gethash`, Platform Account / Win32 Guest / custom registration,
 //!   and `/admin/status`.
 
+pub mod crypto;
 pub mod http;
 pub mod json;
 pub mod md5;
@@ -31,6 +32,10 @@ use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
+pub use crypto::{
+    generate_password_salt, hash_password_salted, hmac_sha256, sha256, sha256_hex,
+    verify_password_salted,
+};
 pub use http::{spawn_http_server, HttpHandler, HttpMethod, HttpRequest, HttpResponse, HttpServerConfig, HttpServerHandle};
 pub use json::{parse_json, JsonNumber, JsonObject, JsonParseError, JsonValue};
 pub use md5::{
@@ -39,9 +44,9 @@ pub use md5::{
     DEFAULT_FALLBACK_SIGN_KEY, DEFAULT_GTSDK_GAME_ID, DEFAULT_AUTH_SECRET, VNSG2_MAPI_APP_KEY,
 };
 pub use protocol::{
-    AccountRecord, GameServerEntry, HttpCookieSession, IssuedGameHash, RoleSummary,
-    ScriptPatchEntry, ServerConfig, ServerStatus, VersionPolicy, COOKIE_GAME_SESSION,
-    COOKIE_PHPSESSID,
+    AccountPersistence, AccountRecord, GameServerEntry, HttpCookieSession, IssuedGameHash,
+    PersistedAccount, RoleSummary, ScriptPatchEntry, ServerConfig, ServerStatus, VersionPolicy,
+    COOKIE_GAME_SESSION, COOKIE_PHPSESSID,
 };
 pub use router::MapiService;
 

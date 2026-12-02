@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gserver_data::{
@@ -14,9 +14,9 @@ use gserver_data::{
 use gserver_gameplay::engine::GameplayEngine;
 use gserver_gameplay::mail::RewardEntry;
 use gserver_gameplay::town::TownRoomManager;
-use gserver_http::{MapiService, RoleSummary};
+use gserver_http::{AccountPersistence, MapiService, PersistedAccount, RoleSummary};
 use gserver_player::{
-    is_valid_battle_grid_cell, JsonValue as PlayerJson, PlayerProfile, PlayerStore,
+    is_valid_battle_grid_cell, Account, JsonValue as PlayerJson, PlayerProfile, PlayerStore,
 };
 use gserver_protocol::{encode_s2c_single_frame, S2cEnvelope, ServerTxEncoder, Value};
 use gserver_rpc_catalog::bootstrap::{
@@ -86,6 +86,75 @@ struct WorldInner {
     secondary_grants: Vec<SecondaryGatewayGrant>,
 }
 
+struct WorldMapiPersistence(Weak<ServerWorld>);
+
+fn persisted_to_player_account(acct: &PersistedAccount, now_ts: u64) -> Account {
+    Account {
+        pid: acct.pid.clone(),
+        qid: acct.user_id.clone(),
+        username: acct.username.clone(),
+        auth_token: acct.auth_token.clone(),
+        characters: BTreeMap::new(),
+        created_at: u64::try_from(acct.created_at).unwrap_or(now_ts),
+        last_login_at: u64::try_from(acct.last_login_time).unwrap_or(now_ts),
+        banned_until: 0,
+        ban_reason: None,
+        password_salt: acct.password_salt.clone(),
+        password_hash: acct.password_hash.clone(),
+        is_guest: Some(acct.is_guest),
+        device_id: acct.device_id.clone(),
+        reg_plosgn: Some(acct.reg_plosgn),
+        login_count: Some(acct.login_count),
+    }
+}
+
+impl AccountPersistence for WorldMapiPersistence {
+    fn on_account_created(&self, acct: &PersistedAccount) -> Result<(), String> {
+        let Some(world) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let now_ts = ServerWorld::now_unix_secs();
+        let player_acc = persisted_to_player_account(acct, now_ts);
+        let mut guard = world
+            .inner
+            .lock()
+            .map_err(|_| "world lock poisoned".to_string())?;
+        guard
+            .store
+            .upsert_account_from_mapi(player_acc, now_ts)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn on_account_login(&self, acct: &PersistedAccount) -> Result<(), String> {
+        let Some(world) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let now_ts = ServerWorld::now_unix_secs();
+        let player_acc = persisted_to_player_account(acct, now_ts);
+        let mut guard = world
+            .inner
+            .lock()
+            .map_err(|_| "world lock poisoned".to_string())?;
+        guard
+            .store
+            .upsert_account_from_mapi(player_acc, now_ts)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn account_exists_by_pid_or_username(&self, pid: &str, username: &str) -> bool {
+        let Some(world) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(guard) = world.inner.lock() else {
+            return false;
+        };
+        guard.store.get_account(pid).is_some()
+            || guard.store.find_account_by_username_ci(username).is_some()
+    }
+}
+
 /// Shared dual-protocol server state bridged across the HTTP MAPI listener and TCP Game Server.
 pub struct ServerWorld {
     config: DaemonConfig,
@@ -150,10 +219,27 @@ impl ServerWorld {
         for (pid, roles) in roles_by_pid {
             mapi.set_roles_for_pid(pid, roles);
         }
+        // Hydrate persisted MAPI credentials, guest device bindings, and pid/username uniqueness.
+        for acc in store.accounts().values() {
+            mapi.hydrate_account(PersistedAccount {
+                user_id: acc.qid.clone(),
+                pid: acc.pid.clone(),
+                username: acc.username.clone(),
+                password_salt: acc.password_salt.clone(),
+                password_hash: acc.password_hash.clone(),
+                is_guest: acc.is_guest.unwrap_or(false),
+                device_id: acc.device_id.clone(),
+                auth_token: acc.auth_token.clone(),
+                created_at: acc.created_at as i64,
+                last_login_time: acc.last_login_at as i64,
+                login_count: acc.login_count.unwrap_or(1),
+                reg_plosgn: acc.reg_plosgn.unwrap_or(2),
+            });
+        }
 
-        Ok(Arc::new(Self {
+        let world = Arc::new(Self {
             config,
-            mapi,
+            mapi: Arc::clone(&mapi),
             data_store,
             bxh_snapshot,
             tx_encoder: ServerTxEncoder::new(),
@@ -167,7 +253,9 @@ impl ServerWorld {
                 eval_seq: 0,
                 secondary_grants: Vec::new(),
             }),
-        }))
+        });
+        mapi.set_persistence(Arc::new(WorldMapiPersistence(Arc::downgrade(&world))));
+        Ok(world)
     }
 
     fn collect_all_persisted_profiles(store: &PlayerStore) -> Vec<PlayerProfile> {
@@ -416,16 +504,21 @@ impl ServerWorld {
                     .unwrap_or(raw_server_id)
                     .to_string();
 
-                // Ensure account exists in persistent store
+                // Ensure account exists in persistent store (preserving MAPI credentials if present)
                 if guard.store.get_account(&pid).is_none() {
-                    let uname = format!("acct_{pid}");
-                    let _ = guard.store.register_account(
-                        pid.clone(),
-                        qid.clone(),
-                        uname,
-                        hash.to_string(),
-                        now_ts,
-                    );
+                    if let Some(mapi_acct) = self.mapi.get_account_snapshot_by_pid(&pid) {
+                        let acc = persisted_to_player_account(&mapi_acct, now_ts);
+                        let _ = guard.store.upsert_account_from_mapi(acc, now_ts);
+                    } else {
+                        let uname = format!("acct_{pid}");
+                        let _ = guard.store.register_account(
+                            pid.clone(),
+                            qid.clone(),
+                            uname,
+                            hash.to_string(),
+                            now_ts,
+                        );
+                    }
                 }
 
                 guard.token_seq += 1;

@@ -359,9 +359,15 @@ pub struct MailAndRewardCenter {
     drawn_mids: BTreeMap<u64, BTreeSet<u64>>,
     rewards: BTreeMap<u64, Vec<RewardBundle>>,
     claimed_rids: BTreeMap<u64, BTreeSet<u64>>,
+    linked_rid_by_mid: BTreeMap<(u64, u64), u64>,
+    linked_mid_by_rid: BTreeMap<(u64, u64), u64>,
     tm_mails: BTreeMap<u64, Vec<MailMessage>>,
+    tm_mail_attachments: BTreeMap<(u64, u64), Vec<RewardEntry>>,
+    tm_drawn_mids: BTreeMap<u64, BTreeSet<u64>>,
     tm_rewards: BTreeMap<u64, Vec<RewardBundle>>,
     tm_claimed_rids: BTreeMap<u64, BTreeSet<u64>>,
+    tm_linked_rid_by_mid: BTreeMap<(u64, u64), u64>,
+    tm_linked_mid_by_rid: BTreeMap<(u64, u64), u64>,
     redeemed_codes: BTreeMap<u64, BTreeSet<String>>,
     gift_codes: BTreeMap<String, Vec<RewardEntry>>,
 }
@@ -404,9 +410,15 @@ impl MailAndRewardCenter {
             drawn_mids: BTreeMap::new(),
             rewards: BTreeMap::new(),
             claimed_rids: BTreeMap::new(),
+            linked_rid_by_mid: BTreeMap::new(),
+            linked_mid_by_rid: BTreeMap::new(),
             tm_mails: BTreeMap::new(),
+            tm_mail_attachments: BTreeMap::new(),
+            tm_drawn_mids: BTreeMap::new(),
             tm_rewards: BTreeMap::new(),
             tm_claimed_rids: BTreeMap::new(),
+            tm_linked_rid_by_mid: BTreeMap::new(),
+            tm_linked_mid_by_rid: BTreeMap::new(),
             redeemed_codes: BTreeMap::new(),
             gift_codes,
         }
@@ -470,6 +482,8 @@ impl MailAndRewardCenter {
                 .entry(target_uid)
                 .or_default()
                 .insert(0, rb.clone());
+            self.linked_rid_by_mid.insert((target_uid, mid), rid);
+            self.linked_mid_by_rid.insert((target_uid, rid), mid);
             // `RewardData:onRewardNew(ret)` iterates `for _, reward in pairs(ret)` on `[rb.to_dto()]`!
             pushes.push(PushPacket::new(
                 push::REWARD_NEW,
@@ -518,6 +532,8 @@ impl MailAndRewardCenter {
         let mut pushes = vec![PushPacket::new(PUSH_TM_MAIL_NEW, mail.to_dto(), now_ts)];
 
         let bundle = if !attachments.is_empty() {
+            self.tm_mail_attachments
+                .insert((target_uid, mid), attachments.clone());
             let rid = self.next_rid;
             self.next_rid += 1;
             let rb = RewardBundle {
@@ -532,6 +548,8 @@ impl MailAndRewardCenter {
                 .entry(target_uid)
                 .or_default()
                 .insert(0, rb.clone());
+            self.tm_linked_rid_by_mid.insert((target_uid, mid), rid);
+            self.tm_linked_mid_by_rid.insert((target_uid, rid), mid);
             pushes.push(PushPacket::new(
                 PUSH_TM_REWARD_NEW,
                 DtoValue::array([rb.to_dto()]),
@@ -672,7 +690,8 @@ impl MailAndRewardCenter {
         ])
     }
 
-    /// Draws items attached to a specific mail (`mail.drawMailItems`) idempotently.
+    /// Draws items attached to a specific mail (`mail.drawMailItems`) idempotently,
+    /// cross-marking any paired Reward Center bundle as claimed.
     pub fn draw_mail_items(
         &mut self,
         player: &mut PlayerState,
@@ -688,6 +707,12 @@ impl MailAndRewardCenter {
         };
         let pushes = grant_rewards_to_player(player, &items, now_ts)?;
         self.drawn_mids.entry(uid).or_default().insert(mid);
+        if let Some(&rid) = self.linked_rid_by_mid.get(&(uid, mid)) {
+            self.claimed_rids.entry(uid).or_default().insert(rid);
+            if let Some(rlist) = self.rewards.get_mut(&uid) {
+                rlist.retain(|b| b.rid != rid);
+            }
+        }
         if let Some(list) = self.mails.get_mut(&uid) {
             if let Some(m) = list.iter_mut().find(|m| m.mid == mid) {
                 m.is_read = true;
@@ -707,7 +732,45 @@ impl MailAndRewardCenter {
         Ok((ret, pushes))
     }
 
-    /// Draws all unclaimed mail attachments (`mail.drawAllMailItems`) idempotently.
+    /// Draws items attached to a specific Time Machine mail (`tmMail.drawMailItems`) idempotently,
+    /// cross-marking any paired TM Reward Center bundle as claimed.
+    pub fn draw_tm_mail_items(
+        &mut self,
+        player: &mut PlayerState,
+        mid: u64,
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        let uid = player.uid;
+        if self.tm_drawn_mids.entry(uid).or_default().contains(&mid) {
+            return Err("mail_items_already_drawn");
+        }
+        let Some(items) = self.tm_mail_attachments.get(&(uid, mid)).cloned() else {
+            return Err("mail_items_not_found");
+        };
+        let pushes = grant_rewards_to_player(player, &items, now_ts)?;
+        self.tm_drawn_mids.entry(uid).or_default().insert(mid);
+        if let Some(&rid) = self.tm_linked_rid_by_mid.get(&(uid, mid)) {
+            self.tm_claimed_rids.entry(uid).or_default().insert(rid);
+            if let Some(rlist) = self.tm_rewards.get_mut(&uid) {
+                rlist.retain(|b| b.rid != rid);
+            }
+        }
+        if let Some(list) = self.tm_mails.get_mut(&uid) {
+            if let Some(m) = list.iter_mut().find(|m| m.mid == mid) {
+                m.is_read = true;
+            }
+        }
+        let reward_arr = DtoValue::Array(items.into_iter().map(RewardEntry::to_triplet_dto).collect());
+        let ret = DtoValue::map([
+            ("ret", DtoValue::from("ok")),
+            ("mid", DtoValue::from(mid)),
+            ("reward", reward_arr),
+        ]);
+        Ok((ret, pushes))
+    }
+
+    /// Draws all unclaimed mail attachments (`mail.drawAllMailItems`) idempotently,
+    /// cross-marking any paired Reward Center bundles as claimed.
     pub fn draw_all_mail_items(
         &mut self,
         player: &mut PlayerState,
@@ -740,15 +803,101 @@ impl MailAndRewardCenter {
             all_items.extend(items);
         }
         let pushes = grant_rewards_to_player(player, &all_items, now_ts)?;
-        let drawn_mut = self.drawn_mids.entry(uid).or_default();
+        {
+            let drawn_mut = self.drawn_mids.entry(uid).or_default();
+            for &mid in &mids {
+                drawn_mut.insert(mid);
+            }
+        }
+        let mut newly_claimed_rids = Vec::new();
         for &mid in &mids {
-            drawn_mut.insert(mid);
+            if let Some(&rid) = self.linked_rid_by_mid.get(&(uid, mid)) {
+                self.claimed_rids.entry(uid).or_default().insert(rid);
+                newly_claimed_rids.push(rid);
+            }
+        }
+        if !newly_claimed_rids.is_empty() {
+            if let Some(rlist) = self.rewards.get_mut(&uid) {
+                rlist.retain(|b| !newly_claimed_rids.contains(&b.rid));
+            }
         }
         if let Some(list) = self.mails.get_mut(&uid) {
             for m in list {
                 if mids.contains(&m.mid) {
                     m.is_read = true;
                 }
+            }
+        }
+        if let Some(list) = self.tm_mails.get_mut(&uid) {
+            for m in list {
+                if mids.contains(&m.mid) {
+                    m.is_read = true;
+                }
+            }
+        }
+        let ret = DtoValue::map([
+            ("ret", DtoValue::from("ok")),
+            (
+                "drawn_mids",
+                DtoValue::Array(mids.into_iter().map(DtoValue::from).collect()),
+            ),
+            (
+                "reward",
+                DtoValue::Array(all_items.into_iter().map(RewardEntry::to_triplet_dto).collect()),
+            ),
+        ]);
+        Ok((ret, pushes))
+    }
+
+    /// Draws all unclaimed Time Machine mail attachments (`tmMail.drawAllMailItems`) idempotently.
+    pub fn draw_tm_all_mail_items(
+        &mut self,
+        player: &mut PlayerState,
+        now_ts: u64,
+    ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        let uid = player.uid;
+        let drawn = self.tm_drawn_mids.entry(uid).or_default().clone();
+        let pending: Vec<(u64, Vec<RewardEntry>)> = self
+            .tm_mail_attachments
+            .iter()
+            .filter(|&(&(u, mid), _)| u == uid && !drawn.contains(&mid))
+            .map(|(&(_, mid), items)| (mid, items.clone()))
+            .collect();
+
+        if pending.is_empty() {
+            return Ok((
+                DtoValue::map([
+                    ("ret", DtoValue::from("ok")),
+                    ("drawn_mids", DtoValue::Array(Vec::new())),
+                    ("reward", DtoValue::Array(Vec::new())),
+                ]),
+                Vec::new(),
+            ));
+        }
+
+        let mut all_items = Vec::new();
+        let mut mids = Vec::new();
+        for (mid, items) in pending {
+            mids.push(mid);
+            all_items.extend(items);
+        }
+        let pushes = grant_rewards_to_player(player, &all_items, now_ts)?;
+        {
+            let drawn_mut = self.tm_drawn_mids.entry(uid).or_default();
+            for &mid in &mids {
+                drawn_mut.insert(mid);
+            }
+        }
+        let mut newly_claimed_rids = Vec::new();
+        for &mid in &mids {
+            if let Some(&rid) = self.tm_linked_rid_by_mid.get(&(uid, mid)) {
+                self.tm_claimed_rids.entry(uid).or_default().insert(rid);
+                newly_claimed_rids.push(rid);
+            }
+        }
+        if !newly_claimed_rids.is_empty() {
+            if let Some(rlist) = self.tm_rewards.get_mut(&uid) {
+                rlist.retain(|b| !newly_claimed_rids.contains(&b.rid));
             }
         }
         if let Some(list) = self.tm_mails.get_mut(&uid) {
@@ -816,7 +965,8 @@ impl MailAndRewardCenter {
     }
 
     /// Claims one or more Reward Center bundles (`reward.receiveByRidArr`, `args = [[rid1, rid2, ...]]`)
-    /// idempotently, granting currencies/items/heroes and emitting live update pushes.
+    /// idempotently, granting currencies/items/heroes, emitting live update pushes, and marking any
+    /// paired mail attachments as already drawn.
     pub fn receive_by_rid_arr(
         &mut self,
         player: &mut PlayerState,
@@ -852,6 +1002,12 @@ impl MailAndRewardCenter {
         }
         list.retain(|r| !matched_rids.contains(&r.rid));
 
+        for &rid in &matched_rids {
+            if let Some(&mid) = self.linked_mid_by_rid.get(&(uid, rid)) {
+                self.drawn_mids.entry(uid).or_default().insert(mid);
+            }
+        }
+
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
             (
@@ -862,7 +1018,8 @@ impl MailAndRewardCenter {
         Ok((ret, pushes))
     }
 
-    /// Claims one or more Time Machine Reward Center bundles (`tmReward.receiveByRidArr`).
+    /// Claims one or more Time Machine Reward Center bundles (`tmReward.receiveByRidArr`),
+    /// cross-marking any paired TM mail attachments as drawn.
     pub fn receive_tm_by_rid_arr(
         &mut self,
         player: &mut PlayerState,
@@ -896,6 +1053,12 @@ impl MailAndRewardCenter {
             claimed_set.insert(rid);
         }
         list.retain(|r| !matched_rids.contains(&r.rid));
+
+        for &rid in &matched_rids {
+            if let Some(&mid) = self.tm_linked_mid_by_rid.get(&(uid, rid)) {
+                self.tm_drawn_mids.entry(uid).or_default().insert(mid);
+            }
+        }
 
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
@@ -1048,6 +1211,7 @@ impl MailAndRewardCenter {
         let has_tm_mails = self.tm_mails.contains_key(&uid);
         let has_tm_rewards = self.tm_rewards.contains_key(&uid);
         let has_drawn = self.drawn_mids.get(&uid).is_some_and(|s| !s.is_empty());
+        let has_tm_drawn = self.tm_drawn_mids.get(&uid).is_some_and(|s| !s.is_empty());
         let has_claimed = self.claimed_rids.get(&uid).is_some_and(|s| !s.is_empty());
         let has_tm_claimed = self.tm_claimed_rids.get(&uid).is_some_and(|s| !s.is_empty());
         let has_codes = self.redeemed_codes.get(&uid).is_some_and(|s| !s.is_empty());
@@ -1066,16 +1230,33 @@ impl MailAndRewardCenter {
                 );
             }
         }
+        let mut tm_att_map = BTreeMap::new();
+        for (&(u, mid), entries) in &self.tm_mail_attachments {
+            if u == uid {
+                tm_att_map.insert(
+                    mid.to_string(),
+                    DtoValue::Array(
+                        entries
+                            .iter()
+                            .copied()
+                            .map(RewardEntry::to_triplet_dto)
+                            .collect(),
+                    ),
+                );
+            }
+        }
 
         if !has_mails
             && !has_rewards
             && !has_tm_mails
             && !has_tm_rewards
             && !has_drawn
+            && !has_tm_drawn
             && !has_claimed
             && !has_tm_claimed
             && !has_codes
             && att_map.is_empty()
+            && tm_att_map.is_empty()
         {
             return None;
         }
@@ -1105,6 +1286,11 @@ impl MailAndRewardCenter {
             .get(&uid)
             .map(|s| s.iter().copied().map(DtoValue::from).collect())
             .unwrap_or_default();
+        let tm_drawn_arr: Vec<DtoValue> = self
+            .tm_drawn_mids
+            .get(&uid)
+            .map(|s| s.iter().copied().map(DtoValue::from).collect())
+            .unwrap_or_default();
         let claimed_arr: Vec<DtoValue> = self
             .claimed_rids
             .get(&uid)
@@ -1120,6 +1306,18 @@ impl MailAndRewardCenter {
             .get(&uid)
             .map(|s| s.iter().map(|c| DtoValue::from(c.as_str())).collect())
             .unwrap_or_default();
+        let linked_pairs: Vec<DtoValue> = self
+            .linked_rid_by_mid
+            .iter()
+            .filter(|&(&(u, _), _)| u == uid)
+            .map(|(&(_, mid), &rid)| DtoValue::array([DtoValue::from(mid), DtoValue::from(rid)]))
+            .collect();
+        let tm_linked_pairs: Vec<DtoValue> = self
+            .tm_linked_rid_by_mid
+            .iter()
+            .filter(|&(&(u, _), _)| u == uid)
+            .map(|(&(_, mid), &rid)| DtoValue::array([DtoValue::from(mid), DtoValue::from(rid)]))
+            .collect();
 
         Some(DtoValue::map([
             ("has_mails", DtoValue::Bool(has_mails)),
@@ -1129,11 +1327,15 @@ impl MailAndRewardCenter {
             ("has_rewards", DtoValue::Bool(has_rewards)),
             ("rewards", DtoValue::Array(rewards_arr)),
             ("claimed_rids", DtoValue::Array(claimed_arr)),
+            ("linked_mid_rid", DtoValue::Array(linked_pairs)),
             ("has_tm_mails", DtoValue::Bool(has_tm_mails)),
             ("tm_mails", DtoValue::Array(tm_mails_arr)),
+            ("tm_attachments", DtoValue::Map(tm_att_map)),
+            ("tm_drawn_mids", DtoValue::Array(tm_drawn_arr)),
             ("has_tm_rewards", DtoValue::Bool(has_tm_rewards)),
             ("tm_rewards", DtoValue::Array(tm_rewards_arr)),
             ("tm_claimed_rids", DtoValue::Array(tm_claimed_arr)),
+            ("tm_linked_mid_rid", DtoValue::Array(tm_linked_pairs)),
             ("redeemed_codes", DtoValue::Array(codes_arr)),
         ]))
     }
@@ -1178,10 +1380,30 @@ impl MailAndRewardCenter {
                 }
             }
         }
+        if let Some(att_map) = m.get("tm_attachments").and_then(DtoValue::as_map) {
+            for (k, v) in att_map {
+                if let (Ok(mid), Some(arr)) = (k.parse::<u64>(), v.as_array()) {
+                    let entries: Vec<RewardEntry> = arr
+                        .iter()
+                        .filter_map(RewardEntry::from_triplet_dto)
+                        .collect();
+                    if !entries.is_empty() {
+                        self.tm_mail_attachments.insert((uid, mid), entries);
+                    }
+                    self.next_mid = self.next_mid.max(mid + 1);
+                }
+            }
+        }
         if let Some(arr) = m.get("drawn_mids").and_then(DtoValue::as_array) {
             let set: BTreeSet<u64> = arr.iter().filter_map(DtoValue::as_u64).collect();
             if !set.is_empty() {
                 self.drawn_mids.insert(uid, set);
+            }
+        }
+        if let Some(arr) = m.get("tm_drawn_mids").and_then(DtoValue::as_array) {
+            let set: BTreeSet<u64> = arr.iter().filter_map(DtoValue::as_u64).collect();
+            if !set.is_empty() {
+                self.tm_drawn_mids.insert(uid, set);
             }
         }
         if m.get("has_rewards").and_then(DtoValue::as_bool) == Some(true) {
@@ -1226,6 +1448,117 @@ impl MailAndRewardCenter {
                 self.tm_claimed_rids.insert(uid, set);
             }
         }
+        if let Some(arr) = m.get("linked_mid_rid").and_then(DtoValue::as_array) {
+            for pair in arr {
+                if let Some(items) = pair.as_array() {
+                    if let (Some(mid), Some(rid)) = (
+                        items.first().and_then(DtoValue::as_u64),
+                        items.get(1).and_then(DtoValue::as_u64),
+                    ) {
+                        self.linked_rid_by_mid.insert((uid, mid), rid);
+                        self.linked_mid_by_rid.insert((uid, rid), mid);
+                        self.next_mid = self.next_mid.max(mid + 1);
+                        self.next_rid = self.next_rid.max(rid + 1);
+                    }
+                }
+            }
+        } else if let (Some(mlist), Some(rlist)) = (self.mails.get(&uid), self.rewards.get(&uid)) {
+            // Backwards-compatible inference for snapshots saved prior to `linked_mid_rid`:
+            // pair system mails and reward bundles sharing `recv_time == send_time` and identical items.
+            for mail in mlist {
+                if let Some(att) = self.mail_attachments.get(&(uid, mail.mid)) {
+                    if let Some(rb) = rlist.iter().find(|rb| {
+                        rb.send_time == mail.recv_time
+                            && rb.items == *att
+                            && !self.linked_mid_by_rid.contains_key(&(uid, rb.rid))
+                    }) {
+                        self.linked_rid_by_mid.insert((uid, mail.mid), rb.rid);
+                        self.linked_mid_by_rid.insert((uid, rb.rid), mail.mid);
+                    }
+                }
+            }
+        }
+        if let Some(arr) = m.get("tm_linked_mid_rid").and_then(DtoValue::as_array) {
+            for pair in arr {
+                if let Some(items) = pair.as_array() {
+                    if let (Some(mid), Some(rid)) = (
+                        items.first().and_then(DtoValue::as_u64),
+                        items.get(1).and_then(DtoValue::as_u64),
+                    ) {
+                        self.tm_linked_rid_by_mid.insert((uid, mid), rid);
+                        self.tm_linked_mid_by_rid.insert((uid, rid), mid);
+                        self.next_mid = self.next_mid.max(mid + 1);
+                        self.next_rid = self.next_rid.max(rid + 1);
+                    }
+                }
+            }
+        }
+
+        // Reconcile bidirectional claim state on import.
+        let mut sync_rids = Vec::new();
+        if let Some(drawn) = self.drawn_mids.get(&uid) {
+            for &mid in drawn {
+                if let Some(&rid) = self.linked_rid_by_mid.get(&(uid, mid)) {
+                    sync_rids.push(rid);
+                }
+            }
+        }
+        if !sync_rids.is_empty() {
+            let claimed = self.claimed_rids.entry(uid).or_default();
+            for &rid in &sync_rids {
+                claimed.insert(rid);
+            }
+            if let Some(rlist) = self.rewards.get_mut(&uid) {
+                rlist.retain(|b| !sync_rids.contains(&b.rid));
+            }
+        }
+        let mut sync_mids = Vec::new();
+        if let Some(claimed) = self.claimed_rids.get(&uid) {
+            for &rid in claimed {
+                if let Some(&mid) = self.linked_mid_by_rid.get(&(uid, rid)) {
+                    sync_mids.push(mid);
+                }
+            }
+        }
+        if !sync_mids.is_empty() {
+            let drawn = self.drawn_mids.entry(uid).or_default();
+            for mid in sync_mids {
+                drawn.insert(mid);
+            }
+        }
+
+        let mut tm_sync_rids = Vec::new();
+        if let Some(drawn) = self.tm_drawn_mids.get(&uid) {
+            for &mid in drawn {
+                if let Some(&rid) = self.tm_linked_rid_by_mid.get(&(uid, mid)) {
+                    tm_sync_rids.push(rid);
+                }
+            }
+        }
+        if !tm_sync_rids.is_empty() {
+            let claimed = self.tm_claimed_rids.entry(uid).or_default();
+            for &rid in &tm_sync_rids {
+                claimed.insert(rid);
+            }
+            if let Some(rlist) = self.tm_rewards.get_mut(&uid) {
+                rlist.retain(|b| !tm_sync_rids.contains(&b.rid));
+            }
+        }
+        let mut tm_sync_mids = Vec::new();
+        if let Some(claimed) = self.tm_claimed_rids.get(&uid) {
+            for &rid in claimed {
+                if let Some(&mid) = self.tm_linked_mid_by_rid.get(&(uid, rid)) {
+                    tm_sync_mids.push(mid);
+                }
+            }
+        }
+        if !tm_sync_mids.is_empty() {
+            let drawn = self.tm_drawn_mids.entry(uid).or_default();
+            for mid in tm_sync_mids {
+                drawn.insert(mid);
+            }
+        }
+
         if let Some(arr) = m.get("redeemed_codes").and_then(DtoValue::as_array) {
             let set: BTreeSet<String> = arr
                 .iter()
@@ -1342,5 +1675,122 @@ mod tests {
             .unwrap();
         assert_eq!(tm_claim.get("ret").and_then(DtoValue::as_str), Some("ok"));
         assert_eq!(p.gold, gold0 + 450);
+    }
+
+    #[test]
+    fn mail_and_reward_center_are_mutually_exclusive_in_both_directions_and_across_persist() {
+        // Direction 1: Mail -> Reward blocked (single & draw_all, main & TM, across export/import)
+        let mut center = MailAndRewardCenter::new();
+        let mut p1 = PlayerState::new(2001, "MailFirst", 1);
+        let gold0 = p1.gold;
+
+        let (m1, rb1, _) = center.send_system_mail(
+            2001,
+            1,
+            "Welcome",
+            "Body",
+            vec![RewardEntry::Gold(10_000), RewardEntry::Item { tid: 16012, qty: 10 }],
+            1_700_001_000,
+        );
+        let (m2, rb2, _) = center.send_system_mail(
+            2001,
+            1,
+            "GM Gift",
+            "Body",
+            vec![RewardEntry::Gold(500), RewardEntry::Item { tid: 16012, qty: 3 }],
+            1_700_001_001,
+        );
+        let rid1 = rb1.unwrap().rid;
+        let rid2 = rb2.unwrap().rid;
+
+        let (draw_ret, _) = center.draw_all_mail_items(&mut p1, 1_700_001_010).unwrap();
+        assert_eq!(
+            draw_ret.get("drawn_mids").and_then(DtoValue::as_array).map(<[_]>::len),
+            Some(2)
+        );
+        assert_eq!(p1.gold, gold0 + 10_500);
+        assert_eq!(p1.bag.count_by_tid(16012), 13);
+
+        // Reward Center must be empty and reject paired rids!
+        assert!(center.get_reward_list(2001, 0, 50, 1_700_001_011).as_array().unwrap().is_empty());
+        assert_eq!(
+            center.receive_by_rid_arr(&mut p1, &[rid1, rid2], 1_700_001_012).unwrap_err(),
+            "reward_not_found_or_claimed"
+        );
+        assert_eq!(
+            center.receive_reward(&mut p1, rid1, 1_700_001_013).unwrap_err(),
+            "reward_not_found_or_claimed"
+        );
+        assert_eq!(p1.gold, gold0 + 10_500);
+
+        // Export -> import preserves mutual exclusion
+        let snap1 = center.export_player_state(2001).unwrap();
+        let mut center_reopened = MailAndRewardCenter::new();
+        center_reopened.import_player_state(2001, &snap1);
+        assert!(center_reopened.get_reward_list(2001, 0, 50, 1_700_001_020).as_array().unwrap().is_empty());
+        assert_eq!(
+            center_reopened.receive_by_rid_arr(&mut p1, &[rid1], 1_700_001_021).unwrap_err(),
+            "reward_not_found_or_claimed"
+        );
+        assert_eq!(
+            center_reopened.draw_mail_items(&mut p1, m1.mid, 1_700_001_022).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+        assert_eq!(
+            center_reopened.draw_mail_items(&mut p1, m2.mid, 1_700_001_023).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+
+        // Direction 2: Reward -> Mail blocked (main & TM, across export/import)
+        let mut p2 = PlayerState::new(2002, "RewardFirst", 1);
+        let gold2 = p2.gold;
+        let (m3, rb3, _) = center.send_system_mail(
+            2002,
+            1,
+            "Welcome 2",
+            "Body",
+            vec![RewardEntry::Gold(10_000)],
+            1_700_002_000,
+        );
+        let (tm_m, tm_rb, _) = center.send_tm_system_mail(
+            2002,
+            1,
+            "TM Welcome",
+            "TM Body",
+            vec![RewardEntry::Gold(400)],
+            1_700_002_001,
+        );
+        let rid3 = rb3.unwrap().rid;
+        let tm_rid = tm_rb.unwrap().rid;
+
+        assert!(center.receive_by_rid_arr(&mut p2, &[rid3], 1_700_002_010).is_ok());
+        assert!(center.receive_tm_by_rid_arr(&mut p2, &[tm_rid], 1_700_002_011).is_ok());
+        assert_eq!(p2.gold, gold2 + 10_400);
+
+        assert_eq!(
+            center.draw_mail_items(&mut p2, m3.mid, 1_700_002_012).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+        let (draw_all_2, _) = center.draw_all_mail_items(&mut p2, 1_700_002_013).unwrap();
+        assert!(draw_all_2.get("drawn_mids").and_then(DtoValue::as_array).unwrap().is_empty());
+        assert_eq!(
+            center.draw_tm_mail_items(&mut p2, tm_m.mid, 1_700_002_014).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+        let (tm_draw_all, _) = center.draw_tm_all_mail_items(&mut p2, 1_700_002_015).unwrap();
+        assert!(tm_draw_all.get("drawn_mids").and_then(DtoValue::as_array).unwrap().is_empty());
+        assert_eq!(p2.gold, gold2 + 10_400);
+
+        // Export -> import preserves Reward -> Mail exclusion
+        let snap2 = center.export_player_state(2002).unwrap();
+        center_reopened.import_player_state(2002, &snap2);
+        assert_eq!(
+            center_reopened.draw_mail_items(&mut p2, m3.mid, 1_700_002_020).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+        assert_eq!(
+            center_reopened.draw_tm_mail_items(&mut p2, tm_m.mid, 1_700_002_021).unwrap_err(),
+            "mail_items_already_drawn"
+        );
     }
 }
