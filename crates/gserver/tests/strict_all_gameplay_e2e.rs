@@ -10143,3 +10143,230 @@ fn m4_t3_challenger_3_cross_feature_defects_regression_strict_all() {
     drop(b_client2);
     server2.shutdown();
 }
+
+#[test]
+fn m4_t3_duplicate_rid_intra_batch_grants_strictly_once_and_persists() {
+    let dir = TempDirGuard::new("m4_t3_dup_rid");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
+
+    let dev = "m4t3_dup_rid_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("DupRidHero".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    let user0 = client.call_rpc("user.getUser", vec![], false).ret;
+    let gold0 = user0.get_field("gold").and_then(Value::as_i64).unwrap();
+    let bag0 = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let qty0 = sum_bag_template_count(&bag0, "item", 16012);
+
+    // 1. Welcome bundle via reward.receiveByRidArr([[rid, rid, rid]]) must grant 1x
+    let rl1 = client
+        .call_rpc("reward.getRewardList", vec![Value::Int(0), Value::Int(50)], false)
+        .ret;
+    let Value::Array { dense: b1, .. } = rl1 else {
+        panic!("expected reward array");
+    };
+    assert_eq!(b1.len(), 1);
+    let rid1 = b1[0].get_field("rid").and_then(Value::as_i64).unwrap() as i32;
+    let mails1 = client.call_rpc("mail.getMailList", vec![], false).ret;
+    let Value::Array { dense: m1_arr, .. } = mails1 else {
+        panic!("expected mail array");
+    };
+    let mid1 = m1_arr[0].get_field("mid").and_then(Value::as_i64).unwrap() as i32;
+
+    let dup_claim = client.call_rpc(
+        "reward.receiveByRidArr",
+        vec![Value::dense_array(vec![
+            Value::Int(rid1),
+            Value::Int(rid1),
+            Value::Int(rid1),
+        ])],
+        false,
+    );
+    assert_eq!(dup_claim.err, "ok");
+    match dup_claim.ret.get_field("claimed_rids") {
+        Some(Value::Array { dense, .. }) => {
+            assert_eq!(dense.len(), 1);
+            assert_eq!(dense[0].as_i64(), Some(i64::from(rid1)));
+        }
+        other => panic!("expected 1-element claimed_rids, got {other:?}"),
+    }
+
+    let user1 = client.call_rpc("user.getUser", vec![], false).ret;
+    let gold1 = user1.get_field("gold").and_then(Value::as_i64).unwrap();
+    let bag1 = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let qty1 = sum_bag_template_count(&bag1, "item", 16012);
+    assert_eq!(gold1, gold0 + 10_000);
+    assert_eq!(qty1, qty0 + 10);
+
+    // Paired mail must be marked drawn, and duplicate re-claim rejected
+    assert_eq!(
+        client
+            .call_rpc("mail.drawMailItems", vec![Value::Int(mid1)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "reward.receiveByRidArr",
+                vec![Value::dense_array(vec![Value::Int(rid1), Value::Int(rid1)])],
+                false
+            )
+            .err,
+        "reward_not_found_or_claimed"
+    );
+
+    // 2. GM /mail bundle via tmReward.receiveByRidArr([[rid2, rid2, rid2, rid2]]) must grant 1x
+    assert_eq!(
+        client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/mail 16012 3".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let rl2 = client
+        .call_rpc("reward.getRewardList", vec![Value::Int(0), Value::Int(50)], false)
+        .ret;
+    let Value::Array { dense: b2, .. } = rl2 else {
+        panic!("expected reward array");
+    };
+    assert_eq!(b2.len(), 1);
+    let rid2 = b2[0].get_field("rid").and_then(Value::as_i64).unwrap() as i32;
+    let mails2 = client.call_rpc("mail.getMailList", vec![], false).ret;
+    let Value::Array { dense: m2_arr, .. } = mails2 else {
+        panic!("expected mail array");
+    };
+    let mid2 = m2_arr[0].get_field("mid").and_then(Value::as_i64).unwrap() as i32;
+
+    let tm_dup_claim = client.call_rpc(
+        "tmReward.receiveByRidArr",
+        vec![Value::dense_array(vec![
+            Value::Int(rid2),
+            Value::Int(rid2),
+            Value::Int(rid2),
+            Value::Int(rid2),
+        ])],
+        false,
+    );
+    assert_eq!(tm_dup_claim.err, "ok");
+    match tm_dup_claim.ret.get_field("claimed_rids") {
+        Some(Value::Array { dense, .. }) => {
+            assert_eq!(dense.len(), 1);
+            assert_eq!(dense[0].as_i64(), Some(i64::from(rid2)));
+        }
+        other => panic!("expected 1-element claimed_rids, got {other:?}"),
+    }
+
+    let user2 = client.call_rpc("user.getUser", vec![], false).ret;
+    let gold2 = user2.get_field("gold").and_then(Value::as_i64).unwrap();
+    let bag2 = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let qty2 = sum_bag_template_count(&bag2, "item", 16012);
+    assert_eq!(gold2, gold1 + 500);
+    assert_eq!(qty2, qty1 + 3);
+
+    assert_eq!(
+        client
+            .call_rpc("tmMail.drawMailItems", vec![Value::Int(mid2)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+    assert_eq!(
+        client
+            .call_rpc("mail.drawMailItems", vec![Value::Int(mid2)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+
+    drop(client);
+    server.shutdown();
+
+    // 3. Cold restart must persist 1x balances and keep rid1/rid2 & mid1/mid2 blocked
+    let server2 = RunningServer::start(cfg).expect("cold restart strict_all server");
+    let ticket2 = strict_auth_guest(server2.http_addr, dev);
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc("user.login", vec![ticket2.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let cold_user = client2.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(cold_user.get_field("gold").and_then(Value::as_i64), Some(gold2));
+    let cold_bag = client2.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(sum_bag_template_count(&cold_bag, "item", 16012), qty2);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "reward.receiveByRidArr",
+                vec![Value::dense_array(vec![Value::Int(rid1), Value::Int(rid2)])],
+                false
+            )
+            .err,
+        "reward_not_found_or_claimed"
+    );
+    assert_eq!(
+        client2
+            .call_rpc(
+                "tmReward.receiveByRidArr",
+                vec![Value::dense_array(vec![Value::Int(rid2), Value::Int(rid2)])],
+                false
+            )
+            .err,
+        "reward_not_found_or_claimed"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("mail.drawMailItems", vec![Value::Int(mid1)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("mail.drawMailItems", vec![Value::Int(mid2)], false)
+            .err,
+        "mail_items_already_drawn"
+    );
+
+    drop(client2);
+    server2.shutdown();
+}

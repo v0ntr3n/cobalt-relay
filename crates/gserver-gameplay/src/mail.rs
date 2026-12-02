@@ -982,8 +982,9 @@ impl MailAndRewardCenter {
 
         let mut to_grant = Vec::new();
         let mut matched_rids = Vec::new();
+        let mut seen_rids = BTreeSet::new();
         for &rid in rids {
-            if claimed_set.contains(&rid) {
+            if claimed_set.contains(&rid) || !seen_rids.insert(rid) {
                 continue;
             }
             if let Some(bundle) = list.iter().find(|r| r.rid == rid) {
@@ -1034,8 +1035,9 @@ impl MailAndRewardCenter {
 
         let mut to_grant = Vec::new();
         let mut matched_rids = Vec::new();
+        let mut seen_rids = BTreeSet::new();
         for &rid in rids {
-            if claimed_set.contains(&rid) {
+            if claimed_set.contains(&rid) || !seen_rids.insert(rid) {
                 continue;
             }
             if let Some(bundle) = list.iter().find(|r| r.rid == rid) {
@@ -1790,6 +1792,73 @@ mod tests {
         );
         assert_eq!(
             center_reopened.draw_tm_mail_items(&mut p2, tm_m.mid, 1_700_002_021).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+    }
+
+    #[test]
+    fn receive_by_rid_arr_and_tm_deduplicate_intra_batch_rids() {
+        let mut center = MailAndRewardCenter::new();
+        let mut p = PlayerState::new(3001, "DupGuard", 1);
+        let gold0 = p.gold;
+
+        let (m1, rb1, _) = center.send_system_mail(
+            3001,
+            1,
+            "Welcome",
+            "Body",
+            vec![RewardEntry::Gold(10_000), RewardEntry::Item { tid: 16012, qty: 10 }],
+            1_700_003_000,
+        );
+        let rid1 = rb1.unwrap().rid;
+
+        let (claim_ret, _) = center
+            .receive_by_rid_arr(&mut p, &[rid1, rid1, rid1], 1_700_003_010)
+            .unwrap();
+        let claimed = claim_ret
+            .get("claimed_rids")
+            .and_then(DtoValue::as_array)
+            .unwrap();
+        assert_eq!(claimed, &[DtoValue::from(rid1)]);
+        assert_eq!(p.gold, gold0 + 10_000);
+        assert_eq!(p.bag.count_by_tid(16012), 10);
+        assert!(center.get_reward_list(3001, 0, 50, 1_700_003_011).as_array().unwrap().is_empty());
+        assert_eq!(
+            center.receive_by_rid_arr(&mut p, &[rid1, rid1], 1_700_003_012).unwrap_err(),
+            "reward_not_found_or_claimed"
+        );
+        assert_eq!(
+            center.draw_mail_items(&mut p, m1.mid, 1_700_003_013).unwrap_err(),
+            "mail_items_already_drawn"
+        );
+
+        let (tm_m, tm_rb, _) = center.send_tm_system_mail(
+            3001,
+            1,
+            "TM Gift",
+            "TM Body",
+            vec![RewardEntry::Gold(500), RewardEntry::Item { tid: 16012, qty: 3 }],
+            1_700_003_020,
+        );
+        let tm_rid = tm_rb.unwrap().rid;
+
+        let (tm_claim_ret, _) = center
+            .receive_tm_by_rid_arr(&mut p, &[tm_rid, tm_rid, tm_rid, tm_rid], 1_700_003_030)
+            .unwrap();
+        let tm_claimed = tm_claim_ret
+            .get("claimed_rids")
+            .and_then(DtoValue::as_array)
+            .unwrap();
+        assert_eq!(tm_claimed, &[DtoValue::from(tm_rid)]);
+        assert_eq!(p.gold, gold0 + 10_500);
+        assert_eq!(p.bag.count_by_tid(16012), 13);
+        assert!(center.get_tm_reward_list(3001, 0, 50, 1_700_003_031).as_array().unwrap().is_empty());
+        assert_eq!(
+            center.receive_tm_by_rid_arr(&mut p, &[tm_rid, tm_rid], 1_700_003_032).unwrap_err(),
+            "reward_not_found_or_claimed"
+        );
+        assert_eq!(
+            center.draw_tm_mail_items(&mut p, tm_m.mid, 1_700_003_033).unwrap_err(),
             "mail_items_already_drawn"
         );
     }
