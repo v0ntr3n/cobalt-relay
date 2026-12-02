@@ -3944,6 +3944,80 @@ impl PlayerProfile {
         Ok((returned, delta))
     }
 
+    /// Equip a `TopAnimal` (`Thần Thú Chí Tôn`) into formation `topanimal` slot `1..=6`
+    /// (`formation.addTopAnimal` / `topanimal.addTopAnimal`), enforcing `ItemClass::TopAnimal`
+    /// and normalizing `item_num = 1; gid = 0;` on the equipped copy.
+    pub fn add_top_animal(
+        &mut self,
+        slot: u8,
+        item_id_or_gid: u64,
+    ) -> Result<(Option<u64>, BagDelta)> {
+        if !(1..=6).contains(&slot) {
+            return Err(PlayerError::InvalidFormationSlot(format!(
+                "top_animal slot must be in 1..=6, got {slot}"
+            )));
+        }
+        let gid = self.resolve_bag_gid_by_id_or_gid(item_id_or_gid)?;
+        let item = self.inventory.get_by_gid(gid).cloned().expect("resolved");
+        let (class, _) = classify_template_id(item.item_template_id)?;
+        if class != ItemClass::TopAnimal {
+            return Err(PlayerError::EquipTypeMismatch {
+                slot_type: slot,
+                item_template_id: item.item_template_id,
+            });
+        }
+
+        let (_, mut delta) = self.remove_item_by_gid_with_delta(gid, 1)?;
+        let mut eq_top = item;
+        eq_top.item_num = 1;
+        eq_top.gid = 0;
+
+        let prev = self
+            .formation
+            .topanimal
+            .insert(slot, Some(eq_top))
+            .flatten();
+
+        let prev_id = if let Some(old_top) = prev {
+            let oid = old_top.item_id;
+            let ret = self.inventory.insert_instance(old_top)?;
+            delta.record_item(ret);
+            Some(oid)
+        } else {
+            None
+        };
+
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((prev_id, delta))
+    }
+
+    /// Unequip a `TopAnimal` from `slot` (`1..=6`) back to the `top_animal` bag,
+    /// leaving the unlocked slot as `0` (`None`).
+    pub fn remove_top_animal(&mut self, slot: u8) -> Result<(BagItem, BagDelta)> {
+        if !(1..=6).contains(&slot) {
+            return Err(PlayerError::InvalidFormationSlot(format!(
+                "top_animal slot must be in 1..=6, got {slot}"
+            )));
+        }
+        let item = self
+            .formation
+            .topanimal
+            .get(&slot)
+            .and_then(|o| o.clone())
+            .ok_or_else(|| {
+                PlayerError::ItemNotFound(format!("no top_animal equipped in slot {slot}"))
+            })?;
+
+        let returned = self.inventory.insert_instance(item)?;
+        self.formation.topanimal.insert(slot, None);
+        let mut delta = BagDelta::new();
+        delta.record_item(returned.clone());
+        self.recalculate_fight_force();
+        self.bump_revision();
+        Ok((returned, delta))
+    }
+
     // ========================================================================
     // 6. Hero, Arm, Treasure, Spirit, Awake & GodArm Progression
     // ========================================================================

@@ -290,24 +290,25 @@ fn parse_nonneg_u32_or_default(val: Option<&DtoValue>, default: u32) -> u32 {
 fn parse_pos_and_count(req: &RpcRequest, default_count: u32) -> Result<(u32, u32), &'static str> {
     if let Some(z) = req.arg_zero() {
         let pos = parse_optional_nonneg_dto_u32(Some(z), "invalid_raffle_pos")?.unwrap_or(0);
-        let cnt = req
-            .arg_at_lua0(1)
-            .and_then(DtoValue::as_u32)
-            .filter(|&n| n == 1 || n == 10)
-            .unwrap_or(default_count);
+        let cnt = match parse_optional_positive_dto_u32(req.arg_at_lua0(1), "invalid_raffle_num")? {
+            Some(n) if n == 1 || n == 10 => n,
+            Some(_) => return Err("invalid_raffle_num"),
+            None => default_count,
+        };
         Ok((pos, cnt))
-    } else if req.args.len() == 1 && req.args[0].as_u32() == Some(10) {
+    } else if req.args.len() == 1
+        && parse_optional_nonneg_dto_u32(req.args.first(), "invalid_raffle_pos")? == Some(10)
+    {
         // Legacy 1-arg 10x Red draw (`args = [10]`); real Lua `RaffleProxy` sends `pos` in `{0, 1}`.
         Ok((0, 10))
     } else {
         let pos =
             parse_optional_nonneg_dto_u32(req.args.first(), "invalid_raffle_pos")?.unwrap_or(0);
-        let cnt = req
-            .args
-            .get(1)
-            .and_then(DtoValue::as_u32)
-            .filter(|&n| n == 1 || n == 10)
-            .unwrap_or(default_count);
+        let cnt = match parse_optional_positive_dto_u32(req.args.get(1), "invalid_raffle_num")? {
+            Some(n) if n == 1 || n == 10 => n,
+            Some(_) => return Err("invalid_raffle_num"),
+            None => default_count,
+        };
         Ok((pos, cnt))
     }
 }

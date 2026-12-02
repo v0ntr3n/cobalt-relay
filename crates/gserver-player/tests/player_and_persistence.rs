@@ -2665,3 +2665,77 @@ fn test_account_salted_credentials_persist_and_never_overwrite() {
     );
     assert_eq!(acc.is_guest, Some(false));
 }
+
+#[test]
+fn test_rem7_add_top_animal_enforces_item_class_and_normalizes_count() {
+    let mut cfg = StarterPackConfig::default();
+    cfg.starter_items.clear();
+    let mut p =
+        PlayerProfile::new_character(70099, "pid_rem7", "2900161", 1, "TopAnimalQA", 1_700_000_000, &cfg)
+            .unwrap();
+
+    // Non-TopAnimal items (stackable hero fragment 50_105, weapon 101_001, god_animal 601_001)
+    let frag = p.add_item(50_105, 100, 100).unwrap()[0].clone();
+    let arm = p.add_item(101_001, 1, 100).unwrap()[0].clone();
+    let ga = p.add_item(601_001, 1, 100).unwrap()[0].clone();
+
+    for (label, bad_id, bad_tid) in [
+        ("hero_fragment", frag.item_id, 50_105u32),
+        ("arm", arm.item_id, 101_001u32),
+        ("god_animal", ga.item_id, 601_001u32),
+    ] {
+        let err = p.add_top_animal(1, bad_id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlayerError::EquipTypeMismatch {
+                    slot_type: 1,
+                    item_template_id
+                } if item_template_id == bad_tid
+            ),
+            "expected EquipTypeMismatch for {label}, got {err:?}"
+        );
+    }
+    assert_eq!(p.inventory.count_by_template(50_105), 100);
+    assert_eq!(p.inventory.count_by_template(101_001), 1);
+    assert_eq!(p.inventory.count_by_template(601_001), 1);
+    assert_eq!(p.formation.topanimal.get(&1), None);
+
+    // Invalid slot bounds
+    let ta1 = p.add_item(5_400_001, 1, 110).unwrap()[0].clone();
+    assert!(matches!(
+        p.add_top_animal(0, ta1.item_id).unwrap_err(),
+        PlayerError::InvalidFormationSlot(_)
+    ));
+    assert!(matches!(
+        p.add_top_animal(7, ta1.item_id).unwrap_err(),
+        PlayerError::InvalidFormationSlot(_)
+    ));
+
+    // Even if a bag entry had item_num > 1, equipped copy MUST be normalized to item_num = 1, gid = 0
+    let mut stacked_ta = gserver_player::BagItem::new(0, 99_999_001, 5_400_002, 3, 120).unwrap();
+    stacked_ta.item_num = 3;
+    let inserted_ta = p.inventory.insert_instance(stacked_ta).unwrap();
+    p.add_top_animal(1, inserted_ta.item_id).unwrap();
+    let eq = p
+        .formation
+        .topanimal
+        .get(&1)
+        .and_then(|o| o.as_ref())
+        .expect("equipped topanimal");
+    assert_eq!(eq.item_num, 1);
+    assert_eq!(eq.gid, 0);
+    assert_eq!(p.inventory.count_by_template(5_400_002), 2);
+
+    // Swap with ta1 and then unequip: total counts preserved exactly
+    let (prev_id, _) = p.add_top_animal(1, ta1.item_id).unwrap();
+    assert_eq!(prev_id, Some(99_999_001));
+    assert_eq!(p.inventory.count_by_template(5_400_002), 3);
+    assert_eq!(p.inventory.count_by_template(5_400_001), 0);
+
+    let (removed, _) = p.remove_top_animal(1).unwrap();
+    assert_eq!(removed.item_id, ta1.item_id);
+    assert_eq!(removed.item_num, 1);
+    assert_eq!(p.formation.topanimal.get(&1), Some(&None));
+    assert_eq!(p.inventory.count_by_template(5_400_001), 1);
+}

@@ -3462,16 +3462,8 @@ pub fn try_handle_player_rpc(
             }
             let mut delta = BagDelta::new();
             let res = store.mutate_player(uid, now_ts, |p| {
-                let gid = resolve_bag_gid(p, id as u64)
-                    .ok_or_else(|| PlayerError::ItemNotFound(format!("id={id}")))?;
-                let item = p.inventory.get_by_gid(gid).cloned().unwrap();
-                let (_, d_rem) = p.remove_item_by_gid_with_delta(gid, 1)?;
-                delta.merge(d_rem);
-                if let Some(Some(prev)) = p.formation.topanimal.insert(slot as u8, Some(item)) {
-                    let returned = p.inventory.insert_instance(prev)?;
-                    delta.record_item(returned);
-                }
-                p.recalculate_fight_force();
+                let (_, d) = p.add_top_animal(slot as u8, id as u64)?;
+                delta = d;
                 Ok(())
             });
             if let Err(e) = res {
@@ -3499,12 +3491,8 @@ pub fn try_handle_player_rpc(
             }
             let mut delta = BagDelta::new();
             let res = store.mutate_player(uid, now_ts, |p| {
-                let Some(Some(prev)) = p.formation.topanimal.insert(slot as u8, None) else {
-                    return Err(PlayerError::ItemNotFound("empty topanimal slot".into()));
-                };
-                let returned = p.inventory.insert_instance(prev)?;
-                delta.record_item(returned);
-                p.recalculate_fight_force();
+                let (_, d) = p.remove_top_animal(slot as u8)?;
+                delta = d;
                 Ok(())
             });
             if let Err(e) = res {
@@ -5101,6 +5089,114 @@ mod tests {
         )
         .expect("handled");
         assert_eq!(res_spirit.err(), Some("invalid_spirit_args".to_string()));
+
+        // [REM-7] `formation.addTopAnimal` / `topanimal.addTopAnimal` MUST reject non-TopAnimal items
+        // (no exponential stack duplication) and preserve exact count on valid TopAnimal equip/unequip!
+        store
+            .mutate_player(uid, now_ts, |p| {
+                p.add_item_with_delta(101_001, 1, now_ts)?;
+                p.add_item_with_delta(5_400_001, 1, now_ts)?;
+                Ok(())
+            })
+            .expect("seed arm and topanimal");
+        let (frag_gid, arm_gid, ta_gid, frag_count_before) = {
+            let p = store.get_player(uid).expect("exists");
+            let fg = p
+                .inventory
+                .bags
+                .get(&BagType::Soul)
+                .and_then(|s| s.values().find(|it| it.item_template_id == 50_105))
+                .map(|it| it.gid)
+                .expect("50105 gid");
+            let ag = p
+                .inventory
+                .bags
+                .get(&BagType::Arm)
+                .and_then(|s| s.values().find(|it| it.item_template_id == 101_001))
+                .map(|it| it.gid)
+                .expect("101001 gid");
+            let tg = p
+                .inventory
+                .bags
+                .get(&BagType::TopAnimal)
+                .and_then(|s| s.values().find(|it| it.item_template_id == 5_400_001))
+                .map(|it| it.gid)
+                .expect("5400001 gid");
+            (fg, ag, tg, p.inventory.count_by_template(50_105))
+        };
+
+        for (method, bad_gid) in [
+            ("formation.addTopAnimal", frag_gid),
+            ("topanimal.addTopAnimal", frag_gid),
+            ("formation.addTopAnimal", arm_gid),
+            ("topanimal.addTopAnimal", arm_gid),
+        ] {
+            let rej = try_handle_player_rpc(
+                &mut store,
+                &mut gameplay,
+                &data_store,
+                uid,
+                &RpcRequest::with_seq_id(
+                    method,
+                    17,
+                    vec![Value::Int(1), Value::Int(bad_gid as i32)],
+                    "tok",
+                ),
+                now_ts,
+            )
+            .expect("handled");
+            assert_eq!(
+                rej.err(),
+                Some("equip_type_mismatch".to_string()),
+                "{method} must reject non-TopAnimal gid={bad_gid}"
+            );
+        }
+        assert_eq!(
+            store.get_player(uid).unwrap().inventory.count_by_template(50_105),
+            frag_count_before
+        );
+
+        let eq_ok = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id(
+                "topanimal.addTopAnimal",
+                18,
+                vec![Value::Int(1), Value::Int(ta_gid as i32)],
+                "tok",
+            ),
+            now_ts,
+        )
+        .expect("handled");
+        assert!(eq_ok.is_ok(), "valid topanimal equip failed: {:?}", eq_ok.err());
+        {
+            let p = store.get_player(uid).unwrap();
+            let equipped = p
+                .formation
+                .topanimal
+                .get(&1)
+                .and_then(|o| o.as_ref())
+                .expect("equipped topanimal");
+            assert_eq!(equipped.item_num, 1);
+            assert_eq!(equipped.gid, 0);
+            assert_eq!(p.inventory.count_by_template(5_400_001), 0);
+        }
+        let rem_ok = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id("topanimal.removeTopAnimal", 19, vec![Value::Int(1)], "tok"),
+            now_ts,
+        )
+        .expect("handled");
+        assert!(rem_ok.is_ok(), "topanimal remove failed: {:?}", rem_ok.err());
+        assert_eq!(
+            store.get_player(uid).unwrap().inventory.count_by_template(5_400_001),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

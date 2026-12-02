@@ -11636,3 +11636,177 @@ fn m4_t5_tier5_iter5_rem6_and_truncation_hardening_strict_all() {
     drop(client);
     server.shutdown();
 }
+
+#[test]
+fn m4_t5_tier5_iter6_rem7_rem8_top_animal_and_raffle_strict_all() {
+    let dir = TempDirGuard::new("m4_t5_iter6_rem7_rem8");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    let dev = "m4t5_iter6_rem7_rem8_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter6Rem78QA".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    for gm in [
+        "/level 100",
+        "/gold 50000",
+        "/item 50105 100",
+        "/item 101001 1",
+        "/item 5400001 1",
+    ] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(gm.into())],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    // [REM-7] Non-TopAnimal items (stackable hero fragment 50105 & arm 101001) must be rejected
+    // by `formation.addTopAnimal` & `topanimal.addTopAnimal` without duplicating stacks!
+    let bag_before = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let frag_before = sum_bag_template_count(&bag_before, "heroFrag", 50_105);
+    assert_eq!(frag_before, 100);
+    let (frag_gid, _) = find_bag_entry_by_tid(&bag_before, "heroFrag", 50_105).expect("50105");
+    let (arm_gid, _) = find_bag_entry_by_tid(&bag_before, "arm", 101_001).expect("101001");
+    let (ta_gid, _) = find_bag_entry_by_tid(&bag_before, "top_animal", 5_400_001).expect("5400001");
+
+    for (method, bad_gid) in [
+        ("formation.addTopAnimal", frag_gid),
+        ("topanimal.addTopAnimal", frag_gid),
+        ("formation.addTopAnimal", arm_gid),
+        ("topanimal.addTopAnimal", arm_gid),
+    ] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    method,
+                    vec![Value::Int(1), Value::Int(bad_gid)],
+                    false
+                )
+                .err,
+            "equip_type_mismatch",
+            "{method} must reject non-TopAnimal gid={bad_gid}"
+        );
+    }
+    let bag_after_rej = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(
+        sum_bag_template_count(&bag_after_rej, "heroFrag", 50_105),
+        frag_before
+    );
+    assert_eq!(
+        sum_bag_template_count(&bag_after_rej, "arm", 101_001),
+        1
+    );
+
+    // Valid TopAnimal equip/unequip must preserve exact count
+    assert_eq!(
+        client
+            .call_rpc(
+                "formation.addTopAnimal",
+                vec![Value::Int(1), Value::Int(ta_gid)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let bag_while_eq = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(
+        sum_bag_template_count(&bag_while_eq, "top_animal", 5_400_001),
+        0
+    );
+    assert_eq!(
+        client
+            .call_rpc("formation.removeTopAnimal", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    let bag_after_unequip = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(
+        sum_bag_template_count(&bag_after_unequip, "top_animal", 5_400_001),
+        1
+    );
+
+    // [REM-8] `raffle.raffleHot` and `raffle.raffleRed` must reject invalid 2nd-arg counts
+    // (-5, 999999, 0, "abc", 1.5, 2^32 + 10) without deducting Gold!
+    assert_eq!(
+        client
+            .call_rpc("raffle.raffleHot", vec![Value::Int(0)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("raffle.raffleRed", vec![Value::Int(0)], false)
+            .err,
+        "ok"
+    );
+    let gold_before = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold_num")
+        .and_then(Value::as_i64)
+        .unwrap();
+
+    let bad_counts = [
+        Value::Int(-5),
+        Value::Int(999_999),
+        Value::Int(0),
+        Value::String("abc".into()),
+        Value::Double(1.5),
+        Value::Double(((1i64 << 32) + 10) as f64),
+    ];
+    for method in ["raffle.raffleHot", "raffle.raffleRed", "raffle.multiRaffleHot"] {
+        for bad in &bad_counts {
+            assert_eq!(
+                client
+                    .call_rpc(method, vec![Value::Int(0), bad.clone()], false)
+                    .err,
+                "invalid_raffle_num",
+                "{method} must reject bad count {bad:?}"
+            );
+        }
+    }
+    let gold_after = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold_num")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(gold_after, gold_before);
+
+    drop(client);
+    server.shutdown();
+}

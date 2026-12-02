@@ -1658,4 +1658,102 @@ mod tests {
             assert_eq!(out.response.err, expected_err, "{method} failed");
         }
     }
+
+    #[test]
+    fn rem8_raffle_hot_and_red_reject_invalid_count_without_spending_gold() {
+        let mut eng = make_engine_with_two_players();
+        eng.players.get_mut(&1001).unwrap().gold = 50_000;
+
+        // Exhaust initial free Hot & Red single draws
+        assert_eq!(
+            eng.dispatch(
+                1001,
+                &RpcRequest::new(rpc::RAFFLE_HOT, vec![DtoValue::from(0i32)], 1),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        assert_eq!(
+            eng.dispatch(
+                1001,
+                &RpcRequest::new(rpc::RAFFLE_RED, vec![DtoValue::from(0i32)], 2),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+
+        let gold_before = eng.players[&1001].gold;
+        let bad_counts = [
+            DtoValue::from(-5i32),
+            DtoValue::from(999_999i32),
+            DtoValue::from(0i32),
+            DtoValue::from("abc"),
+            DtoValue::from(1.5f64),
+            DtoValue::from((1i64 << 32) + 10),
+        ];
+
+        for method in [rpc::RAFFLE_HOT, rpc::RAFFLE_MULTI_HOT, rpc::RAFFLE_RED] {
+            for (idx, bad_cnt) in bad_counts.iter().enumerate() {
+                let out = eng.dispatch(
+                    1001,
+                    &RpcRequest::new(method, vec![DtoValue::from(0i32), bad_cnt.clone()], 100 + idx as u32),
+                    NOW,
+                );
+                assert_eq!(
+                    out.response.err, "invalid_raffle_num",
+                    "{method} positional bad_cnt={bad_cnt:?} must reject"
+                );
+                assert_eq!(eng.players[&1001].gold, gold_before);
+
+                let mut lua0_req = RpcRequest::new(method, vec![bad_cnt.clone()], 200 + idx as u32);
+                lua0_req.arg_zero = Some(DtoValue::from(0i32));
+                lua0_req.raw_args = None;
+                let out_lua0 = eng.dispatch(1001, &lua0_req, NOW);
+                assert_eq!(
+                    out_lua0.response.err, "invalid_raffle_num",
+                    "{method} lua0 bad_cnt={bad_cnt:?} must reject"
+                );
+                assert_eq!(eng.players[&1001].gold, gold_before);
+            }
+        }
+
+        // Null / omitted 2nd arg still defaults cleanly to 1 / 10
+        assert_eq!(
+            eng.dispatch(
+                1001,
+                &RpcRequest::new(rpc::RAFFLE_HOT, vec![DtoValue::from(0i32), DtoValue::Null], 300),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        assert_eq!(eng.players[&1001].gold, gold_before - 300);
+        assert_eq!(
+            eng.dispatch(
+                1001,
+                &RpcRequest::new(rpc::RAFFLE_MULTI_HOT, vec![DtoValue::from(0i32), DtoValue::Null], 301),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        assert_eq!(eng.players[&1001].gold, gold_before - 300 - 4_000);
+        assert_eq!(
+            eng.dispatch(
+                1001,
+                &RpcRequest::new(rpc::RAFFLE_RED, vec![DtoValue::from(0i32), DtoValue::Null], 302),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        assert_eq!(eng.players[&1001].gold, gold_before - 300 - 4_000 - 500);
+    }
 }
