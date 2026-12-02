@@ -1851,10 +1851,92 @@ impl ServerWorld {
                 now_i64,
             ),
 
+            "guild.getGuildList" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("count", Value::Int(0)),
+                    ("offset", Value::Int(0)),
+                    ("data", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
             "mine.getSelfInfo" => Self::ok_reply(
                 req,
                 session,
                 Value::map([("selfInfo", Value::empty_array())]),
+                now_i64,
+            ),
+
+            "mine.getMyPageInfo" => {
+                let page_id = req
+                    .args
+                    .get(1)
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
+                    .filter(|&id| id > 0)
+                    .unwrap_or(1001);
+                Self::ok_reply(
+                    req,
+                    session,
+                    Value::map([(page_id.to_string(), Value::empty_array())]),
+                    now_i64,
+                )
+            }
+
+            "mine.getPageInfo" => {
+                let mut page_ids = Vec::new();
+                match req.args.first() {
+                    Some(Value::Array { dense, assoc }) => {
+                        for v in dense.iter().chain(assoc.iter().map(|(_, v)| v)) {
+                            if let Some(id) = v
+                                .as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                                .filter(|&id| id > 0)
+                            {
+                                page_ids.push(id);
+                            }
+                        }
+                    }
+                    Some(v) => {
+                        if let Some(id) = v
+                            .as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                            .filter(|&id| id > 0)
+                        {
+                            page_ids.push(id);
+                        }
+                    }
+                    None => {}
+                }
+                if page_ids.is_empty() {
+                    page_ids.push(1001);
+                }
+                let assoc = page_ids
+                    .into_iter()
+                    .map(|id| (id.to_string(), Value::empty_array()))
+                    .collect();
+                Self::ok_reply(
+                    req,
+                    session,
+                    Value::Array {
+                        dense: Vec::new(),
+                        assoc,
+                    },
+                    now_i64,
+                )
+            }
+
+            "mine.getTechInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("capture_time", Value::Int(0)),
+                    ("opened_tech", Value::empty_array()),
+                ]),
                 now_i64,
             ),
 

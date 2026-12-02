@@ -934,6 +934,14 @@ pub fn extract_player_combat_units(player: &PlayerState) -> Vec<CombatUnit> {
     units
 }
 
+fn normalize_protagonist_utid(utid: u32, uid: u64) -> u32 {
+    if (1..=40).contains(&utid) {
+        utid
+    } else {
+        1 + (uid % 2) as u32
+    }
+}
+
 pub fn build_user_battle_dto(
     uid: u64,
     uname: &str,
@@ -942,10 +950,22 @@ pub fn build_user_battle_dto(
     fight_force: u64,
     dress_id: u32,
 ) -> DtoValue {
+    build_user_battle_dto_with_utid(uid, uname, 1, level, vip, fight_force, dress_id)
+}
+
+pub fn build_user_battle_dto_with_utid(
+    uid: u64,
+    uname: &str,
+    utid: u32,
+    level: u32,
+    vip: u32,
+    fight_force: u64,
+    dress_id: u32,
+) -> DtoValue {
     DtoValue::map([
         ("uid", DtoValue::from(uid)),
         ("uname", DtoValue::from(uname)),
-        ("utid", DtoValue::from(1u32)),
+        ("utid", DtoValue::from(normalize_protagonist_utid(utid, uid))),
         ("level", DtoValue::from(level.max(1))),
         ("vip", DtoValue::from(vip)),
         ("fight_force", DtoValue::from(fight_force)),
@@ -1422,9 +1442,10 @@ impl CopyCampaignEngine {
             RewardEntry::Item { tid: 17002, qty: 1 },
         ];
 
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -2615,9 +2636,10 @@ impl DailyCopyEngine {
             CombatUnit::monster(91_000_002, m2, 1, tier * 3),
         ];
         let drops = Self::point_rewards(copy_type_id, point_id);
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -2831,7 +2853,7 @@ impl BabelTowerEngine {
                             DtoValue::map([
                                 ("uid", DtoValue::from(900_100u64 + u64::from(floor))),
                                 ("uname", DtoValue::from("Trương Liêu")),
-                                ("utid", DtoValue::from(103u32)),
+                                ("utid", DtoValue::from(1u32)),
                                 ("quality", DtoValue::from(5u32)),
                                 ("fight_force", DtoValue::from(5_000u64 * u64::from(floor.max(1)))),
                                 ("dress_id", DtoValue::from(0u32)),
@@ -2985,9 +3007,10 @@ impl BabelTowerEngine {
             0,
             cur_floor * 2,
         )];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -3512,9 +3535,10 @@ impl DotaTowerEngine {
             RewardEntry::Copper(50_000 + i64::from(layer_id) * 5_000),
             RewardEntry::HeroSoul(100),
         ];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -3921,9 +3945,9 @@ impl DotaTowerEngine {
             ("layer", DtoValue::from(my_layer)),
             ("fight_force", DtoValue::from(player.fight_force())),
             ("rank", DtoValue::from(self_rank)),
-            ("utid", DtoValue::from(player.utid.max(1))),
+            ("utid", DtoValue::from(normalize_protagonist_utid(player.utid, player.uid))),
             ("quality", DtoValue::from(5u32)),
-            ("avatar_id", DtoValue::from(player.utid.max(1))),
+            ("avatar_id", DtoValue::from(normalize_protagonist_utid(player.utid, player.uid))),
             ("title_id", DtoValue::from(0u32)),
         ];
         if player.dress_id > 0 {
@@ -4182,9 +4206,10 @@ impl AwakeCopyEngine {
         let t1 = extract_player_combat_units(player);
         let (m1, _) = stage_monster_htids(copy_id);
         let t2 = vec![CombatUnit::monster(94_000_001, m1, 0, player.level.max(1))];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -4300,6 +4325,8 @@ pub struct WorldBossAndRebelEngine {
     pub fiend_max_hp: i64,
     pub fiend_cur_hp: i64,
     boss_damage: BTreeMap<u64, u64>,
+    boss_attack_num: BTreeMap<u64, u32>,
+    boss_last_attack_time: BTreeMap<u64, u64>,
     rebel_players: BTreeMap<u64, RebelPlayerState>,
 }
 
@@ -4317,6 +4344,8 @@ impl WorldBossAndRebelEngine {
             fiend_max_hp: 5_000_000,
             fiend_cur_hp: 5_000_000,
             boss_damage: BTreeMap::new(),
+            boss_attack_num: BTreeMap::new(),
+            boss_last_attack_time: BTreeMap::new(),
             rebel_players: BTreeMap::new(),
         }
     }
@@ -4425,9 +4454,10 @@ impl WorldBossAndRebelEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(95_000_001, 500_101, 0, player.level.max(1))];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -4561,9 +4591,10 @@ impl WorldBossAndRebelEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(95_100_001, 500_101, 0, 50)];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -4578,16 +4609,66 @@ impl WorldBossAndRebelEngine {
         copy_engine.record_battle(sim);
         self.boss_cur_hp = (self.boss_cur_hp - dmg as i64).max(0);
         *self.boss_damage.entry(player.uid).or_insert(0) += dmg;
+        *self.boss_attack_num.entry(player.uid).or_insert(0) += 1;
+        self.boss_last_attack_time.insert(player.uid, now_ts);
         Ok((
             DtoValue::map([
-                ("ret", DtoValue::from("ok")),
+                ("ret", DtoValue::from(1u32)),
                 ("brid", DtoValue::from(brid)),
+                ("atk_hp", DtoValue::from(dmg)),
+                ("attack_time", DtoValue::from(now_ts)),
                 ("damage", DtoValue::from(dmg)),
                 ("boss_hp", DtoValue::from(self.boss_cur_hp)),
+                ("br", DtoValue::Bytes(report_blob.clone())),
                 ("fightRet", DtoValue::Bytes(report_blob)),
             ]),
             pushes,
         ))
+    }
+
+    /// Returns `boss.getFiendInfo` (`BossProxy:parseData` at `BossProxy.lua:62-84`).
+    pub fn get_boss_fiend_info(&self, player: &PlayerState, now_ts: u64) -> DtoValue {
+        let atk_hp = self.boss_damage.get(&player.uid).copied().unwrap_or(0);
+        let atk_num = self.boss_attack_num.get(&player.uid).copied().unwrap_or(0);
+        let attack_time = self
+            .boss_last_attack_time
+            .get(&player.uid)
+            .copied()
+            .unwrap_or(0);
+        DtoValue::map([
+            (
+                "boss",
+                DtoValue::map([
+                    ("boss_id", DtoValue::from(1u32)),
+                    ("id", DtoValue::from(1u32)),
+                    ("hp", DtoValue::from(self.boss_cur_hp.max(0))),
+                    ("max_hp", DtoValue::from(self.boss_max_hp)),
+                    ("maxHp", DtoValue::from(self.boss_max_hp)),
+                    ("level", DtoValue::from(50u32)),
+                    ("va_box_record", DtoValue::Array(Vec::new())),
+                    ("va_kill_uid", DtoValue::Array(Vec::new())),
+                    ("yesterday_list", DtoValue::Array(Vec::new())),
+                    ("gen_time", DtoValue::from(now_ts)),
+                ]),
+            ),
+            (
+                "atker",
+                DtoValue::map([
+                    ("uid", DtoValue::from(player.uid)),
+                    ("va_open_envelope", DtoValue::Array(Vec::new())),
+                    ("is_out_line", DtoValue::from(0u32)),
+                    ("atk_hp", DtoValue::from(atk_hp)),
+                    ("attack_time", DtoValue::from(attack_time)),
+                    ("attack_num", DtoValue::from(atk_num)),
+                    ("buy_num", DtoValue::from(0u32)),
+                    ("rank", DtoValue::from(if atk_hp > 0 { 1u32 } else { 0u32 })),
+                ]),
+            ),
+            ("yesterday_list", DtoValue::Array(Vec::new())),
+            ("envelope_close", DtoValue::from(0u32)),
+            ("open_gold_list", DtoValue::Array(Vec::new())),
+            ("open_gold_min", DtoValue::from(0u32)),
+        ])
     }
 
     /// Returns `fiend.getFiendInfo` / `fiend.enter` (`FiendData:parseData` at `FiendData.lua:44-57`).
@@ -4610,6 +4691,7 @@ impl WorldBossAndRebelEngine {
                     ("id", DtoValue::from(1u32)),
                     ("fiend_id", DtoValue::from(1u32)),
                     ("hp", DtoValue::from(self.fiend_cur_hp.max(0))),
+                    ("max_hp", DtoValue::from(self.fiend_max_hp)),
                     ("maxHp", DtoValue::from(self.fiend_max_hp)),
                     ("gen_time", DtoValue::from(now_ts)),
                 ]),
@@ -4620,6 +4702,11 @@ impl WorldBossAndRebelEngine {
                     ("his_max_damage", DtoValue::from(1u64)),
                     ("cd_time", DtoValue::from(0u64)),
                     ("atk_num", DtoValue::from(5u32)),
+                    ("buy_num", DtoValue::from(0u32)),
+                    ("total_atk_hp", DtoValue::from(0u64)),
+                    ("rank", DtoValue::from(0u32)),
+                    ("atk_time", DtoValue::from(0u64)),
+                    ("max_atk_hp", DtoValue::from(0u64)),
                 ]),
             ),
         ])
@@ -4658,17 +4745,22 @@ impl DiscoverEngine {
         ])
     }
 
+    fn discover_monster_id(city_id: u32) -> u32 {
+        ((city_id.saturating_sub(1)) % 5) + 1
+    }
+
     /// Returns `discover.getDiscover` (`args = [cityId]`) so clicking a city never hangs `DataLoading`!
     pub fn get_discover(&self, uid: u64, city_id: u32) -> DtoValue {
         let is_pass = self
             .passed_cities
             .get(&uid)
             .is_some_and(|s| s.contains(&city_id));
+        let monster_id = Self::discover_monster_id(city_id);
         DtoValue::map([
             ("city_id", DtoValue::from(city_id)),
             ("cur_hp", DtoValue::from(10_000i64)),
             ("max_hp", DtoValue::from(10_000i64)),
-            ("monster_id", DtoValue::from(1_010_111u32)),
+            ("monster_id", DtoValue::from(monster_id)),
             ("attack_times", DtoValue::from(0u32)),
             ("kill_num", DtoValue::from(0u32)),
             ("is_pass", DtoValue::from(u32::from(is_pass))),
@@ -4688,9 +4780,10 @@ impl DiscoverEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(96_000_001, 1_010_111, 0, player.level.max(1))];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -4698,7 +4791,11 @@ impl DiscoverEngine {
         );
         let u2 = build_user_battle_dto(0, &format!("Thủ Quân_{city_id}"), player.level.max(1), 0, 5_000, 0);
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
-        let dto = sim.server_attack_dto.clone();
+        let mut dto = sim.server_attack_dto.clone();
+        let dmg = (player.fight_force() / 10).max(1_000);
+        if let DtoValue::Map(ref mut m) = dto {
+            m.insert("damage".to_owned(), DtoValue::from(dmg));
+        }
         copy_engine.record_battle(sim);
         Ok(dto)
     }
@@ -4714,6 +4811,7 @@ impl DiscoverEngine {
         }
         let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(20_000)], now_ts)?;
         self.passed_cities.entry(player.uid).or_default().insert(city_id);
+        let monster_id = Self::discover_monster_id(city_id);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -4721,7 +4819,7 @@ impl DiscoverEngine {
                     "new",
                     DtoValue::map([
                         ("cur_hp", DtoValue::from(10_000i64)),
-                        ("monster_id", DtoValue::from(1_010_111u32)),
+                        ("monster_id", DtoValue::from(monster_id)),
                     ]),
                 ),
             ]),
@@ -4850,9 +4948,10 @@ impl DevilCopyEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(97_000_001, 600_101, 0, stage_id * 10)];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -4887,9 +4986,10 @@ impl DevilCopyEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(97_000_002, 600_101, 0, stage_id)];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -5031,9 +5131,10 @@ impl SoaringCopyEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(98_000_001, 600_102, 0, stage_id * 10)];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -5068,9 +5169,10 @@ impl SoaringCopyEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(98_000_002, 600_102, 0, stage_id)];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -5165,15 +5267,21 @@ pub struct ArenaCompetitor {
     pub fight_force: u64,
     pub position: u32,
     pub is_npc: bool,
+    pub utid: u32,
     pub lead_htid: u32,
 }
 
 impl ArenaCompetitor {
+    pub fn protagonist_utid(&self) -> u32 {
+        normalize_protagonist_utid(self.utid, self.uid)
+    }
+
     pub fn to_dto(&self) -> DtoValue {
         DtoValue::map([
             ("uid", DtoValue::from(self.uid)),
             ("uname", DtoValue::from(self.uname.as_str())),
-            ("utid", DtoValue::from(self.lead_htid.max(1))),
+            ("utid", DtoValue::from(self.protagonist_utid())),
+            ("htid", DtoValue::from(self.lead_htid.max(1))),
             ("level", DtoValue::from(self.level)),
             ("quality", DtoValue::from(4u32)),
             ("dress_id", DtoValue::from(0u32)),
@@ -5228,6 +5336,7 @@ impl ArenaEngine {
                 fight_force: 3_000 + u64::from(16 - pos) * 1_200,
                 position: pos,
                 is_npc: true,
+                utid: 1 + (npc_uid % 2) as u32,
                 lead_htid,
             };
             ladder.insert(pos, comp);
@@ -5300,6 +5409,7 @@ impl ArenaEngine {
                 fight_force,
                 position,
                 is_npc: true,
+                utid: normalize_protagonist_utid(lead_htid, uid),
                 lead_htid: resolved_htid,
             };
             self.ladder.insert(position, comp);
@@ -5309,11 +5419,13 @@ impl ArenaEngine {
 
     pub fn ensure_registered(&mut self, player: &PlayerState) -> u32 {
         let lead_htid = Self::resolve_player_lead_htid(player);
+        let utid = normalize_protagonist_utid(player.utid, player.uid);
         if let Some(&pos) = self.uid_to_pos.get(&player.uid) {
             if let Some(entry) = self.ladder.get_mut(&pos) {
                 entry.uname = player.uname.clone();
                 entry.level = player.level;
                 entry.fight_force = player.fight_force();
+                entry.utid = utid;
                 entry.lead_htid = lead_htid;
             }
             self.history_min_pos
@@ -5330,6 +5442,7 @@ impl ArenaEngine {
             fight_force: player.fight_force(),
             position: next_pos,
             is_npc: false,
+            utid,
             lead_htid,
         };
         self.ladder.insert(next_pos, comp);
@@ -5480,17 +5593,19 @@ impl ArenaEngine {
             0,
             defender.level,
         )];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
             player.dress_id,
         );
-        let u2 = build_user_battle_dto(
+        let u2 = build_user_battle_dto_with_utid(
             defender.uid,
             &defender.uname,
+            defender.protagonist_utid(),
             defender.level,
             0,
             defender.fight_force,
@@ -5738,7 +5853,7 @@ impl ArenaEngine {
                     ("server_id", DtoValue::from(server_num)),
                     ("uid", DtoValue::from(c.uid)),
                     ("pid", DtoValue::from(format!("pid_{}", c.uid))),
-                    ("utid", DtoValue::from(c.lead_htid.max(1))),
+                    ("utid", DtoValue::from(c.protagonist_utid())),
                     ("uname", DtoValue::from(c.uname.as_str())),
                     ("level", DtoValue::from(c.level)),
                     ("fight_force", DtoValue::from(c.fight_force)),
@@ -5821,7 +5936,7 @@ impl ArenaEngine {
                     ("server_id", DtoValue::from(server_num)),
                     ("uid", DtoValue::from(c.uid)),
                     ("pid", DtoValue::from(format!("pid_{}", c.uid))),
-                    ("utid", DtoValue::from(c.lead_htid.max(1))),
+                    ("utid", DtoValue::from(c.protagonist_utid())),
                     ("uname", DtoValue::from(c.uname.as_str())),
                     ("level", DtoValue::from(c.level)),
                     ("fight_force", DtoValue::from(c.fight_force)),
@@ -5928,9 +6043,10 @@ impl ArenaEngine {
         let t1 = extract_player_combat_units(player);
         let (t_uid, t_name, t_level, t_fc, _t_htid, t2) =
             self.resolve_tm_target(target_pid, player.level, all_players);
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -6035,9 +6151,10 @@ impl ArenaEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(890_001, 401, 0, player.level.max(1))];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -6096,7 +6213,10 @@ impl ArenaEngine {
                 uid: comp.uid,
                 defend_num,
                 uname: p_info.map_or_else(|| comp.uname.clone(), |p| p.uname.clone()),
-                utid: p_info.map_or(comp.lead_htid.max(1), |p| p.utid.max(1)),
+                utid: p_info.map_or_else(
+                    || comp.protagonist_utid(),
+                    |p| normalize_protagonist_utid(p.utid, p.uid),
+                ),
                 fight_force: p_info.map_or(comp.fight_force, PlayerState::fight_force),
                 dress_id: p_info.map_or(0, |p| p.dress_id),
                 pos,
@@ -6140,9 +6260,9 @@ impl ArenaEngine {
             ("defend_num", DtoValue::from(my_defend)),
             ("fight_force", DtoValue::from(player.fight_force())),
             ("rank", DtoValue::from(self_rank)),
-            ("utid", DtoValue::from(player.utid.max(1))),
+            ("utid", DtoValue::from(normalize_protagonist_utid(player.utid, player.uid))),
             ("quality", DtoValue::from(5u32)),
-            ("avatar_id", DtoValue::from(player.utid.max(1))),
+            ("avatar_id", DtoValue::from(normalize_protagonist_utid(player.utid, player.uid))),
             ("title_id", DtoValue::from(0u32)),
         ];
         if player.dress_id > 0 {
@@ -6323,7 +6443,7 @@ impl ArenaEngine {
                     ("pid", DtoValue::from(other.pid.as_str())),
                     ("uname", DtoValue::from(other.uname.as_str())),
                     ("level", DtoValue::from(other.level)),
-                    ("utid", DtoValue::from(other.utid.max(1))),
+                    ("utid", DtoValue::from(normalize_protagonist_utid(other.utid, other.uid))),
                     ("fc", DtoValue::from(fc)),
                     ("fight_force", DtoValue::from(fc)),
                     ("vip", DtoValue::from(other.vip)),
@@ -6358,7 +6478,7 @@ impl ArenaEngine {
             return assemble_root(user_info, pos_map, all_heros);
         }
 
-        let (t_uid, t_name, t_level, t_fc, t_htid) = parsed_uid
+        let (t_uid, t_name, t_level, t_fc, t_utid, t_htid) = parsed_uid
             .and_then(|id| self.uid_to_pos.get(&id).and_then(|pos| self.ladder.get(pos)))
             .or_else(|| self.ladder.get(&1))
             .map_or_else(
@@ -6368,6 +6488,7 @@ impl ArenaEngine {
                         "Lôi Chủ Thời Không".to_owned(),
                         fallback_player.level.max(1),
                         8_000u64,
+                        1u32,
                         401u32,
                     )
                 },
@@ -6377,6 +6498,7 @@ impl ArenaEngine {
                         c.uname.clone(),
                         c.level.max(1),
                         c.fight_force,
+                        c.protagonist_utid(),
                         c.lead_htid.max(1),
                     )
                 },
@@ -6390,7 +6512,7 @@ impl ArenaEngine {
                 ("pid", DtoValue::from(format!("pid_{t_uid}"))),
                 ("uname", DtoValue::from(t_name)),
                 ("level", DtoValue::from(t_level)),
-                ("utid", DtoValue::from(t_htid)),
+                ("utid", DtoValue::from(t_utid)),
                 ("fc", DtoValue::from(t_fc)),
                 ("fight_force", DtoValue::from(t_fc)),
                 ("vip", DtoValue::from(0u32)),
@@ -6452,6 +6574,7 @@ impl ArenaEngine {
                 ("uname", DtoValue::from(c.uname.as_str())),
                 ("level", DtoValue::from(c.level)),
                 ("fight_force", DtoValue::from(c.fight_force)),
+                ("utid", DtoValue::from(c.protagonist_utid())),
                 ("lead_htid", DtoValue::from(c.lead_htid)),
             ])
         });
@@ -6504,6 +6627,10 @@ impl ArenaEngine {
                         .unwrap_or(1000),
                     position: pos,
                     is_npc: false,
+                    utid: comp_m
+                        .get("utid")
+                        .and_then(DtoValue::as_u32)
+                        .map_or_else(|| normalize_protagonist_utid(0, uid), |u| normalize_protagonist_utid(u, uid)),
                     lead_htid: comp_m
                         .get("lead_htid")
                         .and_then(DtoValue::as_u32)
@@ -7530,9 +7657,10 @@ impl SuperMapEngine {
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(90_000_001, 100_101, 0, player.level.max(1))];
-        let u1 = build_user_battle_dto(
+        let u1 = build_user_battle_dto_with_utid(
             player.uid,
             &player.uname,
+            player.utid,
             player.level,
             player.vip,
             player.fight_force(),
@@ -9724,7 +9852,16 @@ mod unit_tests {
             .is_some());
         let _ = boss_rebel.attack_rebel(&mut p, 1, 1, &mut copy_eng, TS).unwrap();
         assert!(boss_rebel.get_boss_data(&p, TS).get("atker").is_some());
-        assert!(boss_rebel.get_fiend_info(TS).get("fiend").is_some());
+        let boss_fiend = boss_rebel.get_boss_fiend_info(&p, TS);
+        assert!(boss_fiend.get("boss").and_then(|b| b.get("va_kill_uid")).is_some());
+        assert!(boss_fiend.get("atker").and_then(|a| a.get("va_open_envelope")).is_some());
+        let (boss_atk, _) = boss_rebel.attack_boss(&mut p, &mut copy_eng, TS).unwrap();
+        assert_eq!(boss_atk.get("ret").and_then(DtoValue::as_u32), Some(1));
+        assert!(boss_atk.get("atk_hp").and_then(DtoValue::as_u64).unwrap_or(0) > 0);
+        assert!(boss_atk.get("br").is_some());
+        let fiend_info = boss_rebel.get_fiend_info(TS);
+        assert!(fiend_info.get("fiend").and_then(|f| f.get("max_hp")).is_some());
+        assert!(fiend_info.get("atker").and_then(|a| a.get("total_atk_hp")).is_some());
 
         // 5. AwakeCopy, Discover, DevilCopy, SoaringCopy
         let mut awake = AwakeCopyEngine::default();
@@ -9732,7 +9869,11 @@ mod unit_tests {
         let _ = awake.quick_battle(&mut p, 1, &mut copy_eng, TS).unwrap();
 
         let mut disc = DiscoverEngine::default();
-        assert!(disc.get_discover(1001, 1).get("cur_hp").is_some());
+        let disc_info = disc.get_discover(1001, 1);
+        assert!(disc_info.get("cur_hp").is_some());
+        assert_eq!(disc_info.get("monster_id").and_then(DtoValue::as_u32), Some(1));
+        let disc_atk = disc.attack(&p, 1, &mut copy_eng).unwrap();
+        assert!(disc_atk.get("damage").and_then(DtoValue::as_u64).unwrap_or(0) > 0);
         disc.patrol(1001, 1, TS).unwrap();
         let _ = disc.receive_patrol_reward(&mut p, 1, TS + 60).unwrap();
 
@@ -9767,6 +9908,15 @@ mod unit_tests {
             .and_then(|r| r.get("reward_time"))
             .and_then(DtoValue::as_u64)
             .is_some());
+        for comp in enter
+            .get("res")
+            .and_then(|r| r.get("top10"))
+            .and_then(DtoValue::as_array)
+            .unwrap()
+        {
+            let utid = comp.get("utid").and_then(DtoValue::as_u32).unwrap_or(0);
+            assert!((1..=2).contains(&utid), "NPC arena utid must be 1 or 2, got {utid}");
+        }
         let (ch_ret, _, _) = arena.challenge(&mut p, 15, &mut copy_eng, TS).unwrap();
         assert!(ch_ret.get("draw").is_some());
         assert!(ch_ret.get("top10").and_then(DtoValue::as_array).is_some());

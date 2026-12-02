@@ -1992,7 +1992,10 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "boss.getFiendInfo" | "fiend.getFiendInfo" | "fiend.enter" => {
+                "boss.getFiendInfo" => Ok(self
+                    .world_boss_rebel
+                    .get_boss_fiend_info(&self.players[&uid], now_ts)),
+                "fiend.getFiendInfo" | "fiend.enter" => {
                     Ok(self.world_boss_rebel.get_fiend_info(now_ts))
                 }
 
