@@ -1489,4 +1489,44 @@ mod tests {
         }
         assert_eq!(eng.players[&1001].gold, gold_before);
     }
+
+    #[test]
+    fn cb4_engine_buy_rpcs_and_copy_ids_reject_invalid_and_overflow_inputs() {
+        let mut eng = make_engine_with_two_players();
+        let gold_before = eng.players[&1001].gold;
+        for method in [
+            "awakeCopy.buyNum",
+            "rebel.buyRebelAtkNum",
+            "devilCopy.buyAttackTimes",
+            "soaringCopy.buyAttackTimes",
+        ] {
+            for bad_val in [
+                DtoValue::from(0i32),
+                DtoValue::from(-5i32),
+                DtoValue::from("abc"),
+                DtoValue::from(1i64 << 32),
+                DtoValue::from((1i64 << 32) + 1),
+            ] {
+                let out = eng.dispatch(1001, &RpcRequest::new(method, vec![bad_val], 11), NOW);
+                assert_eq!(out.response.err, "invalid_buy_num", "{method} failed to reject");
+            }
+        }
+        assert_eq!(eng.players[&1001].gold, gold_before);
+
+        // copy.attack / copy.pass must NOT truncate (2^32 + 1001) to 1001 via `as u32`
+        let truncated_chap = DtoValue::from((1i64 << 32) + 1001);
+        let truncated_stage = DtoValue::from((1i64 << 32) + 100101);
+        for (method, args) in [
+            ("copy.attack", vec![truncated_chap.clone(), DtoValue::from(100101i32)]),
+            ("copy.attack", vec![DtoValue::from(1001i32), truncated_stage.clone()]),
+            ("copy.pass", vec![truncated_chap, DtoValue::from(100101i32)]),
+            ("copy.pass", vec![DtoValue::from(1001i32), truncated_stage]),
+        ] {
+            let out = eng.dispatch(1001, &RpcRequest::new(method, args, 12), NOW);
+            assert_eq!(
+                out.response.err, "invalid_copy_stage",
+                "{method} must reject >u32::MAX IDs without truncation"
+            );
+        }
+    }
 }

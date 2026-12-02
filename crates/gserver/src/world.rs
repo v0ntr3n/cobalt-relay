@@ -1265,12 +1265,16 @@ impl ServerWorld {
                 let gp_dto = guard.gameplay.copy.get_chapter_ext(uid, chap_id, copy_is_tm);
                 let mut ret_val = dto_to_amf3(&gp_dto, true);
                 // Populate `va_copy` required by `CopyInfoDataController` & `MainScene:isGuideFirstFight`!
-                let first_stage = format!("{chap_id}01");
+                // Scope first-fight tutorial synthesis strictly to chapter 1001 (`100101`).
                 let mut va_copy_entries: Vec<(String, Value)> = Vec::new();
                 if let Some(info_map) = gp_dto.get("va_copy_info").and_then(|v| v.as_map()) {
                     for (stage_k, rec) in info_map {
                         let raw_stars = rec.get("star").and_then(|s| s.as_i64()).unwrap_or(0);
-                        let stars = if !copy_is_tm && stage_k == &first_stage && raw_stars == 0 {
+                        let stars = if !copy_is_tm
+                            && chap_id == 1001
+                            && stage_k == "100101"
+                            && raw_stars == 0
+                        {
                             3
                         } else {
                             raw_stars
@@ -1301,9 +1305,12 @@ impl ServerWorld {
                         ));
                     }
                 }
-                if !copy_is_tm && !va_copy_entries.iter().any(|(k, _)| k == &first_stage) {
+                if !copy_is_tm
+                    && chap_id == 1001
+                    && !va_copy_entries.iter().any(|(k, _)| k == "100101")
+                {
                     va_copy_entries.push((
-                        first_stage,
+                        "100101".to_string(),
                         Value::map([
                             ("reset", Value::Int(0)),
                             ("normal_star", Value::Int(3)),
@@ -2191,6 +2198,76 @@ impl ServerWorld {
             ),
 
 
+
+            "armHouse.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("exp", Value::Int(0)),
+                    ("rank", Value::Int(0)),
+                    ("todayExp", Value::Int(0)),
+                ]),
+                now_i64,
+            ),
+
+            "twinsBattle.getBaseInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("is_open", Value::Bool(false)),
+                    ("bHaveTeam", Value::Bool(false)),
+                    ("tasks", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "furnacesTreasures.getInfo" | "greatSeal.getInfo" => {
+                Self::ok_reply(req, session, Value::empty_array(), now_i64)
+            }
+
+            "ploy.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("ploys", Value::empty_array()),
+                    ("slot", Value::empty_array()),
+                ]),
+                now_i64,
+            ),
+
+            "crossServerRobGrain.getInfo" => Self::ok_reply(
+                req,
+                session,
+                Value::map([
+                    ("cross_guild_uid", Value::Int(0)),
+                    ("cross_guild_position", Value::Int(0)),
+                    ("new_cart_quality", Value::empty_array()),
+                    ("self_cart", Value::empty_array()),
+                    ("group_cart", Value::empty_array()),
+                    ("fast_cart", Value::empty_array()),
+                    ("last_refresh_time", Value::Int(0)),
+                    ("last_rob_time", Value::Int(0)),
+                    ("recharge_info", Value::map([("1", Value::Int(0))])),
+                    ("self_refresh_num", Value::Int(0)),
+                    ("multiple_refresh_num", Value::Int(0)),
+                    ("refresh", Value::Int(0)),
+                    ("self_trans_num", Value::Int(1)),
+                    ("group_trans_num", Value::Int(1)),
+                    ("fast_self_trans_num", Value::Int(1)),
+                    ("fast_group_trans_num", Value::Int(1)),
+                    ("goon_num", Value::Int(2)),
+                    ("passenger_num", Value::Int(2)),
+                    ("loot_num", Value::Int(2)),
+                    ("help_loot_num", Value::Int(2)),
+                    ("treasure_group_trans_num", Value::Int(0)),
+                    ("treasure_passenger_num", Value::Int(0)),
+                    ("treasure_cart", Value::empty_array()),
+                    ("passenger_treasure_cart", Value::empty_array()),
+                    ("card_end_time", Value::Int(0)),
+                    ("card_daily_reward", Value::Bool(false)),
+                ]),
+                now_i64,
+            ),
 
             "top.get" => {
                 let tab = req
@@ -3297,6 +3374,61 @@ mod tests {
             } else {
                 panic!("missing arrSkill array");
             }
+        }
+
+        // CB-7: copy.getCopy(1002) must NOT synthesize fake va_copy['100201'] (`normal_star=3, pass=1`)
+        let copy_1001 = world
+            .handle_rpc(
+                &mut session,
+                &RpcRequest::with_seq_id("copy.getCopy", 9, vec![Value::Int(1001)], tok.as_str()),
+            )
+            .caller_envelopes[0]
+            .ret
+            .clone();
+        assert!(copy_1001
+            .get_field("va_copy")
+            .and_then(|v| v.get_field("100101"))
+            .is_some());
+
+        let copy_1002 = world
+            .handle_rpc(
+                &mut session,
+                &RpcRequest::with_seq_id("copy.getCopy", 10, vec![Value::Int(1002)], tok.as_str()),
+            )
+            .caller_envelopes[0]
+            .ret
+            .clone();
+        assert!(
+            copy_1002
+                .get_field("va_copy")
+                .and_then(|v| v.get_field("100201"))
+                .is_none(),
+            "locked chapter 1002 must not synthesize fake va_copy['100201']"
+        );
+
+        // CG-3: 9 Lv100+ MainLoading bootstrap RPCs succeed with authentic Lua parseData shapes
+        for (idx, method) in [
+            "armHouse.getInfo",
+            "twinsBattle.getBaseInfo",
+            "furnacesTreasures.getInfo",
+            "crossServerRobGrain.getInfo",
+            "ploy.getInfo",
+            "greatSeal.getInfo",
+            "tmPloy.getInfo",
+            "tmCrossServerRobGrain.getInfo",
+            "tmGreatSeal.getInfo",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let env = world
+                .handle_rpc(
+                    &mut session,
+                    &RpcRequest::with_seq_id(*method, 20 + idx as u64, vec![], tok.as_str()),
+                )
+                .caller_envelopes[0]
+                .clone();
+            assert_eq!(env.err, "ok", "{method} failed");
         }
 
         drop(world);

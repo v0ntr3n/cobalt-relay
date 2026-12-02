@@ -284,7 +284,7 @@ fn parse_target_id_list(req: &RpcRequest) -> Vec<u64> {
     ids
 }
 
-fn parse_optional_positive_u32(val: Option<&Value>, err_code: &str) -> Result<Option<u32>, String> {
+pub(crate) fn parse_optional_positive_u32(val: Option<&Value>, err_code: &str) -> Result<Option<u32>, String> {
     let Some(v) = val else {
         return Ok(None);
     };
@@ -425,6 +425,8 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
         }
         if let Some(e) = parse_single_sell_entry(z)? {
             entries.push(e);
+        } else if !matches!(z, Value::Null | Value::Undefined) {
+            return Err("invalid_sell_entry".to_string());
         }
     }
 
@@ -433,13 +435,15 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
         match first {
             Value::Array { dense, assoc } => {
                 if let Some((_, v0)) = assoc.iter().find(|(k, _)| k == "0") {
-                    if let Some(e0) = parse_single_sell_entry(v0)? {
-                        if val_as_i64_loose(v0).is_none() {
-                            entries.push(e0);
-                        } else if let Some(single) = parse_single_sell_entry(first)? {
-                            entries.push(single);
-                            return Ok(entries);
-                        }
+                    if val_as_i64_loose(v0).is_some() {
+                        let single = parse_single_sell_entry(first)?
+                            .ok_or_else(|| "invalid_sell_entry".to_string())?;
+                        entries.push(single);
+                        return Ok(entries);
+                    } else {
+                        let e0 = parse_single_sell_entry(v0)?
+                            .ok_or_else(|| "invalid_sell_entry".to_string())?;
+                        entries.push(e0);
                     }
                 }
                 for item in dense {
@@ -4722,5 +4726,51 @@ pub fn try_handle_player_rpc(
         _ => crate::event_pay_rpcs::try_handle_event_or_pay_rpc(
             store, gameplay, data_store, uid, req, m, is_tm, now_ts,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cb8_parse_sell_bag_entries_rejects_invalid_assoc0_and_preserves_valid_forms() {
+        // Invalid assoc["0"] ([0, 1]) alongside valid dense ([30005, 1]) must error, not skip!
+        let mixed_req = RpcRequest::with_seq_id(
+            "bag.sellItems",
+            1,
+            vec![Value::Array {
+                dense: vec![Value::dense_array(vec![Value::Int(30005), Value::Int(1)])],
+                assoc: vec![("0".to_string(), Value::dense_array(vec![Value::Int(0), Value::Int(1)]))],
+            }],
+            "tok",
+        );
+        assert_eq!(
+            parse_sell_bag_entries(&mixed_req).unwrap_err(),
+            "invalid_sell_entry"
+        );
+
+        // Single 0-indexed entry `{[0]=0, [1]=1}` in raw_args must also error
+        let mut zero_req = RpcRequest::with_seq_id("bag.sellItems", 2, vec![], "tok");
+        zero_req.raw_args = Some(Value::Array {
+            dense: vec![Value::Int(1)],
+            assoc: vec![("0".to_string(), Value::Int(0))],
+        });
+        assert_eq!(
+            parse_sell_bag_entries(&zero_req).unwrap_err(),
+            "invalid_sell_entry"
+        );
+
+        // Valid single scalar form (`bag.sellItem([30005, 2])`) and 0-indexed nested form still work!
+        let scalar_req = RpcRequest::with_seq_id(
+            "bag.sellItem",
+            3,
+            vec![Value::Int(30005), Value::Int(2)],
+            "tok",
+        );
+        let parsed_scalar = parse_sell_bag_entries(&scalar_req).expect("valid scalar sellItem");
+        assert_eq!(parsed_scalar.len(), 1);
+        assert_eq!(parsed_scalar[0].gid, 30005);
+        assert_eq!(parsed_scalar[0].num, Some(2));
     }
 }

@@ -10370,3 +10370,493 @@ fn m4_t3_duplicate_rid_intra_batch_grants_strictly_once_and_persists() {
     drop(client2);
     server2.shutdown();
 }
+
+#[test]
+fn m4_t5_tier5_adversarial_hardening_regression_strict_all() {
+    let dir = TempDirGuard::new("m4_t5_tier5_hardening");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    let dev = "m4t5_adversarial_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Tier5Hero".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // Level up & fund player for all subsystem checks
+    for gm in ["/level 110", "/gold 500000000000", "/item 14374 20", "/heal"] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(gm.into())],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    // CB-7: copy.getCopy(1002) on locked chapter must NOT synthesize fake va_copy['100201']
+    let c1002 = client
+        .call_rpc("copy.getCopy", vec![Value::Int(1002)], false)
+        .ret;
+    assert!(
+        c1002
+            .get_field("va_copy")
+            .and_then(|v| v.get_field("100201"))
+            .is_none(),
+        "locked chapter 1002 must not synthesize fake va_copy['100201']"
+    );
+
+    // CG-3: All 9 Lv100+ MainLoading bootstrap RPCs succeed under --strict-all
+    for method in [
+        "armHouse.getInfo",
+        "twinsBattle.getBaseInfo",
+        "furnacesTreasures.getInfo",
+        "crossServerRobGrain.getInfo",
+        "ploy.getInfo",
+        "greatSeal.getInfo",
+        "tmPloy.getInfo",
+        "tmCrossServerRobGrain.getInfo",
+        "tmGreatSeal.getInfo",
+    ] {
+        let resp = client.call_rpc(method, vec![], false);
+        assert_eq!(resp.err, "ok", "{method} failed under --strict-all");
+    }
+
+    // CB-8: bag.sellItems with invalid assoc["0"] must error without selling valid dense entry
+    let bag_before = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let (gid_16012, _) = find_bag_entry_by_tid(&bag_before, "item", 16_012).unwrap();
+    let count_16012_before = sum_bag_template_count(&bag_before, "item", 16_012);
+    let mixed_sell = client.call_rpc(
+        "bag.sellItems",
+        vec![Value::Array {
+            dense: vec![Value::dense_array(vec![
+                Value::Int(gid_16012),
+                Value::Int(1),
+            ])],
+            assoc: vec![(
+                "0".to_string(),
+                Value::dense_array(vec![Value::Int(0), Value::Int(1)]),
+            )],
+        }],
+        false,
+    );
+    assert_eq!(mixed_sell.err, "invalid_sell_entry");
+    let bag_after = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(
+        sum_bag_template_count(&bag_after, "item", 16_012),
+        count_16012_before
+    );
+
+    // CB-4: 4 engine.rs buy RPCs, dailyDiscount.redeem, and copy.attack/pass >u32::MAX rejection
+    let gold_before_cb4 = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    let bad_inputs = [
+        Value::Int(0),
+        Value::Int(-5),
+        Value::String("abc".into()),
+        Value::Double((1u64 << 32) as f64),
+        Value::Double(((1u64 << 32) + 1) as f64),
+    ];
+    for method in [
+        "awakeCopy.buyNum",
+        "rebel.buyRebelAtkNum",
+        "devilCopy.buyAttackTimes",
+        "soaringCopy.buyAttackTimes",
+    ] {
+        for bad in &bad_inputs {
+            assert_eq!(
+                client.call_rpc(method, vec![bad.clone()], false).err,
+                "invalid_buy_num",
+                "{method} failed on {bad:?}"
+            );
+        }
+    }
+    for bad in &bad_inputs {
+        assert_eq!(
+            client
+                .call_rpc("dailyDiscount.redeem", vec![Value::Int(15), bad.clone()], false)
+                .err,
+            "invalid_buy_num",
+            "dailyDiscount.redeem failed on {bad:?}"
+        );
+    }
+    assert_eq!(
+        client
+            .call_rpc(
+                "dailyDiscount.redeem",
+                vec![Value::Int(15), Value::Int(100)],
+                false
+            )
+            .err,
+        "invalid_buy_num"
+    );
+    let gold_after_cb4 = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(gold_after_cb4, gold_before_cb4);
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.attack",
+                vec![Value::Double(((1u64 << 32) + 1001) as f64), Value::Int(100_101)],
+                false
+            )
+            .err,
+        "invalid_copy_stage"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Double(((1u64 << 32) + 100_101) as f64)],
+                false
+            )
+            .err,
+        "invalid_copy_stage"
+    );
+
+    // CB-2: u32::MAX wrap protection across scoreShop/limitShop/weekendShop/babeltowerShop & buy_* RPCs
+    assert_eq!(
+        client
+            .call_rpc("scoreShop.buy", vec![Value::Int(1), Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    let item_17002_before = sum_bag_template_count(
+        &client.call_rpc("bag.bagInfo", vec![], false).ret,
+        "item",
+        17_002,
+    );
+    assert_ne!(
+        client
+            .call_rpc(
+                "scoreShop.buy",
+                vec![Value::Int(1), Value::Double(f64::from(u32::MAX))],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let item_17002_after = sum_bag_template_count(
+        &client.call_rpc("bag.bagInfo", vec![], false).ret,
+        "item",
+        17_002,
+    );
+    assert_eq!(item_17002_after, item_17002_before);
+    for (m, first_args, overflow_args) in [
+        (
+            "limitShop.buy",
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(1), Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "weekendShop.buy",
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(1), Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "babeltowerShop.buy",
+            vec![Value::Int(1001), Value::Int(1)],
+            vec![Value::Int(1001), Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "babeltower.buyAtkNum",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "copy_daily.buyAtkNum",
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(1), Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "dota.buyAtkNum",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "purgatory.buyAtkNum",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "awakeCopy.buyNum",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "rebel.buyRebelAtkNum",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "devilCopy.buyAttackTimes",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "soaringCopy.buyAttackTimes",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+        (
+            "arena.buyChallengeTimes",
+            vec![Value::Int(1)],
+            vec![Value::Double(f64::from(u32::MAX))],
+        ),
+    ] {
+        assert_eq!(
+            client.call_rpc(m, first_args, false).err,
+            "ok",
+            "{m} initial buy failed"
+        );
+        assert_ne!(
+            client.call_rpc(m, overflow_args, false).err,
+            "ok",
+            "{m} must reject u32::MAX overflow"
+        );
+    }
+
+    // CB-3: Arena daily limit (10 free + bought from above = 11)
+    let mut my_pos = client
+        .call_rpc("arena.enterArena", vec![], false)
+        .ret
+        .get_field("position")
+        .and_then(Value::as_i64)
+        .unwrap_or(16) as i32;
+    for i in 0..11 {
+        let target = if my_pos == 1 { 2 } else { my_pos - 1 };
+        let resp = client.call_rpc(
+            "arena.challenge",
+            vec![Value::Int(my_pos), Value::Int(target)],
+            false,
+        );
+        assert_eq!(resp.err, "ok", "arena challenge #{i} within quota failed");
+        my_pos = resp
+            .ret
+            .get_field("position")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::from(my_pos)) as i32;
+    }
+    let over_target = if my_pos == 1 { 2 } else { my_pos - 1 };
+    assert_eq!(
+        client
+            .call_rpc(
+                "arena.challenge",
+                vec![Value::Int(my_pos), Value::Int(over_target)],
+                false
+            )
+            .err,
+        "attack_limit_reached"
+    );
+    assert_eq!(
+        client
+            .call_rpc("arena.sweep", vec![Value::Int(over_target), Value::Int(1)], false)
+            .err,
+        "attack_limit_reached"
+    );
+
+    // CB-1: copy.pass, timeMachineCopy.pass, ecopy.pass reject stale pending_battles after exec/cap drain
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_101)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100_101), Value::empty_array()],
+                false
+            )
+            .err,
+        "ok"
+    );
+    // Clear 100102..=100106 so 200101 (Elite) unlocks too
+    for st in [100_102, 100_103, 100_105, 100_106] {
+        assert_eq!(
+            client
+                .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(st)], false)
+                .err,
+            "ok"
+        );
+        assert_eq!(
+            client
+                .call_rpc(
+                    "copy.pass",
+                    vec![Value::Int(1001), Value::Int(st), Value::empty_array()],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+    // Start pending battle on 100102 (daily_cap = 10, currently 1/10), drain remaining 9 via sweep -> cap exhausted!
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_102)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.sweep",
+                vec![Value::Int(1001), Value::Int(100_102), Value::Int(9)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100_102), Value::empty_array()],
+                false
+            )
+            .err,
+        "attack_limit_reached"
+    );
+
+    // Drain remaining execution (< 6) via sweep while keeping pending copy & timeMachineCopy battles
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_101)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("timeMachineCopy.attack", vec![Value::Int(1001), Value::Int(100_101)], false)
+            .err,
+        "ok"
+    );
+    loop {
+        let cur_exec = client
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("execution")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if cur_exec < 6 {
+            break;
+        }
+        assert_eq!(
+            client
+                .call_rpc(
+                    "copy.sweep",
+                    vec![Value::Int(1001), Value::Int(100_101), Value::Int(1)],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100_101), Value::empty_array()],
+                false
+            )
+            .err,
+        "not_enough_execution"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "timeMachineCopy.pass",
+                vec![Value::Int(1001), Value::Int(100_101), Value::empty_array()],
+                false
+            )
+            .err,
+        "not_enough_execution"
+    );
+
+    // Restore execution via /heal, start pending ecopy.attack, drain execution < 12, then ecopy.pass fails
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/heal".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("ecopy.attack", vec![Value::Int(2001), Value::Int(200_101)], false)
+            .err,
+        "ok"
+    );
+    loop {
+        let cur_exec = client
+            .call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("execution")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if cur_exec < 12 {
+            break;
+        }
+        assert_eq!(
+            client
+                .call_rpc(
+                    "copy.sweep",
+                    vec![Value::Int(1001), Value::Int(100_101), Value::Int(1)],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+    assert_eq!(
+        client
+            .call_rpc(
+                "ecopy.pass",
+                vec![Value::Int(2001), Value::Int(200_101), Value::empty_array()],
+                false
+            )
+            .err,
+        "not_enough_execution"
+    );
+
+    drop(client);
+    server.shutdown();
+}

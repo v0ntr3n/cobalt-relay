@@ -1394,7 +1394,8 @@ impl CopyCampaignEngine {
                 .and_then(|chaps| chaps.get(&chapter_id))
                 .and_then(|chap| chap.stages.get(&copy_id))
                 .map_or((0, 0), |rec| (rec.attacks_today, rec.resets_today));
-            if attacks_today >= (resets_today + 1) * daily_cap {
+            let max_today = resets_today.saturating_add(1).saturating_mul(daily_cap);
+            if attacks_today >= max_today {
                 return Err("attack_limit_reached");
             }
         }
@@ -1505,6 +1506,23 @@ impl CopyCampaignEngine {
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
         self.validate_stage_unlocked(player.uid, chapter_id, copy_id, false, is_tm)?;
+        let copy_type = Self::copy_type_for_chapter(chapter_id);
+        let exec_cost = Self::exec_cost_for_chapter(chapter_id);
+        let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);
+        if player.execution < exec_cost {
+            return Err("not_enough_execution");
+        }
+        let (attacks_today, resets_today) = self
+            .progress
+            .get(&(player.uid, is_tm, copy_type))
+            .and_then(|chaps| chaps.get(&chapter_id))
+            .and_then(|chap| chap.stages.get(&copy_id))
+            .map_or((0, 0), |rec| (rec.attacks_today, rec.resets_today));
+        let max_today = resets_today.saturating_add(1).saturating_mul(daily_cap);
+        if attacks_today >= max_today {
+            return Err("attack_limit_reached");
+        }
+
         let pending = match self.pending_battles.remove(&(player.uid, is_tm)) {
             Some(p) if p.chapter_id == chapter_id && p.copy_id == copy_id && p.is_tm == is_tm => p,
             _ => {
@@ -1527,8 +1545,6 @@ impl CopyCampaignEngine {
             ));
         }
 
-        let copy_type = Self::copy_type_for_chapter(chapter_id);
-        let exec_cost = Self::exec_cost_for_chapter(chapter_id);
         player.execution = player.execution.saturating_sub(exec_cost);
         player.execution_time = now_ts;
         let exp_gain = u64::from(player.level.max(1)) * 60;
@@ -1687,7 +1703,7 @@ impl CopyCampaignEngine {
         let exec_cost = Self::exec_cost_for_chapter(chapter_id);
         let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);
         let n = sweep_num.clamp(1, daily_cap.max(1));
-        let needed_exec = exec_cost * n;
+        let needed_exec = exec_cost.checked_mul(n).ok_or("not_enough_execution")?;
         if player.execution < needed_exec {
             return Err("not_enough_execution");
         }
@@ -1700,7 +1716,11 @@ impl CopyCampaignEngine {
             if rec.stars < 3 {
                 return Err("requires_3_stars");
             }
-            if rec.attacks_today + n > (rec.resets_today + 1) * daily_cap {
+            let max_today = rec
+                .resets_today
+                .saturating_add(1)
+                .saturating_mul(daily_cap);
+            if rec.attacks_today.saturating_add(n) > max_today {
                 return Err("attack_limit_reached");
             }
         }
@@ -2606,14 +2626,25 @@ impl DailyCopyEngine {
         if !(1..=9).contains(&copy_type_id) || count == 0 {
             return Err("invalid_daily_copy_buy");
         }
-        let cost = i64::from(count) * 20;
+        let cost = i64::from(count).checked_mul(20).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let (new_buy, new_last) = {
+            let cur = self
+                .slots
+                .get(&(player.uid, copy_type_id))
+                .cloned()
+                .unwrap_or_default();
+            (
+                cur.buy_num.checked_add(count).ok_or("buy_limit_reached")?,
+                cur.last_num.checked_add(count).ok_or("buy_limit_reached")?,
+            )
+        };
         player.gold -= cost;
         let slot = self.slots.entry((player.uid, copy_type_id)).or_default();
-        slot.buy_num += count;
-        slot.last_num += count;
+        slot.buy_num = new_buy;
+        slot.last_num = new_last;
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -3068,14 +3099,23 @@ impl BabelTowerEngine {
         if count == 0 {
             return Err("invalid_count");
         }
-        let cost = i64::from(count) * 50;
+        let cost = i64::from(count).checked_mul(50).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let (new_buy, new_unused) = {
+            let cur = self.players.get(&player.uid);
+            let cur_buy = cur.map_or(0, |s| s.buy_attack_num);
+            let cur_unused = cur.map_or(0, |s| s.unused_buy_num);
+            (
+                cur_buy.checked_add(count).ok_or("buy_limit_reached")?,
+                cur_unused.checked_add(count).ok_or("buy_limit_reached")?,
+            )
+        };
         player.gold -= cost;
         let st = self.players.entry(player.uid).or_default();
-        st.buy_attack_num += count;
-        st.unused_buy_num += count;
+        st.buy_attack_num = new_buy;
+        st.unused_buy_num = new_unused;
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -3559,16 +3599,24 @@ impl DotaTowerEngine {
             1 => 30i64,
             _ => 100i64,
         };
-        let cost = unit_cost * i64::from(count);
+        let cost = unit_cost
+            .checked_mul(i64::from(count))
+            .ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let cur_val = self.players.get(&player.uid).map_or(0, |s| match mode {
+            0 => s.normal_buy_attack_num,
+            1 => s.elite_buy_attack_num,
+            _ => s.purgatory_buy_time,
+        });
+        let new_val = cur_val.checked_add(count).ok_or("buy_limit_reached")?;
         player.gold -= cost;
         let st = self.players.entry(player.uid).or_default();
         match mode {
-            0 => st.normal_buy_attack_num += count,
-            1 => st.elite_buy_attack_num += count,
-            _ => st.purgatory_buy_time += count,
+            0 => st.normal_buy_attack_num = new_val,
+            1 => st.elite_buy_attack_num = new_val,
+            _ => st.purgatory_buy_time = new_val,
         }
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
@@ -4062,13 +4110,17 @@ impl AwakeCopyEngine {
         if count == 0 {
             return Err("invalid_count");
         }
-        let cost = i64::from(count) * 30;
+        let cost = i64::from(count).checked_mul(30).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let cur_buy = self.buy_num.get(&player.uid).copied().unwrap_or(0);
+        let cur_left = self.left_attack_num.get(&player.uid).copied().unwrap_or(3);
+        let new_buy = cur_buy.checked_add(count).ok_or("buy_limit_reached")?;
+        let new_left = cur_left.checked_add(count).ok_or("buy_limit_reached")?;
         player.gold -= cost;
-        *self.buy_num.entry(player.uid).or_insert(0) += count;
-        *self.left_attack_num.entry(player.uid).or_insert(3) += count;
+        self.buy_num.insert(player.uid, new_buy);
+        self.left_attack_num.insert(player.uid, new_left);
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -4320,6 +4372,15 @@ impl WorldBossAndRebelEngine {
         if count == 0 {
             return Err("invalid_count");
         }
+        let (new_atk, new_use) = {
+            let cur = self.rebel_players.get(&player.uid);
+            let cur_atk = cur.map_or(10, |s| s.atk_count);
+            let cur_use = cur.map_or(0, |s| s.use_count);
+            (
+                cur_atk.checked_add(count).ok_or("buy_limit_reached")?,
+                cur_use.checked_add(count).ok_or("buy_limit_reached")?,
+            )
+        };
         let mut pushes = Vec::new();
         if player.bag.count_by_tid(15007) >= count {
             let deltas = player.bag.consume_item(15007, count)?;
@@ -4327,7 +4388,7 @@ impl WorldBossAndRebelEngine {
                 pushes.push(bp);
             }
         } else {
-            let cost = i64::from(count) * 5;
+            let cost = i64::from(count).checked_mul(5).ok_or("price_overflow")?;
             if player.gold < cost {
                 return Err("not_enough_gold");
             }
@@ -4338,8 +4399,8 @@ impl WorldBossAndRebelEngine {
             ));
         }
         let st = self.rebel_players.entry(player.uid).or_default();
-        st.atk_count += count;
-        st.use_count += count;
+        st.atk_count = new_atk;
+        st.use_count = new_use;
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -4704,6 +4765,15 @@ impl DevilCopyEngine {
         if !(1..=10).contains(&stage_id) {
             return Err("invalid_devil_stage");
         }
+        {
+            let st = self.states.entry(player.uid).or_default();
+            if st.cleared_ids.contains(&stage_id) {
+                return Err("stage_already_cleared");
+            }
+            if st.defeat_num >= 3u32.saturating_add(st.buy_num) {
+                return Err("attack_limit_reached");
+            }
+        }
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(97_000_002, 600_101, 0, stage_id)];
@@ -4717,13 +4787,28 @@ impl DevilCopyEngine {
         );
         let u2 = build_user_battle_dto(0, "Ma Hóa Cường Đạo", stage_id, 0, 5_000, 0);
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
+        let won = sim.is_win;
         let report_blob = sim.to_amf3_report_bytes();
         copy_engine.record_battle(sim);
 
         let st = self.states.entry(player.uid).or_default();
+        if !won {
+            st.defeat_num = st.defeat_num.saturating_add(1);
+            return Ok((
+                DtoValue::map([
+                    ("battle_result", DtoValue::from(2u32)),
+                    ("va_copy", DtoValue::Map(BTreeMap::new())),
+                    ("fightReport", DtoValue::Bytes(report_blob)),
+                ]),
+                Vec::new(),
+            ));
+        }
         st.cleared_ids.insert(stage_id);
-        if stage_id == 10 {
-            st.win_chapter = (st.win_chapter + 1).min(4);
+        if stage_id == 10 && st.win_chapter < 4 {
+            st.win_chapter += 1;
+            if st.win_chapter < 4 {
+                st.cleared_ids.clear();
+            }
         }
         let pushes = grant_rewards_to_player(
             player,
@@ -4766,12 +4851,14 @@ impl DevilCopyEngine {
         if count == 0 {
             return Err("invalid_count");
         }
-        let cost = i64::from(count) * 20;
+        let cost = i64::from(count).checked_mul(20).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let cur_buy = self.states.get(&player.uid).map_or(0, |s| s.buy_num);
+        let new_buy = cur_buy.checked_add(count).ok_or("buy_limit_reached")?;
         player.gold -= cost;
-        self.states.entry(player.uid).or_default().buy_num += count;
+        self.states.entry(player.uid).or_default().buy_num = new_buy;
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -4857,6 +4944,15 @@ impl SoaringCopyEngine {
         if !(1..=10).contains(&stage_id) {
             return Err("invalid_soaring_stage");
         }
+        {
+            let st = self.states.entry(player.uid).or_default();
+            if st.cleared_ids.contains(&stage_id) {
+                return Err("stage_already_cleared");
+            }
+            if st.defeat_num >= 3u32.saturating_add(st.buy_num) {
+                return Err("attack_limit_reached");
+            }
+        }
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
         let t2 = vec![CombatUnit::monster(98_000_002, 600_102, 0, stage_id)];
@@ -4870,13 +4966,28 @@ impl SoaringCopyEngine {
         );
         let u2 = build_user_battle_dto(0, "Lạc Tiên Nữ", stage_id, 0, 6_000, 0);
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
+        let won = sim.is_win;
         let report_blob = sim.to_amf3_report_bytes();
         copy_engine.record_battle(sim);
 
         let st = self.states.entry(player.uid).or_default();
+        if !won {
+            st.defeat_num = st.defeat_num.saturating_add(1);
+            return Ok((
+                DtoValue::map([
+                    ("battle_result", DtoValue::from(2u32)),
+                    ("va_copy", DtoValue::Map(BTreeMap::new())),
+                    ("fightReport", DtoValue::Bytes(report_blob)),
+                ]),
+                Vec::new(),
+            ));
+        }
         st.cleared_ids.insert(stage_id);
-        if stage_id == 10 {
-            st.win_chapter = (st.win_chapter + 1).min(4);
+        if stage_id == 10 && st.win_chapter < 4 {
+            st.win_chapter += 1;
+            if st.win_chapter < 4 {
+                st.cleared_ids.clear();
+            }
         }
         let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(30_000)], now_ts)?;
         let pass_copy_reward = DtoValue::array([
@@ -4912,12 +5023,14 @@ impl SoaringCopyEngine {
         if count == 0 {
             return Err("invalid_count");
         }
-        let cost = i64::from(count) * 20;
+        let cost = i64::from(count).checked_mul(20).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let cur_buy = self.states.get(&player.uid).map_or(0, |s| s.buy_num);
+        let new_buy = cur_buy.checked_add(count).ok_or("buy_limit_reached")?;
         player.gold -= cost;
-        self.states.entry(player.uid).or_default().buy_num += count;
+        self.states.entry(player.uid).or_default().buy_num = new_buy;
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -4982,6 +5095,8 @@ impl Default for ArenaEngine {
 }
 
 impl ArenaEngine {
+    pub const BASE_DAILY_LIMIT: u32 = 10;
+
     const GUARD_HTIDS: [u32; 15] = [
         401, 201, 101, 301, 204, 106, 312, 406, 107, 207, 304, 403, 116, 314, 310,
     ];
@@ -5232,6 +5347,11 @@ impl ArenaEngine {
         let Some(defender) = self.ladder.get(&target_pos).cloned() else {
             return Err("opponents_err");
         };
+        let used = self.attacks_used.get(&player.uid).copied().unwrap_or(0);
+        let bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
+        if used >= Self::BASE_DAILY_LIMIT.saturating_add(bought) {
+            return Err("attack_limit_reached");
+        }
 
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
@@ -5351,9 +5471,19 @@ impl ArenaEngine {
         if !self.ladder.contains_key(&target_pos) {
             return Err("opponents_err");
         }
+        if count == 0 {
+            return Err("invalid_sweep_count");
+        }
         let n = count.clamp(1, 5);
-        *self.attacks_used.entry(player.uid).or_insert(0) += n;
-        *self.wins_today.entry(player.uid).or_insert(0) += n;
+        let used = self.attacks_used.get(&player.uid).copied().unwrap_or(0);
+        let bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
+        let max_today = Self::BASE_DAILY_LIMIT.saturating_add(bought);
+        if used.saturating_add(n) > max_today {
+            return Err("attack_limit_reached");
+        }
+        *self.attacks_used.entry(player.uid).or_insert(0) = used + n;
+        *self.wins_today.entry(player.uid).or_insert(0) =
+            self.wins_today.get(&player.uid).copied().unwrap_or(0).saturating_add(n);
 
         let draw = Self::build_flop_draw_dto();
         let mut rounds = Vec::with_capacity(n as usize);
@@ -5393,14 +5523,14 @@ impl ArenaEngine {
         if count == 0 {
             return Err("invalid_count");
         }
-        let cost = i64::from(count) * 20;
+        let cost = i64::from(count).checked_mul(20).ok_or("price_overflow")?;
         if player.gold < cost {
             return Err("not_enough_gold");
         }
+        let cur_bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
+        let new_bought = cur_bought.checked_add(count).ok_or("buy_limit_reached")?;
         player.gold -= cost;
-        let bought = self.attacks_bought.entry(player.uid).or_insert(0);
-        *bought += count;
-        let cur_bought = *bought;
+        self.attacks_bought.insert(player.uid, new_bought);
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -5408,7 +5538,7 @@ impl ArenaEngine {
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
-                ("buy_num", DtoValue::from(cur_bought)),
+                ("buy_num", DtoValue::from(new_bought)),
             ]),
             pushes,
         ))
@@ -10147,5 +10277,246 @@ mod unit_tests {
         assert_eq!(user_push.ret.get("level").and_then(DtoValue::as_u32), Some(14));
         assert_eq!(user_push.ret.get("exp").and_then(DtoValue::as_u64), Some(0));
         assert!(user_push.ret.get("fight_force").and_then(DtoValue::as_u64).unwrap() > ff_before);
+    }
+
+    #[test]
+    fn cb1_copy_pass_tm_pass_and_ecopy_pass_reject_stale_pending_when_exec_or_daily_cap_exhausted() {
+        // 1. copy.attack -> drain execution to 0 -> copy.pass rejected without mutating state
+        let mut p = PlayerState::new(9301, "Cb1Hero", 1);
+        p.level = 30;
+        p.execution = 6;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().level = 30;
+        p.roster
+            .heroes
+            .get_mut(&10_000_001)
+            .unwrap()
+            .recalculate_stats();
+        let mut copy = CopyCampaignEngine::new();
+        assert!(copy.attack_stage(&p, 1001, 100101, false).is_ok());
+        p.execution = 0;
+        assert_eq!(
+            copy.pass_stage(&mut p, 1001, 100101, TS).unwrap_err(),
+            "not_enough_execution"
+        );
+        assert_eq!(p.execution, 0);
+        // Pending battle was preserved (not consumed by rejected pass); restoring exec lets pass finish.
+        p.execution = 6;
+        assert!(copy.pass_stage(&mut p, 1001, 100101, TS + 1).is_ok());
+        assert_eq!(p.execution, 0);
+
+        // 2. copy.attack -> sweep exhausts daily cap -> copy.pass rejected
+        p.execution = 200;
+        let cap_100102 = CopyCampaignEngine::max_daily_attacks_for_stage(1001, 100102, false);
+        assert!(cap_100102 >= 2);
+        // Clear 100102 once (3 stars), then run up to cap - 1
+        assert!(copy.attack_stage(&p, 1001, 100102, false).is_ok());
+        assert!(copy.pass_stage(&mut p, 1001, 100102, TS + 2).is_ok());
+        if cap_100102 > 2 {
+            assert!(copy
+                .sweep_stage(&mut p, 1001, 100102, cap_100102 - 2, TS + 3)
+                .is_ok());
+        }
+        // At cap - 1: start pending battle, then drain last attempt via sweep
+        assert!(copy.attack_stage(&p, 1001, 100102, false).is_ok());
+        assert!(copy.sweep_stage(&mut p, 1001, 100102, 1, TS + 4).is_ok());
+        assert_eq!(
+            copy.pass_stage(&mut p, 1001, 100102, TS + 5).unwrap_err(),
+            "attack_limit_reached"
+        );
+        let ch = copy.get_chapter(p.uid, 1001);
+        assert_eq!(
+            ch.get("va_copy_info")
+                .and_then(|m| m.get("100102"))
+                .and_then(|s| s.get("pass"))
+                .and_then(DtoValue::as_u32),
+            Some(cap_100102)
+        );
+
+        // 3. timeMachineCopy.attack -> drain execution / daily cap -> timeMachineCopy.pass rejected
+        p.execution = 6;
+        assert!(copy.attack_tm_stage(&p, 1001, 100101).is_ok());
+        p.execution = 0;
+        assert_eq!(
+            copy.pass_tm_stage(&mut p, 1001, 100101, TS + 6).unwrap_err(),
+            "not_enough_execution"
+        );
+        p.execution = 2_000;
+        assert!(copy.pass_tm_stage(&mut p, 1001, 100101, TS + 7).is_ok());
+        let tm_cap = CopyCampaignEngine::max_daily_attacks_for_stage(1001, 100101, true);
+        if tm_cap > 2 {
+            assert!(copy
+                .sweep_stage_ext(&mut p, 1001, 100101, tm_cap - 2, TS + 8, true)
+                .is_ok());
+        }
+        assert!(copy.attack_tm_stage(&p, 1001, 100101).is_ok());
+        assert!(copy
+            .sweep_stage_ext(&mut p, 1001, 100101, 1, TS + 9, true)
+            .is_ok());
+        assert_eq!(
+            copy.pass_tm_stage(&mut p, 1001, 100101, TS + 10).unwrap_err(),
+            "attack_limit_reached"
+        );
+
+        // 4. ecopy.attack -> drain execution / daily cap -> ecopy.pass rejected
+        p.execution = 12;
+        assert!(EliteCopyEngine::attack(&mut copy, &p, 2001, 200101).is_ok());
+        p.execution = 5; // < 12
+        assert_eq!(
+            EliteCopyEngine::pass(&mut copy, &mut p, 2001, 200101, TS + 11).unwrap_err(),
+            "not_enough_execution"
+        );
+        p.execution = 200;
+        assert!(EliteCopyEngine::pass(&mut copy, &mut p, 2001, 200101, TS + 12).is_ok());
+        let elite_cap = CopyCampaignEngine::max_daily_attacks_for_stage(2001, 200101, false);
+        if elite_cap > 2 {
+            assert!(EliteCopyEngine::sweep(&mut copy, &mut p, 2001, 200101, elite_cap - 2, TS + 13).is_ok());
+        }
+        assert!(EliteCopyEngine::attack(&mut copy, &p, 2001, 200101).is_ok());
+        assert!(EliteCopyEngine::sweep(&mut copy, &mut p, 2001, 200101, 1, TS + 14).is_ok());
+        assert_eq!(
+            EliteCopyEngine::pass(&mut copy, &mut p, 2001, 200101, TS + 15).unwrap_err(),
+            "attack_limit_reached"
+        );
+    }
+
+    #[test]
+    fn cb2_buy_attack_times_engines_reject_u32_max_overflow_without_wrap() {
+        let mut p = PlayerState::new(9302, "OverflowTester", 1);
+        p.gold = i64::MAX / 2;
+
+        let mut daily = DailyCopyEngine::default();
+        daily.buy_atk_num(&mut p, 1, 1, TS).unwrap();
+        assert_eq!(
+            daily.buy_atk_num(&mut p, 1, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut babel = BabelTowerEngine::default();
+        babel.buy_atk_num(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            babel.buy_atk_num(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut dota = DotaTowerEngine::default();
+        for mode in [0u32, 1, 2] {
+            dota.buy_atk_num(&mut p, mode, 1, TS).unwrap();
+            assert_eq!(
+                dota.buy_atk_num(&mut p, mode, u32::MAX, TS).unwrap_err(),
+                "buy_limit_reached"
+            );
+        }
+
+        let mut awake = AwakeCopyEngine::default();
+        awake.buy_num(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            awake.buy_num(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut rebel = WorldBossAndRebelEngine::new();
+        rebel.buy_rebel_atk_num(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            rebel.buy_rebel_atk_num(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut devil = DevilCopyEngine::default();
+        devil.buy_attack_times(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            devil.buy_attack_times(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut soaring = SoaringCopyEngine::default();
+        soaring.buy_attack_times(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            soaring.buy_attack_times(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+
+        let mut arena = ArenaEngine::new();
+        arena.buy_atk_num(&mut p, 1, TS).unwrap();
+        assert_eq!(
+            arena.buy_atk_num(&mut p, u32::MAX, TS).unwrap_err(),
+            "buy_limit_reached"
+        );
+    }
+
+    #[test]
+    fn cb3_arena_challenge_and_sweep_enforce_daily_limit_until_bought() {
+        let mut p = PlayerState::new(9303, "ArenaCapTester", 201);
+        p.level = 50;
+        p.gold = 1_000;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().level = 50;
+        p.roster
+            .heroes
+            .get_mut(&10_000_001)
+            .unwrap()
+            .recalculate_stats();
+        let mut copy = CopyCampaignEngine::new();
+        let mut arena = ArenaEngine::new();
+
+        // Exhaust 8 of 10 free daily attempts via challenge, then 3-sweep must be rejected cleanly
+        let mut my_pos = arena
+            .enter_arena(&p)
+            .get("position")
+            .and_then(DtoValue::as_u32)
+            .unwrap();
+        for _ in 0..8 {
+            let target = if my_pos == 1 { 2 } else { my_pos - 1 };
+            let (ch_ret, _, _) = arena.challenge(&mut p, target, &mut copy, TS).unwrap();
+            my_pos = ch_ret
+                .get("position")
+                .and_then(DtoValue::as_u32)
+                .unwrap_or(my_pos);
+        }
+        let sweep_target = if my_pos == 1 { 2 } else { my_pos - 1 };
+        assert_eq!(
+            arena.sweep(&mut p, sweep_target, 3, TS).unwrap_err(),
+            "attack_limit_reached"
+        );
+        // 2-sweep consumes remaining 2 free attempts (10/10)
+        assert!(arena.sweep(&mut p, sweep_target, 2, TS).is_ok());
+        // 11th challenge and 1-sweep both fail until extra times are bought
+        assert_eq!(
+            arena.challenge(&mut p, sweep_target, &mut copy, TS).unwrap_err(),
+            "attack_limit_reached"
+        );
+        assert_eq!(
+            arena.sweep(&mut p, sweep_target, 1, TS).unwrap_err(),
+            "attack_limit_reached"
+        );
+
+        // Buying 2 extra times grants exactly 2 more challenges
+        let (buy_ret, _) = arena.buy_atk_num(&mut p, 2, TS).unwrap();
+        assert_eq!(buy_ret.get("buy_num").and_then(DtoValue::as_u32), Some(2));
+        for _ in 0..2 {
+            let target = if my_pos == 1 { 2 } else { my_pos - 1 };
+            let (ch_ret, _, _) = arena.challenge(&mut p, target, &mut copy, TS).unwrap();
+            my_pos = ch_ret
+                .get("position")
+                .and_then(DtoValue::as_u32)
+                .unwrap_or(my_pos);
+        }
+        let over_target = if my_pos == 1 { 2 } else { my_pos - 1 };
+        assert_eq!(
+            arena.challenge(&mut p, over_target, &mut copy, TS).unwrap_err(),
+            "attack_limit_reached"
+        );
+
+        // DevilCopy / SoaringCopy reject re-clearing an already-cleared stage in the same chapter
+        let mut devil = DevilCopyEngine::default();
+        assert!(devil.pass(&mut p, 1, &mut copy, TS).is_ok());
+        assert_eq!(
+            devil.pass(&mut p, 1, &mut copy, TS).unwrap_err(),
+            "stage_already_cleared"
+        );
+        let mut soaring = SoaringCopyEngine::default();
+        assert!(soaring.pass(&mut p, 1, &mut copy, TS).is_ok());
+        assert_eq!(
+            soaring.pass(&mut p, 1, &mut copy, TS).unwrap_err(),
+            "stage_already_cleared"
+        );
     }
 }

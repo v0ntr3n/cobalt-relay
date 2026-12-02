@@ -2,6 +2,16 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static RUNTIME_KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct ClearRuntimeKeysGuard;
+impl Drop for ClearRuntimeKeysGuard {
+    fn drop(&mut self) {
+        clear_runtime_key_tables();
+    }
+}
 
 use gserver_data::bt_row::{
     parse_babeltime_data_row, parse_babeltime_schema_row, BtFieldValue, RewardTriple,
@@ -67,6 +77,9 @@ fn test_03_bt_decrypt_in_place_strips_header_and_zeroes_tail() {
 // 4. Roundtrip encrypt -> decrypt across ALL 16 key slots (0..=15) and both algo modes (0 and 1)
 #[test]
 fn test_04_roundtrip_all_16_keys_even_and_odd_payload_lengths() {
+    let _guard = RUNTIME_KEY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let sample_even = b"GCLIENT vnsg2 SQLite & Lua test payload (even len)!";
     let sample_odd = b"GCLIENT vnsg2 odd-length payload 12345";
 
@@ -139,6 +152,10 @@ fn test_08_header_validation_errors() {
 // 9. Runtime key override registration & cleanup
 #[test]
 fn test_09_runtime_key_override_and_restore() {
+    let _guard = RUNTIME_KEY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _cleanup = ClearRuntimeKeysGuard;
     let custom_key = [0xAA, 0x55, 0xCC, 0x33, 0xF0, 0x0F];
     assert!(!register_key_table(16, &custom_key));
     assert!(!register_key_table(15, &[]));

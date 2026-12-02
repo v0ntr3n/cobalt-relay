@@ -1097,11 +1097,19 @@ impl GameplayEngine {
                 }
                 rpc::COPY_ATTACK => {
                     let chapter_id = match req.args.first() {
-                        Some(v) => v.as_i64().filter(|&n| n > 0).map_or(0, |n| n as u32),
+                        Some(v) => v
+                            .as_i64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
                         None => 1001,
                     };
                     let copy_id = match req.args.get(1) {
-                        Some(v) => v.as_i64().filter(|&n| n > 0).map_or(0, |n| n as u32),
+                        Some(v) => v
+                            .as_i64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
                         None => 100101,
                     };
                     self.copy
@@ -1122,11 +1130,19 @@ impl GameplayEngine {
                 }
                 rpc::COPY_PASS => {
                     let chapter_id = match req.args.first() {
-                        Some(v) => v.as_i64().filter(|&n| n > 0).map_or(0, |n| n as u32),
+                        Some(v) => v
+                            .as_i64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
                         None => 1001,
                     };
                     let copy_id = match req.args.get(1) {
-                        Some(v) => v.as_i64().filter(|&n| n > 0).map_or(0, |n| n as u32),
+                        Some(v) => v
+                            .as_i64()
+                            .filter(|&n| n > 0)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0),
                         None => 100101,
                     };
                     let player = self.players.get_mut(&uid).unwrap();
@@ -1672,14 +1688,19 @@ impl GameplayEngine {
                         })
                 }
                 "awakeCopy.buyNum" | "awakeCopy.buyAtkNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.awake_copy
-                        .buy_num(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.awake_copy
+                                .buy_num(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
 
                 // --- Rebel Army, World Boss & Fiend (`rebel.*`, `boss.*`, `fiend.*`) ---
@@ -1701,14 +1722,19 @@ impl GameplayEngine {
                         })
                 }
                 "rebel.buyRebelAtkNum" | "rebel.buyAtkNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.world_boss_rebel
-                        .buy_rebel_atk_num(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.world_boss_rebel
+                                .buy_rebel_atk_num(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "boss.getBossData" | "boss.getInfo" => {
                     Ok(self.world_boss_rebel.get_boss_data(&self.players[&uid], now_ts))
@@ -1787,14 +1813,19 @@ impl GameplayEngine {
                         })
                 }
                 "devilCopy.buyAttackTimes" | "devilCopy.buyAtkNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.devil_copy
-                        .buy_attack_times(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.devil_copy
+                                .buy_attack_times(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
 
                 "soaringCopy.getLoginInfo" => Ok(self.soaring_copy.get_login_info(uid)),
@@ -1819,14 +1850,19 @@ impl GameplayEngine {
                         })
                 }
                 "soaringCopy.buyAttackTimes" | "soaringCopy.buyAtkNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.soaring_copy
-                        .buy_attack_times(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.soaring_copy
+                                .buy_attack_times(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
 
                 // --- Arena (`arena.*`, `timeMachineArena.*`, `tmArena.*`) ---

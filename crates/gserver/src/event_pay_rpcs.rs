@@ -14,8 +14,9 @@ use gserver_protocol::{RpcRequest, S2cEnvelope, Value};
 
 use crate::bridge::{dto_to_amf3, player_json_to_amf3, u64_to_amf3};
 use crate::player_rpcs::{
-    arg_i64, build_bag_delta_env, build_new_heroes_env, build_user_update_env, map_player_err,
-    parse_positive_u32_arg, resync_gameplay_with_store, val_as_i64_loose, PlayerRpcSuccess,
+    arg_i64, arg_val, build_bag_delta_env, build_new_heroes_env, build_user_update_env,
+    map_player_err, parse_optional_positive_u32, parse_positive_u32_arg,
+    resync_gameplay_with_store, val_as_i64_loose, PlayerRpcSuccess,
 };
 
 type Triplet = (u32, u32, u64);
@@ -2369,8 +2370,17 @@ pub fn try_handle_event_or_pay_rpc(
         }
 
         "dailyDiscount.redeem" => {
-            let shop_id = arg_i64(req, 0).unwrap_or(0).max(0) as u32;
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 99) as u32;
+            let shop_id = match parse_optional_positive_u32(arg_val(req, 0), "invalid_shop_id") {
+                Ok(Some(id)) => id,
+                Ok(None) | Err(_) => return Some(Err("invalid_shop_id".into())),
+            };
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_buy_num") {
+                Ok(opt) => opt.unwrap_or(1),
+                Err(code) => return Some(Err(code)),
+            };
+            if num > 99 {
+                return Some(Err("invalid_buy_num".into()));
+            }
             let Some(&(_, out_tid, out_unit_qty, ticket_cost, degree_limit)) =
                 ACT_DAILY_SHOP_ROWS.iter().find(|&&(id, _, _, _, _)| id == shop_id)
             else {
@@ -2381,10 +2391,16 @@ pub fn try_handle_event_or_pay_rpc(
                 let mut st = NormalizedDailyState::load(p, now_ts);
                 let k = shop_id.to_string();
                 let used = st.redeem.get(&k).and_then(PlayerJson::as_u64).unwrap_or(0) as u32;
-                if used + num > degree_limit {
+                let next_used = used.checked_add(num).ok_or_else(|| {
+                    PlayerError::InvalidParameter("redeem_limit_exceeded".into())
+                })?;
+                if next_used > degree_limit {
                     return Err(PlayerError::InvalidParameter("redeem_limit_exceeded".into()));
                 }
-                let (_, d_sub) = p.remove_item_by_template_with_delta(14_374, ticket_cost * num)?;
+                let total_tickets = ticket_cost.checked_mul(num).ok_or_else(|| {
+                    PlayerError::InvalidParameter("invalid_buy_num".into())
+                })?;
+                let (_, d_sub) = p.remove_item_by_template_with_delta(14_374, total_tickets)?;
                 delta.merge(d_sub);
                 let (d_add, _) = grant_triplets(
                     p,
@@ -2392,7 +2408,7 @@ pub fn try_handle_event_or_pay_rpc(
                     now_ts,
                 )?;
                 delta.merge(d_add);
-                st.redeem.insert(k, PlayerJson::from(used + num));
+                st.redeem.insert(k, PlayerJson::from(next_used));
                 st.save(p);
                 Ok(())
             });

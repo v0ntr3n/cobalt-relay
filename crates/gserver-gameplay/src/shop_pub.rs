@@ -4472,18 +4472,32 @@ impl BabelTowerShopEngine {
             return Err("invalid_buy_num");
         }
         let (unit_gold, unit_score) = Self::item_price_and_score(goods_id);
-        let cost = (unit_gold * u64::from(num)) as i64;
+        let cost_u64 = unit_gold
+            .checked_mul(u64::from(num))
+            .ok_or("price_overflow")?;
+        let cost = i64::try_from(cost_u64).map_err(|_| "price_overflow")?;
+        let cur_bought = self
+            .bought
+            .get(&player.uid)
+            .and_then(|m| m.get(&goods_id))
+            .copied()
+            .unwrap_or(0);
+        let new_bought = cur_bought.checked_add(num).ok_or("buy_limit_reached")?;
+        let score_add = unit_score
+            .checked_mul(u64::from(num))
+            .ok_or("price_overflow")?;
+        let cur_score = self.scores.get(&player.uid).copied().unwrap_or(0);
+        let new_score = cur_score.checked_add(score_add).ok_or("price_overflow")?;
+
         if player.gold < cost {
             return Err("not_enough_gold");
         }
         player.gold -= cost;
-        *self
-            .bought
+        self.bought
             .entry(player.uid)
             .or_default()
-            .entry(goods_id)
-            .or_insert(0) += num;
-        *self.scores.entry(player.uid).or_insert(0) += unit_score * u64::from(num);
+            .insert(goods_id, new_bought);
+        self.scores.insert(player.uid, new_score);
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -4503,20 +4517,42 @@ impl BabelTowerShopEngine {
         }
         let mut total_gold = 0u64;
         let mut total_score = 0u64;
-        for &(gid, qty) in buy_tb {
-            let (ug, us) = Self::item_price_and_score(gid);
-            total_gold += ug * u64::from(qty);
-            total_score += us * u64::from(qty);
+        let mut staged_bought: BTreeMap<u32, u32> = BTreeMap::new();
+        {
+            let existing = self.bought.get(&player.uid);
+            for &(gid, qty) in buy_tb {
+                if qty == 0 {
+                    return Err("invalid_buy_num");
+                }
+                let (ug, us) = Self::item_price_and_score(gid);
+                let line_gold = ug.checked_mul(u64::from(qty)).ok_or("price_overflow")?;
+                let line_score = us.checked_mul(u64::from(qty)).ok_or("price_overflow")?;
+                total_gold = total_gold
+                    .checked_add(line_gold)
+                    .ok_or("price_overflow")?;
+                total_score = total_score
+                    .checked_add(line_score)
+                    .ok_or("price_overflow")?;
+                let cur_gid = staged_bought
+                    .get(&gid)
+                    .copied()
+                    .unwrap_or_else(|| existing.and_then(|m| m.get(&gid)).copied().unwrap_or(0));
+                let next_gid = cur_gid.checked_add(qty).ok_or("buy_limit_reached")?;
+                staged_bought.insert(gid, next_gid);
+            }
         }
-        if player.gold < total_gold as i64 {
+        let cost = i64::try_from(total_gold).map_err(|_| "price_overflow")?;
+        let cur_score = self.scores.get(&player.uid).copied().unwrap_or(0);
+        let new_score = cur_score.checked_add(total_score).ok_or("price_overflow")?;
+        if player.gold < cost {
             return Err("not_enough_gold");
         }
-        player.gold -= total_gold as i64;
+        player.gold -= cost;
         let map = self.bought.entry(player.uid).or_default();
-        for &(gid, qty) in buy_tb {
-            *map.entry(gid).or_insert(0) += qty;
+        for (gid, cnt) in staged_bought {
+            map.insert(gid, cnt);
         }
-        *self.scores.entry(player.uid).or_insert(0) += total_score;
+        self.scores.insert(player.uid, new_score);
         let pushes = vec![PlayerState::build_user_update_push(
             [("gold", DtoValue::from(player.gold))],
             now_ts,
@@ -4615,20 +4651,22 @@ impl ActivityDiscountShopEngine {
             .get(&(player.uid, category, pack_id))
             .copied()
             .unwrap_or(0);
-        if cur + qty > max_limit {
+        let next_cur = cur.checked_add(qty).ok_or("buy_limit_reached")?;
+        if next_cur > max_limit {
             return Err("exceed_pack_limit");
         }
-        let total_gold = (unit_gold_cost * u64::from(qty)) as i64;
+        let total_gold_u64 = unit_gold_cost
+            .checked_mul(u64::from(qty))
+            .ok_or("price_overflow")?;
+        let total_gold = i64::try_from(total_gold_u64).map_err(|_| "price_overflow")?;
         if player.gold < total_gold {
             return Err("not_enough_gold");
         }
+        let total_reward_qty = reward_qty.checked_mul(qty).ok_or("buy_limit_reached")?;
+        let deltas = player.bag.add_item(reward_tid, total_reward_qty, now_ts)?;
         player.gold -= total_gold;
         self.purchases
-            .insert((player.uid, category, pack_id), cur + qty);
-
-        let deltas = player
-            .bag
-            .add_item(reward_tid, reward_qty * qty, now_ts)?;
+            .insert((player.uid, category, pack_id), next_cur);
         let mut pushes = Vec::new();
         if let Some(bp) = BagState::build_update_push(&deltas, now_ts) {
             pushes.push(bp);
@@ -5003,5 +5041,46 @@ mod tests {
             .unwrap();
         assert_eq!(lft2, after);
         assert!(lft2 + 7_200 > after);
+    }
+
+    #[test]
+    fn cb2_activity_shop_and_babel_shop_reject_u32_overflow_without_wrap() {
+        let mut p = PlayerState::new(88, "WrapTester", 1);
+        p.gold = i64::MAX / 2;
+
+        let mut act = ActivityDiscountShopEngine::new();
+        act.buy_pack(&mut p, "score", 1, 1, 50, 20, 17002, 5, NOW)
+            .unwrap();
+        let gold_after_one = p.gold;
+        let bag_after_one = p.bag.count_by_tid(17002);
+        assert_eq!(bag_after_one, 5);
+        assert_eq!(
+            act.buy_pack(&mut p, "score", 1, u32::MAX, 50, 20, 17002, 5, NOW)
+                .unwrap_err(),
+            "buy_limit_reached"
+        );
+        // Even with max_limit = u32::MAX, cur + qty and reward_qty * qty must reject without wrap
+        assert_eq!(
+            act.buy_pack(&mut p, "score", 1, u32::MAX, 50, u32::MAX, 17002, 5, NOW)
+                .unwrap_err(),
+            "buy_limit_reached"
+        );
+        assert_eq!(p.gold, gold_after_one);
+        assert_eq!(p.bag.count_by_tid(17002), bag_after_one);
+
+        let mut babel = BabelTowerShopEngine::new();
+        babel.buy_floor_item(&mut p, 1001, 1, NOW).unwrap();
+        let gold_after_babel = p.gold;
+        assert_eq!(
+            babel.buy_floor_item(&mut p, 1001, u32::MAX, NOW).unwrap_err(),
+            "buy_limit_reached"
+        );
+        assert_eq!(
+            babel
+                .buy_sweep_goods(&mut p, &[(1001, u32::MAX)], NOW)
+                .unwrap_err(),
+            "buy_limit_reached"
+        );
+        assert_eq!(p.gold, gold_after_babel);
     }
 }
