@@ -1194,67 +1194,71 @@ impl CopyCampaignEngine {
     pub fn get_chapter_ext(&mut self, uid: u64, chapter_id: u32, is_tm: bool) -> DtoValue {
         let copy_type = Self::copy_type_for_chapter(chapter_id);
         let chapters = self.ensure_player_chapters(uid, is_tm, copy_type);
-        let chap = chapters.entry(chapter_id).or_default();
-        let total_score: u32 = chap.stages.values().map(|s| s.stars).sum();
+        let chap_opt = chapters.get(&chapter_id);
+        let total_score: u32 =
+            chap_opt.map_or(0, |chap| chap.stages.values().map(|s| s.stars).sum());
+        let prize_mask = chap_opt.map_or(0, |chap| chap.prize_mask);
         let mut strongholds = BTreeMap::new();
         let mut va_copy = BTreeMap::new();
 
-        for (&copy_id, rec) in &chap.stages {
-            let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);
-            let total_allowed = (rec.resets_today + 1) * daily_cap;
-            let less_num = total_allowed.saturating_sub(rec.attacks_today);
-            let star_status = if chapter_id < 2001 {
-                0u32
-            } else if rec.stars >= 3 {
-                7u32
-            } else if rec.stars == 2 {
-                3u32
-            } else if rec.stars == 1 {
-                1u32
-            } else {
-                0u32
-            };
-            strongholds.insert(
-                copy_id.to_string(),
-                DtoValue::map([
-                    ("copy_id", DtoValue::from(copy_id)),
-                    ("star", DtoValue::from(rec.stars)),
-                    ("less_num", DtoValue::from(less_num)),
-                    ("pass", DtoValue::from(rec.attacks_today)),
-                    ("reset_num", DtoValue::from(rec.resets_today)),
-                    (
-                        "box_status",
-                        DtoValue::from(if rec.box_claimed {
-                            2u32
-                        } else if rec.stars > 0 {
-                            1u32
-                        } else {
-                            0u32
-                        }),
-                    ),
-                ]),
-            );
-            va_copy.insert(
-                copy_id.to_string(),
-                DtoValue::map([
-                    ("reset", DtoValue::from(rec.resets_today)),
-                    ("normal_star", DtoValue::from(rec.stars)),
-                    ("star_status", DtoValue::from(star_status)),
-                    // `CopyInfoDataController`: `canDefeatNum = (reset + 1) * limit - pass`!
-                    ("pass", DtoValue::from(rec.attacks_today)),
-                    (
-                        "box_reward",
-                        DtoValue::from(if rec.box_claimed { 1u32 } else { 0u32 }),
-                    ),
-                ]),
-            );
+        if let Some(chap) = chap_opt {
+            for (&copy_id, rec) in &chap.stages {
+                let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);
+                let total_allowed = (rec.resets_today + 1) * daily_cap;
+                let less_num = total_allowed.saturating_sub(rec.attacks_today);
+                let star_status = if chapter_id < 2001 {
+                    0u32
+                } else if rec.stars >= 3 {
+                    7u32
+                } else if rec.stars == 2 {
+                    3u32
+                } else if rec.stars == 1 {
+                    1u32
+                } else {
+                    0u32
+                };
+                strongholds.insert(
+                    copy_id.to_string(),
+                    DtoValue::map([
+                        ("copy_id", DtoValue::from(copy_id)),
+                        ("star", DtoValue::from(rec.stars)),
+                        ("less_num", DtoValue::from(less_num)),
+                        ("pass", DtoValue::from(rec.attacks_today)),
+                        ("reset_num", DtoValue::from(rec.resets_today)),
+                        (
+                            "box_status",
+                            DtoValue::from(if rec.box_claimed {
+                                2u32
+                            } else if rec.stars > 0 {
+                                1u32
+                            } else {
+                                0u32
+                            }),
+                        ),
+                    ]),
+                );
+                va_copy.insert(
+                    copy_id.to_string(),
+                    DtoValue::map([
+                        ("reset", DtoValue::from(rec.resets_today)),
+                        ("normal_star", DtoValue::from(rec.stars)),
+                        ("star_status", DtoValue::from(star_status)),
+                        // `CopyInfoDataController`: `canDefeatNum = (reset + 1) * limit - pass`!
+                        ("pass", DtoValue::from(rec.attacks_today)),
+                        (
+                            "box_reward",
+                            DtoValue::from(if rec.box_claimed { 1u32 } else { 0u32 }),
+                        ),
+                    ]),
+                );
+            }
         }
 
         DtoValue::map([
             ("chapter_id", DtoValue::from(chapter_id)),
             ("score", DtoValue::from(total_score)),
-            ("prize", DtoValue::from(chap.prize_mask)),
-            ("prized_num", DtoValue::from(chap.prize_mask)),
+            ("prize", DtoValue::from(prize_mask)),
+            ("prized_num", DtoValue::from(prize_mask)),
             ("va_copy", DtoValue::Map(va_copy)),
             ("va_copy_info", DtoValue::Map(strongholds)),
         ])
@@ -1269,6 +1273,75 @@ impl CopyCampaignEngine {
             return true;
         }
         allow_tm && tm_chapter_stage_ids(chapter_id).contains(&copy_id)
+    }
+
+    fn validate_stage_unlocked(
+        &mut self,
+        uid: u64,
+        chapter_id: u32,
+        copy_id: u32,
+        is_tutorial_before_login: bool,
+        is_tm: bool,
+    ) -> Result<(), &'static str> {
+        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
+            return Err("invalid_copy_stage");
+        }
+        if is_tutorial_before_login || chapter_id == 1000 {
+            return Ok(());
+        }
+        let copy_type = Self::copy_type_for_chapter(chapter_id);
+        let stage_list = if is_tm {
+            tm_chapter_stage_ids(chapter_id)
+        } else {
+            chapter_stage_ids(chapter_id)
+        };
+        let Some(stage_idx) = stage_list.iter().position(|&id| id == copy_id) else {
+            return Err("invalid_copy_stage");
+        };
+
+        let chapters = self.ensure_player_chapters(uid, is_tm, copy_type);
+        let already_cleared_target = chapters
+            .get(&chapter_id)
+            .and_then(|c| c.stages.get(&copy_id))
+            .is_some_and(|r| r.stars > 0);
+        if already_cleared_target {
+            return Ok(());
+        }
+
+        // Chapter gate: starting chapters (`1001` normal, `2001` elite) are open from the start;
+        // subsequent chapters require clearing the previous chapter's final stronghold.
+        let is_starting_chapter = (copy_type == 1 && chapter_id == 1001)
+            || (copy_type == 2 && chapter_id == 2001);
+        if !is_starting_chapter {
+            let prev_chapter = chapter_id.saturating_sub(1);
+            let prev_stages = if is_tm {
+                tm_chapter_stage_ids(prev_chapter)
+            } else {
+                chapter_stage_ids(prev_chapter)
+            };
+            let prev_chapter_cleared = prev_stages.last().copied().is_some_and(|last_stage| {
+                chapters
+                    .get(&prev_chapter)
+                    .and_then(|c| c.stages.get(&last_stage))
+                    .is_some_and(|r| r.stars > 0)
+            });
+            if !prev_chapter_cleared {
+                return Err("chapter_locked");
+            }
+        }
+
+        // Stronghold gate (`require_strongh_id`): each stage after the first requires the prior stage cleared.
+        if stage_idx > 0 {
+            let prev_stage = stage_list[stage_idx - 1];
+            let prev_stage_cleared = chapters
+                .get(&chapter_id)
+                .and_then(|c| c.stages.get(&prev_stage))
+                .is_some_and(|r| r.stars > 0);
+            if !prev_stage_cleared {
+                return Err("stage_locked");
+            }
+        }
+        Ok(())
     }
 
     /// Starts a PvE stage fight (`copy.attack`, `timeMachineCopy.attack`, or `user.beforLoginBattle`),
@@ -1300,9 +1373,13 @@ impl CopyCampaignEngine {
         is_tutorial_before_login: bool,
         is_tm: bool,
     ) -> Result<DtoValue, &'static str> {
-        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
-            return Err("invalid_copy_stage");
-        }
+        self.validate_stage_unlocked(
+            player.uid,
+            chapter_id,
+            copy_id,
+            is_tutorial_before_login,
+            is_tm,
+        )?;
         let copy_type = Self::copy_type_for_chapter(chapter_id);
         let exec_cost = Self::exec_cost_for_chapter(chapter_id);
         let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);
@@ -1427,6 +1504,7 @@ impl CopyCampaignEngine {
         now_ts: u64,
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        self.validate_stage_unlocked(player.uid, chapter_id, copy_id, false, is_tm)?;
         let pending = match self.pending_battles.remove(&(player.uid, is_tm)) {
             Some(p) if p.chapter_id == chapter_id && p.copy_id == copy_id && p.is_tm == is_tm => p,
             _ => {
@@ -9209,8 +9287,19 @@ mod unit_tests {
             "invalid_copy_stage"
         );
 
-        // Clearing 100105 (4th stage of 1001) MUST NOT prematurely unlock chapter 1002!
+        // Clearing 100101 -> 100102 gives 6 stars (>= 5 box 0, < 10 box 1);
+        // clearing through 100105 (4th stage of 1001) MUST NOT prematurely unlock chapter 1002!
         let _ = engine.pass_stage(&mut p, 1001, 100_101, TS).unwrap();
+        let _ = engine.pass_stage(&mut p, 1001, 100_102, TS).unwrap();
+
+        // With 6 stars >= 5 (`score_require = [5, 10, 15]`), box 0 succeeds while box 1 (10) rejects
+        assert_eq!(
+            engine.fetch_chapter_prize(&mut p, 1001, 1, TS).unwrap_err(),
+            "stars_not_enough"
+        );
+        assert!(engine.fetch_chapter_prize(&mut p, 1001, 0, TS).is_ok());
+
+        let _ = engine.pass_stage(&mut p, 1001, 100_103, TS).unwrap();
         let _ = engine.pass_stage(&mut p, 1001, 100_105, TS).unwrap();
         let list_mid = engine.get_list(1001, 1);
         assert!(
@@ -9220,13 +9309,6 @@ mod unit_tests {
                 .is_none(),
             "Chapter 1002 must NOT unlock before clearing final boss 100106"
         );
-
-        // With 6 stars >= 5 (`score_require = [5, 10, 15]`), box 0 succeeds while box 1 (10) rejects
-        assert_eq!(
-            engine.fetch_chapter_prize(&mut p, 1001, 1, TS).unwrap_err(),
-            "stars_not_enough"
-        );
-        assert!(engine.fetch_chapter_prize(&mut p, 1001, 0, TS).is_ok());
 
         // Clearing 100106 (Tả Từ) unlocks chapter 1002 AND Elite 2001 (level >= 26)
         let _ = engine.pass_stage(&mut p, 1001, 100_106, TS).unwrap();
@@ -9958,5 +10040,46 @@ mod unit_tests {
             cg_after_dismiss.get_guild_info(p2.uid, &all_players, TS + 6),
             DtoValue::from("not_In_Guild")
         );
+    }
+
+    #[test]
+    fn test_copy_progression_gates_reject_locked_stages_and_chapters() {
+        let mut p = PlayerState::new(9201, "GateHero", 1);
+        p.execution = 500;
+        p.level = 50;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().level = 50;
+        p.roster.heroes.get_mut(&10_000_001).unwrap().recalculate_stats();
+
+        let mut copy = CopyCampaignEngine::new();
+        assert_eq!(
+            copy.attack_stage(&p, 1001, 100102, false).unwrap_err(),
+            "stage_locked"
+        );
+        assert_eq!(
+            copy.pass_stage(&mut p, 1001, 100102, TS).unwrap_err(),
+            "stage_locked"
+        );
+        assert_eq!(
+            copy.attack_stage(&p, 1002, 100201, false).unwrap_err(),
+            "chapter_locked"
+        );
+        assert_eq!(
+            copy.pass_stage(&mut p, 1002, 100201, TS).unwrap_err(),
+            "chapter_locked"
+        );
+        // Inspecting chapter 1002 via get_chapter must NOT unlock 1002
+        let _ = copy.get_chapter(p.uid, 1002);
+        assert_eq!(
+            copy.attack_stage(&p, 1002, 100201, false).unwrap_err(),
+            "chapter_locked"
+        );
+
+        // Sequential clear through 100106 unlocks 100201
+        for st in [100101, 100102, 100103, 100105, 100106] {
+            assert!(copy.attack_stage(&p, 1001, st, false).is_ok());
+            assert!(copy.pass_stage(&mut p, 1001, st, TS).is_ok());
+        }
+        assert!(copy.attack_stage(&p, 1002, 100201, false).is_ok());
+        assert!(copy.pass_stage(&mut p, 1002, 100201, TS).is_ok());
     }
 }

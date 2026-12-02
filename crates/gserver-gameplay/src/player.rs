@@ -1057,7 +1057,7 @@ impl PlayerState {
         if nb == 0 {
             return;
         }
-        self.gold = self.gold.saturating_add(nb as i64);
+        self.gold = self.gold.saturating_add(i64::try_from(nb).unwrap_or(i64::MAX));
         self.gold_recharge_accum_all = self.gold_recharge_accum_all.saturating_add(nb);
         self.vip_exp = self.vip_exp.saturating_add(nb);
         let computed = Self::vip_level_from_exp(self.vip_exp);
@@ -1454,16 +1454,20 @@ impl PlayerState {
             1 => {
                 self.copper = self
                     .copper
-                    .saturating_add(amount as i64)
+                    .saturating_add(i64::try_from(amount).unwrap_or(i64::MAX))
                     .min(Self::COPPER_CAP);
                 ("copper", DtoValue::from(self.copper))
             }
             2 => {
-                self.gold = self.gold.saturating_add(amount as i64);
+                self.gold = self
+                    .gold
+                    .saturating_add(i64::try_from(amount).unwrap_or(i64::MAX));
                 ("gold", DtoValue::from(self.gold))
             }
             3 => {
-                self.gold_bind = self.gold_bind.saturating_add(amount as i64);
+                self.gold_bind = self
+                    .gold_bind
+                    .saturating_add(i64::try_from(amount).unwrap_or(i64::MAX));
                 ("gold_bind", DtoValue::from(self.gold_bind))
             }
             7 => {
@@ -1479,7 +1483,9 @@ impl PlayerState {
                 ("tower_coin", DtoValue::from(self.tower_num))
             }
             14 => {
-                self.execution = self.execution.saturating_add(amount as u32);
+                self.execution = self
+                    .execution
+                    .saturating_add(u32::try_from(amount).unwrap_or(u32::MAX));
                 ("execution", DtoValue::from(self.execution))
             }
             15 => {
@@ -1491,7 +1497,9 @@ impl PlayerState {
                 ("guild_point", DtoValue::from(self.clan_contri))
             }
             18 => {
-                self.energy = self.energy.saturating_add(amount as u32);
+                self.energy = self
+                    .energy
+                    .saturating_add(u32::try_from(amount).unwrap_or(u32::MAX));
                 ("energy", DtoValue::from(self.energy))
             }
             19 => {

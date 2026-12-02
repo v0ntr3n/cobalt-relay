@@ -217,7 +217,7 @@ pub fn execute_gm_command(
             "GM Commands: /help | /gold <amt> | /recharge <nb> | /silver <amt> | /vip <0..16> | /level <1..200> | /item <tid> <qty> | /hero <htid> | /mail [tid] [qty] | /heal".to_owned()
         }
         GmCommand::Gold(delta) => {
-            player.gold = (player.gold + delta).max(0);
+            player.gold = player.gold.saturating_add(delta).max(0);
             client_pushes.push(PlayerState::build_user_update_push(
                 [("gold", DtoValue::from(player.gold))],
                 now_ts,
@@ -249,7 +249,7 @@ pub fn execute_gm_command(
             )
         }
         GmCommand::Silver(delta) => {
-            let raw = (player.copper + delta).max(0);
+            let raw = player.copper.saturating_add(delta).max(0);
             let capped = raw > PlayerState::COPPER_CAP;
             player.copper = raw.min(PlayerState::COPPER_CAP);
             client_pushes.push(PlayerState::build_user_update_push(
@@ -802,5 +802,69 @@ mod tests {
 
         // Second page at offset 20 returns empty array so `#ret == 0` sets `self.isOver = true`
         assert!(chat.get_last_main_pop(20, 20).as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gm_gold_silver_and_recharge_saturate_without_wrapping() {
+        let mut p = PlayerState::new(7777, "GmSatHero", 1);
+        p.gm_enabled = true;
+        p.gold = 88_888;
+        p.copper = 10_050_000;
+        let mut mail = MailAndRewardCenter::new();
+        let mut town = TownRoomManager::new();
+
+        let res_gold = execute_gm_command(
+            GmCommand::Gold(i64::MAX),
+            &mut p,
+            &mut mail,
+            &mut town,
+            1_700_000_000,
+        )
+        .expect("gm gold");
+        assert_eq!(p.gold, i64::MAX);
+        assert!(res_gold.summary.contains(&i64::MAX.to_string()));
+
+        let res_silver = execute_gm_command(
+            GmCommand::Silver(i64::MAX),
+            &mut p,
+            &mut mail,
+            &mut town,
+            1_700_000_001,
+        )
+        .expect("gm silver");
+        assert_eq!(p.copper, PlayerState::COPPER_CAP);
+        assert!(res_silver.summary.contains(&PlayerState::COPPER_CAP.to_string()));
+
+        // Negative i64::MIN clamps cleanly to 0
+        execute_gm_command(
+            GmCommand::Gold(i64::MIN),
+            &mut p,
+            &mut mail,
+            &mut town,
+            1_700_000_002,
+        )
+        .expect("gm gold min");
+        execute_gm_command(
+            GmCommand::Silver(i64::MIN),
+            &mut p,
+            &mut mail,
+            &mut town,
+            1_700_000_003,
+        )
+        .expect("gm silver min");
+        assert_eq!(p.gold, 0);
+        assert_eq!(p.copper, 0);
+
+        // /recharge with u64::MAX saturates gold instead of wrapping via `nb as i64`
+        p.gold = 500;
+        execute_gm_command(
+            GmCommand::Recharge(u64::MAX),
+            &mut p,
+            &mut mail,
+            &mut town,
+            1_700_000_004,
+        )
+        .expect("gm recharge max");
+        assert_eq!(p.gold, i64::MAX);
     }
 }

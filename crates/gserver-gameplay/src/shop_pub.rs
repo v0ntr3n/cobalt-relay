@@ -730,7 +730,10 @@ impl TavernRaffleEngine {
         // Grant copper bonus from `raffle.db` (`copper_one = 1000/2000`, `copper_ten = 10000/20000`)
         let unit_copper = if pool == RafflePool::Warrior { 1_000 } else { 2_000 };
         let bonus_copper = unit_copper * i64::from(count);
-        player.copper = (player.copper + bonus_copper).min(PlayerState::COPPER_CAP);
+        player.copper = player
+            .copper
+            .saturating_add(bonus_copper)
+            .min(PlayerState::COPPER_CAP);
 
         let mut pre_pushes = Vec::new();
         if let Some(bp) = BagState::build_update_push(&bag_deltas, now_ts) {
@@ -916,7 +919,10 @@ impl TavernRaffleEngine {
             0i64
         };
         if bonus_copper > 0 {
-            player.copper = (player.copper + bonus_copper).min(PlayerState::COPPER_CAP);
+            player.copper = player
+                .copper
+                .saturating_add(bonus_copper)
+                .min(PlayerState::COPPER_CAP);
         }
 
         let (rot, sub_pos) = active_entry;

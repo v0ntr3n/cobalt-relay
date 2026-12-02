@@ -2528,8 +2528,31 @@ pub fn try_handle_player_rpc(
                 return Some(Err("invalid_promotion_target".to_string()));
             }
             let tid_u64 = target as u64;
+            let is_forge_to = m.starts_with("forge.to");
             let mut bag_upserted = Vec::new();
             let res = store.mutate_player(uid, now_ts, |p| {
+                let has_hero = p.heroes.contains_key(&tid_u64);
+                let bag_gid_opt = resolve_bag_gid(p, tid_u64).filter(|&gid| {
+                    BagType::from_gid(gid).is_some_and(|bt| {
+                        p.inventory
+                            .bags
+                            .get(&bt)
+                            .and_then(|s| s.get(&gid))
+                            .is_some()
+                    })
+                });
+                let has_equipped = p
+                    .formation
+                    .arming
+                    .values()
+                    .any(|sm| sm.values().any(|it| it.item_id == tid_u64));
+                if !has_hero && bag_gid_opt.is_none() && !has_equipped {
+                    return Err(if is_forge_to {
+                        PlayerError::ItemNotFound(tid_u64.to_string())
+                    } else {
+                        PlayerError::HeroNotFound(tid_u64)
+                    });
+                }
                 p.consume_currency(CurrencyType::Copper, 10_000, now_ts)?;
                 if let Some(h) = p.heroes.get_mut(&tid_u64) {
                     if m.starts_with("darkGold.") {
@@ -2558,7 +2581,7 @@ pub fn try_handle_player_rpc(
                     return Ok(());
                 }
                 // Equipment quality promotion
-                if let Some(gid) = resolve_bag_gid(p, tid_u64) {
+                if let Some(gid) = bag_gid_opt {
                     if let Some(bt) = BagType::from_gid(gid) {
                         if let Some(it) = p.inventory.bags.get_mut(&bt).and_then(|s| s.get_mut(&gid))
                         {
@@ -3626,6 +3649,15 @@ pub fn try_handle_player_rpc(
             let mut new_reinforce_lv = 1u32;
             let mut bag_upserted: Vec<BagItem> = Vec::new();
             let res = store.mutate_player(uid, now_ts, |p| {
+                let target_in_arming = p
+                    .formation
+                    .arming
+                    .values()
+                    .any(|sm| sm.values().any(|it| it.item_id == item_id));
+                let target_in_bag = p.inventory.get_by_item_id(item_id).is_some();
+                if !target_in_arming && !target_in_bag {
+                    return Err(PlayerError::ItemNotFound(item_id.to_string()));
+                }
                 p.consume_currency(CurrencyType::Copper, cost_copper, now_ts)?;
                 let max_lv = (p.level * 2).max(20);
                 let mut found = false;

@@ -1468,4 +1468,25 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn test_33_arena_and_tower_reject_negative_zero_buy_and_sweep_counts() {
+        let mut eng = make_engine_with_two_players();
+        let gold_before = eng.players[&1001].gold;
+        for (method, args) in [
+            ("arena.buyAtkNum", vec![DtoValue::from(-1)]),
+            ("arena.buyAtkNum", vec![DtoValue::from(0)]),
+            ("arena.sweep", vec![DtoValue::from(15), DtoValue::from(-1)]),
+            ("arena.sweep", vec![DtoValue::from(16), DtoValue::from(15), DtoValue::from(0)]),
+            ("arena.quickChallenge", vec![DtoValue::from(15), DtoValue::from(0)]),
+            ("dota.buyAtkNum", vec![DtoValue::from(-5)]),
+            ("dota.buyEliteAtkNum", vec![DtoValue::from(0)]),
+            ("purgatory.buyAtkNum", vec![DtoValue::from(-1)]),
+            ("babeltower.buyAtkNum", vec![DtoValue::from(-1)]),
+        ] {
+            let out = eng.dispatch(1001, &RpcRequest::new(method, args, 10), NOW);
+            assert_ne!(out.response.err, "ok", "{method} must reject non-positive count");
+        }
+        assert_eq!(eng.players[&1001].gold, gold_before);
+    }
 }

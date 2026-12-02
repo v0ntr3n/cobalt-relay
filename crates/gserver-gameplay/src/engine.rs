@@ -1390,14 +1390,19 @@ impl GameplayEngine {
                 }
                 "babeltower.reset" => Ok(self.babel_tower.reset(uid, now_ts)),
                 "babeltower.buyAtkNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.babel_tower
-                        .buy_atk_num(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.babel_tower
+                                .buy_atk_num(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "babeltower.receiveReward" => {
                     let reward_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
@@ -1528,34 +1533,49 @@ impl GameplayEngine {
                     })
                 }
                 "dota.buyAtkNum" | "dota.buyNormalAttackNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.dota_tower
-                        .buy_atk_num(player, 0, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.dota_tower
+                                .buy_atk_num(player, 0, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "dota.buyEliteAtkNum" | "dota.buyEliteAttackNum" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.dota_tower
-                        .buy_atk_num(player, 1, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.dota_tower
+                                .buy_atk_num(player, 1, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "purgatory.buyAtkNum" | "purgatory.buyTime" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.dota_tower
-                        .buy_atk_num(player, 2, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.dota_tower
+                                .buy_atk_num(player, 2, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 "timeMachineDotaTop.getInfo" => Ok(self.dota_tower.top_get_info(uid)),
                 "timeMachineDotaTop.getLayerRank" => Ok(self
@@ -1800,46 +1820,66 @@ impl GameplayEngine {
                     let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     // `ArenaProxy.lua:198` passes `[my_pos, target_pos, target_uid, bPassFight]`
                     // (a single quick challenge, NEVER a multi-sweep using `target_uid` as count!).
-                    let (target_pos, count) =
+                    let target_res: Result<(u32, u32), &'static str> =
                         if req.args.len() >= 3 || (a0 == my_pos && req.args.len() == 2) {
                             let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                            (tp, 1u32)
+                            Ok((tp, 1u32))
                         } else if req.args.len() == 2 {
-                            let cnt = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1).max(1);
-                            (a0, cnt)
+                            parse_optional_positive_dto_u32(
+                                req.args.get(1),
+                                "invalid_sweep_count",
+                            )
+                            .map(|cnt_opt| (a0, cnt_opt.unwrap_or(1)))
                         } else {
-                            (a0, 1u32)
+                            Ok((a0, 1u32))
                         };
-                    let player = self.players.get_mut(&uid).unwrap();
-                    let out = self.arena.sweep(player, target_pos, count, now_ts);
-                    if out.is_ok() {
-                        self.daily_task.record_progress(uid, 3, count, 1);
+                    match target_res {
+                        Err(code) => Err(code),
+                        Ok((target_pos, count)) => {
+                            let player = self.players.get_mut(&uid).unwrap();
+                            let out = self.arena.sweep(player, target_pos, count, now_ts);
+                            if out.is_ok() {
+                                self.daily_task.record_progress(uid, 3, count, 1);
+                            }
+                            out.map(|(ret, pushes)| {
+                                client_pushes.extend(pushes);
+                                ret
+                            })
+                        }
                     }
-                    out.map(|(ret, pushes)| {
-                        client_pushes.extend(pushes);
-                        ret
-                    })
                 }
                 rpc::ARENA_SWEEP | "tmArena.sweep" => {
                     let my_pos = self.arena.ensure_registered(&self.players[&uid]);
                     let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let (target_pos, count) = if a0 == my_pos && req.args.len() >= 2 {
-                        let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
-                        let cnt = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(5);
-                        (tp, cnt)
-                    } else {
-                        let cnt = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(5);
-                        (a0, cnt)
-                    };
-                    let player = self.players.get_mut(&uid).unwrap();
-                    let out = self.arena.sweep(player, target_pos, count, now_ts);
-                    if out.is_ok() {
-                        self.daily_task.record_progress(uid, 3, count, 1);
+                    let target_res: Result<(u32, u32), &'static str> =
+                        if a0 == my_pos && req.args.len() >= 2 {
+                            let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                            parse_optional_positive_dto_u32(
+                                req.args.get(2),
+                                "invalid_sweep_count",
+                            )
+                            .map(|cnt_opt| (tp, cnt_opt.unwrap_or(5)))
+                        } else {
+                            parse_optional_positive_dto_u32(
+                                req.args.get(1),
+                                "invalid_sweep_count",
+                            )
+                            .map(|cnt_opt| (a0, cnt_opt.unwrap_or(5)))
+                        };
+                    match target_res {
+                        Err(code) => Err(code),
+                        Ok((target_pos, count)) => {
+                            let player = self.players.get_mut(&uid).unwrap();
+                            let out = self.arena.sweep(player, target_pos, count, now_ts);
+                            if out.is_ok() {
+                                self.daily_task.record_progress(uid, 3, count, 1);
+                            }
+                            out.map(|(ret, pushes)| {
+                                client_pushes.extend(pushes);
+                                ret
+                            })
+                        }
                     }
-                    out.map(|(ret, pushes)| {
-                        client_pushes.extend(pushes);
-                        ret
-                    })
                 }
                 rpc::ARENA_BUY_TIMES
                 | "arena.buyAtkNum"
@@ -1847,14 +1887,19 @@ impl GameplayEngine {
                 | "tmArena.buyChallengeTimes"
                 | "tmArena.buyAtkNum"
                 | "tmArena.buyAddedChallenge" => {
-                    let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.arena
-                        .buy_atk_num(player, count, now_ts)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    match parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num") {
+                        Err(code) => Err(code),
+                        Ok(count_opt) => {
+                            let count = count_opt.unwrap_or(1);
+                            let player = self.players.get_mut(&uid).unwrap();
+                            self.arena
+                                .buy_atk_num(player, count, now_ts)
+                                .map(|(ret, pushes)| {
+                                    client_pushes.extend(pushes);
+                                    ret
+                                })
+                        }
+                    }
                 }
                 rpc::ARENA_FETCH_REWARD
                 | "arena.receiveRankReward"

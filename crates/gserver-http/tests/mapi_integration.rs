@@ -1408,3 +1408,70 @@ fn test_33_consume_issued_game_hash_single_use_and_bindings() {
         .consume_issued_game_hash(hash, pid, Some(qid), Some(sid), Some("dev_t33"))
         .is_none());
 }
+
+#[test]
+fn test_34_guest_account_cannot_be_hijacked_via_account_auth() {
+    let mut cfg = ServerConfig::default();
+    cfg.strict_auth_sig = true;
+    let (_svc, handle) = start_mapi_server("127.0.0.1:0", cfg).expect("bind server");
+    let addr = handle.local_addr();
+
+    let dev = "victim_device_secret_12345";
+    let ts = "1795501000";
+    let gsig = compute_guest_auth_sig(DEFAULT_AUTH_SECRET, DEFAULT_GTSDK_GAME_ID, dev, ts);
+    let create_url = format!(
+        "/api/login/createUser/guest?deviceID={}&timestamp={}&sig={}&gameID=GCLIENT",
+        dev, ts, gsig
+    );
+    let guest_resp = http_post(
+        addr,
+        &create_url,
+        "application/x-www-form-urlencoded",
+        b"",
+        None,
+    );
+    let gj = guest_resp.json();
+    assert_eq!(gj.get("returnCode").and_then(JsonValue::as_str), Some("2"));
+    let expected_uid = gj.get("userID").and_then(JsonValue::as_str).unwrap().to_string();
+
+    // Attacker tries /api/login/auth/account with derived guest_<12hex> username & wrong password
+    let guest_uname = format!("guest_{}", &md5_hex(dev)[..12]);
+    let wrong_pw = md5_hex("TotallyWrongPassword999!");
+    let asig = compute_account_auth_sig(
+        DEFAULT_AUTH_SECRET,
+        DEFAULT_GTSDK_GAME_ID,
+        &guest_uname,
+        &wrong_pw,
+        ts,
+    );
+    let hijack_resp = http_post(
+        addr,
+        "/api/login/auth/account",
+        "application/x-www-form-urlencoded",
+        format!(
+            "u={}&p={}&timestamp={}&sig={}&gameID=GCLIENT",
+            guest_uname, wrong_pw, ts, asig
+        )
+        .as_bytes(),
+        None,
+    );
+    let hj = hijack_resp.json();
+    assert_eq!(hj.get("returnCode").and_then(JsonValue::as_str), Some("-1"));
+    assert!(hj.get("sessionID").is_none());
+    assert!(hijack_resp.cookies.is_empty());
+
+    // Legitimate guest login via createUser/guest with real deviceID still recovers account
+    let recov_resp = http_post(
+        addr,
+        &create_url,
+        "application/x-www-form-urlencoded",
+        b"",
+        None,
+    );
+    let rj = recov_resp.json();
+    assert_eq!(rj.get("returnCode").and_then(JsonValue::as_str), Some("1"));
+    assert_eq!(
+        rj.get("userID").and_then(JsonValue::as_str),
+        Some(expected_uid.as_str())
+    );
+}

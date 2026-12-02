@@ -1886,7 +1886,7 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
 
     let pre_user = client_a.call_rpc("user.getUser", vec![], false).ret;
     let pre_exec = pre_user.get_field("execution").and_then(Value::as_i64).unwrap();
-    let pre_exp = pre_user.get_field("exp").and_then(Value::as_i64).unwrap();
+    let _pre_exp = pre_user.get_field("exp").and_then(Value::as_i64).unwrap();
     let pre_copper = parse_copper(&pre_user) as i64;
     let pre_soul = pre_user.get_field("hero_soul").and_then(Value::as_i64).unwrap();
     let pre_gold = pre_user.get_field("gold").and_then(Value::as_i64).unwrap();
@@ -1992,11 +1992,31 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
     assert!(pass_pushes.iter().any(|p| p.callback_name.as_deref() == Some("user.updateUser")));
     assert!(pass_pushes.iter().any(|p| p.callback_name.as_deref() == Some("bag.update")));
 
-    assert_eq!(client_a.call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_106)], false).err, "ok");
+    // Locked stage 100106 must be rejected before clearing 100102 -> 100103 -> 100105
     assert_eq!(
-        client_a.call_rpc("copy.pass", vec![Value::Int(1001), Value::Int(100_106), Value::empty_array()], false).err,
-        "ok"
+        client_a
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_106)], false)
+            .err,
+        "stage_locked"
     );
+    for st in [100_102, 100_103, 100_105, 100_106] {
+        assert_eq!(
+            client_a
+                .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(st)], false)
+                .err,
+            "ok"
+        );
+        assert_eq!(
+            client_a
+                .call_rpc(
+                    "copy.pass",
+                    vec![Value::Int(1001), Value::Int(st), Value::empty_array()],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
     assert_eq!(client_a.call_rpc("copy.fetchPrize", vec![Value::Int(1001), Value::Int(0)], false).err, "ok");
     assert_eq!(
         client_a.call_rpc("copy.fetchPrize", vec![Value::Int(1001), Value::Int(0)], false).err,
@@ -2004,21 +2024,28 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
     );
 
     let mid_user = client_a.call_rpc("user.getUser", vec![], false).ret;
-    assert_eq!(mid_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 12));
-    assert_eq!(mid_user.get_field("exp").and_then(Value::as_i64), Some(pre_exp + 4200));
-    assert_eq!(parse_copper(&mid_user) as i64, pre_copper + 1750 + 3000);
-    assert_eq!(mid_user.get_field("hero_soul").and_then(Value::as_i64), Some(pre_soul + 60 + 110));
+    assert_eq!(mid_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 30));
+    assert_eq!(mid_user.get_field("level").and_then(Value::as_i64), Some(36));
+    assert_eq!(mid_user.get_field("exp").and_then(Value::as_i64), Some(2160));
+    assert_eq!(
+        parse_copper(&mid_user) as i64,
+        pre_copper + 1750 + 2000 + 2250 + 2750 + 3000
+    );
+    assert_eq!(
+        mid_user.get_field("hero_soul").and_then(Value::as_i64),
+        Some(pre_soul + 60 + 70 + 80 + 100 + 110)
+    );
     assert_eq!(mid_user.get_field("gold").and_then(Value::as_i64), Some(pre_gold + 100));
     let mid_bag = client_a.call_rpc("bag.bagInfo", vec![], false).ret;
-    assert_eq!(sum_bag_template_count(&mid_bag, "item", 17_002), pre_17002 + 2);
+    assert_eq!(sum_bag_template_count(&mid_bag, "item", 17_002), pre_17002 + 5);
     assert_eq!(sum_bag_template_count(&mid_bag, "item", 16_012), pre_16012 + 1);
 
     let copy_list = client_a.call_rpc("copy.getList", vec![Value::Int(1)], false);
     assert_eq!(copy_list.err, "ok");
     assert_catalog_valid("copy.getList", &[Value::Int(1)], &copy_list);
     let c1001 = copy_list.ret.get_field("copyData").and_then(|cd| cd.get_field("1001")).unwrap();
-    assert_eq!(c1001.get_field("star").and_then(Value::as_i64), Some(6));
-    assert_eq!(c1001.get_field("pass_strongh").and_then(Value::as_i64), Some(2));
+    assert_eq!(c1001.get_field("star").and_then(Value::as_i64), Some(15));
+    assert_eq!(c1001.get_field("pass_strongh").and_then(Value::as_i64), Some(5));
     assert_eq!(c1001.get_field("prize").and_then(Value::as_i64), Some(1));
     assert!(copy_list.ret.get_field("copyData").and_then(|cd| cd.get_field("1002")).is_some());
 
@@ -2105,14 +2132,15 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
         Some(uid_a),
     );
     let cold_user = cold_client.call_rpc("user.getUser", vec![], false).ret;
-    assert_eq!(cold_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 12));
-    assert_eq!(cold_user.get_field("exp").and_then(Value::as_i64), Some(pre_exp + 4200));
+    assert_eq!(cold_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 30));
+    assert_eq!(cold_user.get_field("level").and_then(Value::as_i64), Some(36));
+    assert_eq!(cold_user.get_field("exp").and_then(Value::as_i64), Some(2160));
     assert_eq!(cold_user.get_field("gold").and_then(Value::as_i64), Some(pre_star_gold + 188 + 588));
 
     let cold_copy_list = cold_client.call_rpc("copy.getList", vec![Value::Int(1)], false).ret;
     let cold_c1001 = cold_copy_list.get_field("copyData").and_then(|cd| cd.get_field("1001")).unwrap();
-    assert_eq!(cold_c1001.get_field("star").and_then(Value::as_i64), Some(6));
-    assert_eq!(cold_c1001.get_field("pass_strongh").and_then(Value::as_i64), Some(2));
+    assert_eq!(cold_c1001.get_field("star").and_then(Value::as_i64), Some(15));
+    assert_eq!(cold_c1001.get_field("pass_strongh").and_then(Value::as_i64), Some(5));
     assert_eq!(cold_c1001.get_field("prize").and_then(Value::as_i64), Some(1));
     assert!(cold_copy_list.get_field("copyData").and_then(|cd| cd.get_field("1002")).is_some());
     let cold_copy_chap = cold_client.call_rpc("copy.getCopy", vec![Value::Int(1001)], false).ret;
@@ -2134,7 +2162,7 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
         "level_not_enough"
     );
     let cold_bag = cold_client.call_rpc("bag.bagInfo", vec![], false).ret;
-    assert_eq!(sum_bag_template_count(&cold_bag, "item", 17_002), pre_17002 + 2);
+    assert_eq!(sum_bag_template_count(&cold_bag, "item", 17_002), pre_17002 + 5);
     assert_eq!(sum_bag_template_count(&cold_bag, "item", 10_010), pre_10010 + 20);
     assert_eq!(sum_bag_template_count(&cold_bag, "soul", 50_406), pre_50406 + 35);
 
@@ -4171,26 +4199,28 @@ fn wave2_all_playable_modes_pipelined_resilience_and_b08_b19_restart_e2e() {
             .err,
         "ok"
     );
-    assert_eq!(
-        client
-            .call_rpc(
-                "timeMachineCopy.attack",
-                vec![Value::Int(1001), Value::Int(100_104)],
-                false,
-            )
-            .err,
-        "ok"
-    );
-    assert_eq!(
-        client
-            .call_rpc(
-                "timeMachineCopy.pass",
-                vec![Value::Int(1001), Value::Int(100_104)],
-                false,
-            )
-            .err,
-        "ok"
-    );
+    for tm_stage in [100_101, 100_102, 100_103, 100_104] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "timeMachineCopy.attack",
+                    vec![Value::Int(1001), Value::Int(tm_stage)],
+                    false,
+                )
+                .err,
+            "ok"
+        );
+        assert_eq!(
+            client
+                .call_rpc(
+                    "timeMachineCopy.pass",
+                    vec![Value::Int(1001), Value::Int(tm_stage)],
+                    false,
+                )
+                .err,
+            "ok"
+        );
+    }
 
     // Elite Copy (`ecopy.*`)
     assert_eq!(client.call_rpc("ecopy.getEliteCopyInfo", vec![], false).err, "ok");
@@ -9492,5 +9522,228 @@ fn strict_all_security_hardening_user_login_ownership_and_adjacent_quantities() 
 
     drop(victim_a);
     drop(attacker_b);
+    server.shutdown();
+}
+
+#[test]
+fn m4_t2_challenger_4_findings_regression_strict_all() {
+    let tmp = TempDirGuard::new("m4_t2_challenger_4");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict RunningServer");
+
+    // 1. F1: Guest account created via /api/login/createUser/guest MUST NOT be hijackable
+    //    via /api/login/auth/account with guest_<12hex> and an arbitrary password.
+    let device_id = "victim_device_secret_12345";
+    let ts = "1795600001";
+    let gsig = compute_guest_auth_sig(DEFAULT_AUTH_SECRET, DEFAULT_GTSDK_GAME_ID, device_id, ts);
+    let (_, _, guest_json) = raw_http_get(
+        server.http_addr,
+        &format!(
+            "/api/login/createUser/guest?deviceID={device_id}&gameID={DEFAULT_GTSDK_GAME_ID}&timestamp={ts}&sig={gsig}"
+        ),
+        &[],
+    );
+    assert_eq!(
+        guest_json.get("errornu").and_then(JsonValue::as_str),
+        Some("0")
+    );
+    let guest_uname = format!("guest_{}", &md5_hex(device_id)[..12]);
+    let wrong_pw_md5 = md5_hex("TotallyWrongPassword999!");
+    let asig = compute_account_auth_sig(
+        DEFAULT_AUTH_SECRET,
+        DEFAULT_GTSDK_GAME_ID,
+        &guest_uname,
+        &wrong_pw_md5,
+        ts,
+    );
+    let (_, hijack_cookies, hijack_json) = raw_http_get(
+        server.http_addr,
+        &format!(
+            "/api/login/auth/account?u={guest_uname}&p={wrong_pw_md5}&gameID={DEFAULT_GTSDK_GAME_ID}&timestamp={ts}&sig={asig}"
+        ),
+        &[],
+    );
+    assert_eq!(
+        hijack_json.get("returnCode").and_then(JsonValue::as_str),
+        Some("-1"),
+        "guest account login via /api/login/auth/account must be rejected: {hijack_json:?}"
+    );
+    assert!(hijack_json.get("sessionID").is_none());
+    assert!(
+        hijack_cookies.is_empty(),
+        "rejected guest takeover must not issue session cookies"
+    );
+
+    // Legitimate guest recovery with real deviceID still works cleanly
+    let ticket = strict_auth_guest(server.http_addr, device_id);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("M4T2Hero".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // 2. F4: GM /gold & /silver with i64::MAX must saturate cleanly (never wrap to 0)
+    assert_eq!(
+        client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/gold 88888".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![
+                    Value::Int(1),
+                    Value::String(format!("/gold {}", i64::MAX))
+                ],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![
+                    Value::Int(1),
+                    Value::String(format!("/silver {}", i64::MAX))
+                ],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let after_gm = client.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(
+        after_gm.get_field("gold").and_then(Value::as_i64),
+        Some(i64::MAX)
+    );
+    assert_eq!(parse_copper(&after_gm), 2_000_000_000);
+
+    // 3. F5: Locked stages and locked chapters must be rejected on copy.attack and copy.pass
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_102)], false)
+            .err,
+        "stage_locked"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100_102), Value::empty_array()],
+                false
+            )
+            .err,
+        "stage_locked"
+    );
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1002), Value::Int(100_201)], false)
+            .err,
+        "chapter_locked"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1002), Value::Int(100_201), Value::empty_array()],
+                false
+            )
+            .err,
+        "chapter_locked"
+    );
+    // Calling copy.getCopy([1002]) must not unlock chapter 1002
+    let _ = client.call_rpc("copy.getCopy", vec![Value::Int(1002)], false);
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1002), Value::Int(100_201)], false)
+            .err,
+        "chapter_locked"
+    );
+    // Stage 100101 succeeds, then 100102 unlocks
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_101)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100_101), Value::empty_array()],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100_102)], false)
+            .err,
+        "ok"
+    );
+
+    // 4. F6: heroGold.toGold / forge.toWash on nonexistent target must fail and preserve copper
+    let copper_before = parse_copper(&client.call_rpc("user.getUser", vec![], false).ret);
+    assert_eq!(
+        client
+            .call_rpc("heroGold.toGold", vec![Value::Int(99_999_999)], false)
+            .err,
+        "hero_not_found"
+    );
+    assert_eq!(
+        client
+            .call_rpc("forge.toWash", vec![Value::Int(99_999_999)], false)
+            .err,
+        "item_not_found"
+    );
+    let copper_after = parse_copper(&client.call_rpc("user.getUser", vec![], false).ret);
+    assert_eq!(
+        copper_after, copper_before,
+        "missing promotion target must not burn copper"
+    );
+
+    // 5. Optional LOW (M4.1 Caveat 1): arena.buyAtkNum([-1]) must fail cleanly without spending Gold
+    assert_eq!(
+        client
+            .call_rpc("arena.buyAtkNum", vec![Value::Int(-1)], false)
+            .err,
+        "invalid_buy_num"
+    );
+
+    drop(client);
     server.shutdown();
 }

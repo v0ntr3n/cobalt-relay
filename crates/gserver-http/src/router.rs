@@ -405,7 +405,10 @@ impl MapiService {
         let uname_key = username.to_ascii_lowercase();
 
         if let Some(existing) = store.accounts_by_username.get(&uname_key).cloned() {
-            if !existing.is_guest && !constant_time_eq_hex(&existing.password_md5, &pass_md5) {
+            if existing.is_guest
+                || existing.password_md5.is_empty()
+                || !constant_time_eq_hex(&existing.password_md5, &pass_md5)
+            {
                 let mut err = JsonObject::new();
                 err.insert("returnCode", "-1");
                 err.insert("errornu", "1");
