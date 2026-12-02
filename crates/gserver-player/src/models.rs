@@ -838,6 +838,7 @@ pub struct PlayerProfile {
     pub country: u8,
     pub post: u32,
     pub guild_id: u64,
+    pub cross_guild_id: u64,
     pub town_id: u32,
     pub hero_bag_buy_times: u32,
     pub uname_change_num: u32,
@@ -957,6 +958,7 @@ impl PlayerProfile {
             country: 1,
             post: 0,
             guild_id: 0,
+            cross_guild_id: 0,
             town_id: 1,
             hero_bag_buy_times: 0,
             uname_change_num: 0,
@@ -1319,6 +1321,11 @@ impl PlayerProfile {
             "hero_bag_buy_times".into(),
             JsonValue::from(self.hero_bag_buy_times),
         );
+        m.insert("cross_guild_id".into(), JsonValue::from(self.cross_guild_id));
+        m.insert(
+            "tm_cross_guild_id".into(),
+            JsonValue::from(self.cross_guild_id),
+        );
         JsonValue::Object(m)
     }
 
@@ -1445,6 +1452,11 @@ impl PlayerProfile {
         m.insert("country".into(), JsonValue::from(self.country));
         m.insert("post".into(), JsonValue::from(self.post));
         m.insert("guild_id".into(), JsonValue::from(self.guild_id));
+        m.insert("cross_guild_id".into(), JsonValue::from(self.cross_guild_id));
+        m.insert(
+            "tm_cross_guild_id".into(),
+            JsonValue::from(self.cross_guild_id),
+        );
         m.insert("town_id".into(), JsonValue::from(self.town_id));
         m.insert("create_time".into(), JsonValue::from(self.create_time));
         m.insert("login_time".into(), JsonValue::from(self.login_time));
@@ -1662,6 +1674,11 @@ impl PlayerProfile {
         m.insert("country".into(), JsonValue::from(self.country));
         m.insert("post".into(), JsonValue::from(self.post));
         m.insert("guild_id".into(), JsonValue::from(self.guild_id));
+        m.insert("cross_guild_id".into(), JsonValue::from(self.cross_guild_id));
+        m.insert(
+            "tm_cross_guild_id".into(),
+            JsonValue::from(self.cross_guild_id),
+        );
         m.insert("town_id".into(), JsonValue::from(self.town_id));
         m.insert(
             "hero_bag_buy_times".into(),
@@ -1922,6 +1939,7 @@ impl PlayerProfile {
             country: r.opt_u8("country", 1)?,
             post: r.opt_u32("post", 0)?,
             guild_id: r.opt_u64("guild_id", 0)?,
+            cross_guild_id: r.opt_u64("cross_guild_id", 0)?,
             town_id: r.opt_u32("town_id", 1)?,
             hero_bag_buy_times: r.opt_u32("hero_bag_buy_times", 0)?,
             uname_change_num: r.opt_u32("uname_change_num", 0)?,

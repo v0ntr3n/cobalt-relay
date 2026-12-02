@@ -12,6 +12,7 @@ use crate::battle_copy::{
     WorldBossAndRebelEngine,
 };
 use crate::chat_gm::{ChatChannel, ChatMsgType, ChatService};
+use crate::cross_guild::CrossGuildEngine;
 use crate::mail::MailAndRewardCenter;
 use crate::player::PlayerState;
 use crate::protocol::{rpc, DtoValue, PushPacket, RpcRequest, RpcResponse};
@@ -64,6 +65,7 @@ pub struct GameplayEngine {
     pub hero_book: HeroBookEngine,
     pub super_map_tasks: SuperMapTaskEngine,
     pub super_map: SuperMapEngine,
+    pub cross_guild: CrossGuildEngine,
     pub bound_tcp_port: u16,
 }
 
@@ -78,6 +80,10 @@ impl Default for GameplayEngine {
 pub fn rewrite_push_for_tm(pkt: &mut PushPacket) {
     if let Some(rest) = pkt.callback_name.strip_prefix("guildWar.") {
         pkt.callback_name = format!("tmGuildWar.{rest}");
+        return;
+    }
+    if let Some(rest) = pkt.callback_name.strip_prefix("re.crossGuild.") {
+        pkt.callback_name = format!("re.tmCrossGuild.{rest}");
         return;
     }
     let mapped = match pkt.callback_name.as_str() {
@@ -212,6 +218,7 @@ impl GameplayEngine {
             hero_book: HeroBookEngine::new(),
             super_map_tasks: SuperMapTaskEngine::new(),
             super_map: SuperMapEngine::new(),
+            cross_guild: CrossGuildEngine::new(),
             bound_tcp_port: 9001,
         }
     }
@@ -965,19 +972,19 @@ impl GameplayEngine {
                 // --- PvE Campaign Copy, TimeMachineCopy & Battle Record ---
                 rpc::COPY_GET_LIST => {
                     let copy_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    Ok(self.copy.get_list(uid, copy_type))
+                    Ok(self.copy.get_list_ext(uid, copy_type, false))
                 }
                 "timeMachineCopy.getList" => {
                     let copy_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    Ok(self.copy.get_list(uid, copy_type))
+                    Ok(self.copy.get_list_ext(uid, copy_type, true))
                 }
                 rpc::COPY_GET_COPY => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    Ok(self.copy.get_chapter(uid, chapter_id))
+                    Ok(self.copy.get_chapter_ext(uid, chapter_id, false))
                 }
                 "timeMachineCopy.getCopy" => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    Ok(self.copy.get_chapter(uid, chapter_id))
+                    Ok(self.copy.get_chapter_ext(uid, chapter_id, true))
                 }
                 rpc::USER_BEFORE_LOGIN_BATTLE => {
                     self.copy
@@ -1054,7 +1061,7 @@ impl GameplayEngine {
                 | "timeMachineCopy.battleFail" => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
                     let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
-                    Ok(self.copy.battle_fail(uid, chapter_id, copy_id))
+                    Ok(self.copy.battle_fail_ext(uid, chapter_id, copy_id, is_tm))
                 }
                 rpc::COPY_SWEEP | "timeMachineCopy.sweep" => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
@@ -1087,12 +1094,13 @@ impl GameplayEngine {
                 | "copy.resetAtkNum"
                 | rpc::COPY_ONE_KEY_RESET_ATK
                 | "timeMachineCopy.resetAtk"
-                | "timeMachineCopy.resetAtkNum" => {
+                | "timeMachineCopy.resetAtkNum"
+                | "timeMachineCopy.oneKeyResetAtk" => {
                     let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
                     let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
-                        .reset_attack_count(player, chapter_id, copy_id, now_ts)
+                        .reset_attack_count_ext(player, chapter_id, copy_id, now_ts, is_tm)
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret
@@ -1106,7 +1114,7 @@ impl GameplayEngine {
                     let box_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
-                        .fetch_chapter_prize(player, chapter_id, box_idx, now_ts)
+                        .fetch_chapter_prize_ext(player, chapter_id, box_idx, now_ts, is_tm)
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret
@@ -1117,13 +1125,13 @@ impl GameplayEngine {
                     let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
-                        .fetch_stage_box_reward(player, chapter_id, copy_id, now_ts)
+                        .fetch_stage_box_reward_ext(player, chapter_id, copy_id, now_ts, is_tm)
                         .map(|(ret, pushes)| {
                             client_pushes.extend(pushes);
                             ret
                         })
                 }
-                rpc::COPY_FETCH_FRESHER_REWARD => {
+                rpc::COPY_FETCH_FRESHER_REWARD | "timeMachineCopy.fetchFresherReward" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
                         .fetch_fresher_reward(player, now_ts)
@@ -2059,6 +2067,230 @@ impl GameplayEngine {
                 }
                 "worldChampion.getInfo" => Ok(DtoValue::map([("ret", DtoValue::from("data_empty"))])),
 
+                // --- Cross-Server Guild (`[tm]CrossGuild.*`, `[tm]CrossGuildNameActivity.*`, `[tm]CrossGuildTech.*`, `[tm]CGCBBoss.*`) ---
+                "crossGuild.getGuildList" => {
+                    let offset = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0) as usize;
+                    let limit = req.args.get(1).and_then(DtoValue::as_u64).unwrap_or(10) as usize;
+                    Ok(self
+                        .cross_guild
+                        .get_guild_list(uid, offset, limit, None, &self.players))
+                }
+                "crossGuild.getGuildListByName" => {
+                    let offset = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0) as usize;
+                    let limit = req.args.get(1).and_then(DtoValue::as_u64).unwrap_or(10) as usize;
+                    let query = dto_to_key_string(req.args.get(2));
+                    Ok(self.cross_guild.get_guild_list(
+                        uid,
+                        offset,
+                        limit,
+                        Some(&query),
+                        &self.players,
+                    ))
+                }
+                "crossGuild.applyGuild" => {
+                    let gid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    Ok(self
+                        .cross_guild
+                        .apply_guild(&self.players[&uid], gid, now_ts))
+                }
+                "crossGuild.cancelApply" => {
+                    let gid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    Ok(self.cross_guild.cancel_apply(uid, gid))
+                }
+                "crossGuild.createGuild" => {
+                    let name = dto_to_key_string(req.args.first());
+                    let res = {
+                        let player = self.players.get_mut(&uid).unwrap();
+                        self.cross_guild.create_guild(player, &name, now_ts)
+                    };
+                    res.map(|(ret, pushes)| {
+                        self.cross_guild.sync_players(&mut self.players);
+                        client_pushes.extend(pushes);
+                        ret
+                    })
+                }
+                "crossGuild.getGuildInfo" => Ok(self
+                    .cross_guild
+                    .get_guild_info(uid, &self.players, now_ts)),
+                "crossGuild.getMemberInfo" => {
+                    let target_sid = req.args.first().and_then(DtoValue::as_u32);
+                    let target_pid = dto_to_key_string(req.args.get(1));
+                    let pid_opt = if target_pid.is_empty() {
+                        None
+                    } else {
+                        Some(target_pid.as_str())
+                    };
+                    Ok(self.cross_guild.get_member_info(
+                        uid,
+                        target_sid,
+                        pid_opt,
+                        &self.players,
+                        now_ts,
+                    ))
+                }
+                "crossGuild.getGuildApplyList" => {
+                    let offset = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0) as usize;
+                    let limit = req.args.get(1).and_then(DtoValue::as_u64).unwrap_or(10) as usize;
+                    Ok(self.cross_guild.get_guild_apply_list(uid, offset, limit))
+                }
+                "crossGuild.getMemberList" => {
+                    let offset = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0) as usize;
+                    let limit = req.args.get(1).and_then(DtoValue::as_u64).unwrap_or(25) as usize;
+                    Ok(self.cross_guild.get_member_list(
+                        uid,
+                        offset,
+                        limit,
+                        &self.players,
+                        now_ts,
+                    ))
+                }
+                "crossGuild.getDynamicList" => Ok(self.cross_guild.get_dynamic_list(uid)),
+                "crossGuild.sign" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.cross_guild
+                        .sign(player, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "crossGuild.quitGuild" => {
+                    let mut caller = self.players.get(&uid).cloned().unwrap();
+                    let ret = self
+                        .cross_guild
+                        .quit_guild(&mut caller, &mut self.players, now_ts);
+                    if let Some(slot) = self.players.get_mut(&uid) {
+                        *slot = caller;
+                    }
+                    self.cross_guild.sync_players(&mut self.players);
+                    Ok(ret)
+                }
+                "crossGuild.dismiss" => {
+                    let ret = self.cross_guild.dismiss(uid, &mut self.players, now_ts);
+                    self.cross_guild.sync_players(&mut self.players);
+                    Ok(ret)
+                }
+                "crossGuild.agreeApply" => {
+                    let qid = dto_to_key_string(req.args.first())
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    let (ret, pushes) =
+                        self.cross_guild
+                            .agree_apply(uid, qid, &mut self.players, now_ts);
+                    self.cross_guild.sync_players(&mut self.players);
+                    peer_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuild.refuseApply" => {
+                    let qid = dto_to_key_string(req.args.first())
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    Ok(self.cross_guild.refuse_apply(uid, qid))
+                }
+                "crossGuild.refuseAllApply" => Ok(self.cross_guild.refuse_all_apply(uid)),
+                "crossGuild.kickMember" => {
+                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_pid = dto_to_key_string(req.args.get(1));
+                    let (ret, pushes) = self.cross_guild.kick_member(
+                        uid,
+                        target_sid,
+                        &target_pid,
+                        &mut self.players,
+                        now_ts,
+                    );
+                    self.cross_guild.sync_players(&mut self.players);
+                    peer_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuild.setMemberType" => {
+                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_pid = dto_to_key_string(req.args.get(1));
+                    let new_type = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(3);
+                    Ok(self.cross_guild.set_member_type(
+                        uid,
+                        target_sid,
+                        &target_pid,
+                        new_type,
+                        now_ts,
+                    ))
+                }
+                "crossGuild.transPresident" => {
+                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_pid = dto_to_key_string(req.args.get(1));
+                    Ok(self.cross_guild.trans_president(
+                        uid,
+                        target_sid,
+                        &target_pid,
+                        now_ts,
+                    ))
+                }
+                "crossGuild.impeach" => Ok(self.cross_guild.impeach(uid, now_ts)),
+                "crossGuild.modifyPost" => {
+                    let post = dto_to_key_string(req.args.first());
+                    Ok(self.cross_guild.modify_post(uid, &post))
+                }
+                "crossGuild.modifySlogan" => {
+                    let slogan = dto_to_key_string(req.args.first());
+                    Ok(self.cross_guild.modify_slogan(uid, &slogan))
+                }
+                "crossGuild.modifyName" => {
+                    let new_name = dto_to_key_string(req.args.first());
+                    let password = dto_to_key_string(req.args.get(1));
+                    let (ret, pushes) = {
+                        let player = self.players.get_mut(&uid).unwrap();
+                        self.cross_guild
+                            .modify_name(player, &new_name, &password, now_ts)
+                    };
+                    self.cross_guild.sync_players(&mut self.players);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuild.modifyPassWd" => {
+                    let old_pw = dto_to_key_string(req.args.first());
+                    let new_pw = dto_to_key_string(req.args.get(1));
+                    Ok(self.cross_guild.modify_pass_wd(uid, &old_pw, &new_pw))
+                }
+                "crossGuild.modifyQQ" => {
+                    let qq = dto_to_key_string(req.args.first());
+                    Ok(self.cross_guild.modify_qq(uid, &qq))
+                }
+                "crossGuild.modifyIcon" => {
+                    let icon_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let ret = self.cross_guild.modify_icon(uid, icon_id);
+                    self.cross_guild.sync_players(&mut self.players);
+                    Ok(ret)
+                }
+                "crossGuild.contribute" => {
+                    let build_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.cross_guild
+                        .contribute(player, build_type, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "crossGuild.getReward" => {
+                    let box_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.cross_guild
+                        .get_reward(player, box_type, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "crossGuildNameActivity.getInfo" => {
+                    Ok(self.cross_guild.get_name_activity_info(uid, now_ts))
+                }
+                "crossGuildNameActivity.recReward" => Ok(DtoValue::from("close")),
+                "crossGuildTech.getInfo" => Ok(self.cross_guild.get_tech_info(uid)),
+                "crossGuildTech.levelUp" => {
+                    let tech_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    Ok(self.cross_guild.tech_level_up(uid, tech_id))
+                }
+                "cGCBBoss.getBaseInfo" | "CGCBBoss.getBaseInfo" => Ok(DtoValue::from("close")),
+
                 // --- Sign, SuperCheckin, Online, DailyTask, MainTask, Achievements & EatChicken ---
                 rpc::SIGN_GET_INFO | "sign.getSignInfo" | "sign.getNormalInfo" => {
                     let rech_nb = self
@@ -2260,6 +2492,9 @@ impl GameplayEngine {
 
         if is_tm {
             for pkt in &mut client_pushes {
+                rewrite_push_for_tm(pkt);
+            }
+            for (_, pkt) in &mut peer_pushes {
                 rewrite_push_for_tm(pkt);
             }
         }

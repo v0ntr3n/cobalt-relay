@@ -417,7 +417,8 @@ pub fn build_self_rank_entry(p: &PlayerProfile, rank: Option<u32>) -> PlayerJson
     m.insert("avatar_id".to_string(), PlayerJson::from(p.avatar_id));
     m.insert("title_id".to_string(), PlayerJson::from(0u32));
     m.insert("praised_num".to_string(), PlayerJson::from(0u32));
-    m.insert("guild_id".to_string(), PlayerJson::from(p.guild_id));
+    m.insert("guild_id".to_string(), PlayerJson::from(if p.guild_id > 0 { p.guild_id } else { p.cross_guild_id }));
+    m.insert("cross_guild_id".to_string(), PlayerJson::from(p.cross_guild_id));
     m.insert("guild_name".to_string(), PlayerJson::from(""));
     m.insert("star_normal".to_string(), PlayerJson::from(0u32));
     m.insert("normal".to_string(), PlayerJson::from(0u32));

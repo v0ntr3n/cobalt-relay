@@ -13,6 +13,7 @@
 
 pub mod battle_copy;
 pub mod chat_gm;
+pub mod cross_guild;
 pub mod engine;
 pub mod festival_conf;
 pub mod mail;

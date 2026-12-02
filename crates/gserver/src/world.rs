@@ -945,13 +945,16 @@ impl ServerWorld {
             }
 
             "copy.getCopy" | "timeMachineCopy.getCopy" => {
+                let copy_is_tm = req_is_tm
+                    || req.method.starts_with("timeMachineCopy.")
+                    || norm_world_method.starts_with("timeMachineCopy.");
                 let chap_id = req
                     .args
                     .first()
                     .and_then(Value::as_i64)
                     .unwrap_or(1001)
                     .max(1) as u32;
-                let gp_dto = guard.gameplay.copy.get_chapter_ext(uid, chap_id, req_is_tm);
+                let gp_dto = guard.gameplay.copy.get_chapter_ext(uid, chap_id, copy_is_tm);
                 let mut ret_val = dto_to_amf3(&gp_dto, true);
                 // Populate `va_copy` required by `CopyInfoDataController` & `MainScene:isGuideFirstFight`!
                 let first_stage = format!("{chap_id}01");
@@ -959,7 +962,7 @@ impl ServerWorld {
                 if let Some(info_map) = gp_dto.get("va_copy_info").and_then(|v| v.as_map()) {
                     for (stage_k, rec) in info_map {
                         let raw_stars = rec.get("star").and_then(|s| s.as_i64()).unwrap_or(0);
-                        let stars = if stage_k == &first_stage && raw_stars == 0 {
+                        let stars = if !copy_is_tm && stage_k == &first_stage && raw_stars == 0 {
                             3
                         } else {
                             raw_stars
@@ -990,7 +993,7 @@ impl ServerWorld {
                         ));
                     }
                 }
-                if !va_copy_entries.iter().any(|(k, _)| k == &first_stage) {
+                if !copy_is_tm && !va_copy_entries.iter().any(|(k, _)| k == &first_stage) {
                     va_copy_entries.push((
                         first_stage,
                         Value::map([
@@ -2071,36 +2074,61 @@ impl ServerWorld {
                 let self_profile = guard.store.get_player(uid).cloned();
                 let local_profiles = Self::collect_all_persisted_profiles(&guard.store);
 
-                let mut by_guild: BTreeMap<u64, (String, u32, u64, u32)> = BTreeMap::new();
+                let mut by_guild: BTreeMap<u64, (String, u32, u64, u32, u32)> = BTreeMap::new();
                 for p in &local_profiles {
-                    let gid = if p.guild_id > 0 {
-                        p.guild_id
-                    } else {
-                        10_000 + (p.uid % 10_000)
-                    };
-                    let gname = format!("Quân Đoàn {}", p.uname);
+                    let (gid, gname, lv, icon, sid) =
+                        if let Some(cg) = guard.gameplay.cross_guild.get_guild_for_player(p.uid) {
+                            (
+                                cg.guild_id,
+                                cg.guild_name.clone(),
+                                cg.guild_level,
+                                cg.guild_icon,
+                                cg.leader_serverid,
+                            )
+                        } else {
+                            let gid = if p.cross_guild_id > 0 {
+                                p.cross_guild_id
+                            } else if p.guild_id > 0 {
+                                p.guild_id
+                            } else {
+                                10_000 + (p.uid % 10_000)
+                            };
+                            (gid, format!("Quân Đoàn {}", p.uname), 5u32, 1u32, p.server_id)
+                        };
                     let entry = by_guild
                         .entry(gid)
-                        .or_insert_with(|| (gname, 5u32, 0u64, p.server_id));
+                        .or_insert_with(|| (gname, lv, 0u64, sid, icon));
                     entry.2 = entry.2.saturating_add(p.fc);
                 }
                 if by_guild.is_empty() {
                     let sid = self_profile.as_ref().map_or(2_900_161, |p| p.server_id);
-                    by_guild.insert(10_001, ("Quân Đoàn Thời Không".to_string(), 5, 500_000, sid));
+                    by_guild.insert(
+                        10_001,
+                        ("Quân Đoàn Thời Không".to_string(), 5, 500_000, sid, 1),
+                    );
                 }
 
-                let mut guild_rows: Vec<(u64, String, u32, u64, u32)> = by_guild
+                let mut guild_rows: Vec<(u64, String, u32, u64, u32, u32)> = by_guild
                     .into_iter()
-                    .map(|(gid, (name, lv, fc, sid))| (gid, name, lv, fc, sid))
+                    .map(|(gid, (name, lv, fc, sid, icon))| (gid, name, lv, fc, sid, icon))
                     .collect();
                 guild_rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
 
                 let my_gid = self_profile.as_ref().map_or(0, |p| {
-                    if p.guild_id > 0 {
-                        p.guild_id
-                    } else {
-                        10_000 + (p.uid % 10_000)
-                    }
+                    guard
+                        .gameplay
+                        .cross_guild
+                        .get_guild_for_player(p.uid)
+                        .map(|g| g.guild_id)
+                        .unwrap_or_else(|| {
+                            if p.cross_guild_id > 0 {
+                                p.cross_guild_id
+                            } else if p.guild_id > 0 {
+                                p.guild_id
+                            } else {
+                                10_000 + (p.uid % 10_000)
+                            }
+                        })
                 });
 
                 let build_guild_row = |rank_num: u32,
@@ -2108,7 +2136,8 @@ impl ServerWorld {
                                        name: &str,
                                        lv: u32,
                                        fc: u64,
-                                       sid: u32|
+                                       sid: u32,
+                                       icon: u32|
                  -> PlayerJson {
                     let mut m = BTreeMap::new();
                     m.insert("rank".to_string(), PlayerJson::from(rank_num));
@@ -2118,7 +2147,7 @@ impl ServerWorld {
                     m.insert("guild_level".to_string(), PlayerJson::from(lv));
                     m.insert("guild_fight_force".to_string(), PlayerJson::from(fc));
                     m.insert("fight_force".to_string(), PlayerJson::from(fc));
-                    m.insert("guild_icon".to_string(), PlayerJson::from(1u32));
+                    m.insert("guild_icon".to_string(), PlayerJson::from(icon.max(1)));
                     m.insert("server_id".to_string(), PlayerJson::from(sid));
                     m.insert("guild_sid".to_string(), PlayerJson::from(sid));
                     m.insert("uid".to_string(), PlayerJson::from(gid));
@@ -2136,9 +2165,9 @@ impl ServerWorld {
 
                 let mut rank_obj = BTreeMap::new();
                 let mut self_entry: Option<PlayerJson> = None;
-                for (idx, (gid, name, lv, fc, sid)) in guild_rows.into_iter().enumerate() {
+                for (idx, (gid, name, lv, fc, sid, icon)) in guild_rows.into_iter().enumerate() {
                     let r = (idx + 1) as u32;
-                    let row = build_guild_row(r, gid, &name, lv, fc, sid);
+                    let row = build_guild_row(r, gid, &name, lv, fc, sid, icon);
                     if gid == my_gid {
                         self_entry = Some(row.clone());
                     }
@@ -2152,7 +2181,7 @@ impl ServerWorld {
                     let gname = self_profile
                         .as_ref()
                         .map_or_else(|| "".to_string(), |p| format!("Quân Đoàn {}", p.uname));
-                    build_guild_row(0, my_gid, &gname, 1, fc, sid)
+                    build_guild_row(0, my_gid, &gname, 1, fc, sid, 1)
                 });
                 let mut out = BTreeMap::new();
                 out.insert("rank".to_string(), PlayerJson::Object(rank_obj));
@@ -2229,18 +2258,28 @@ impl ServerWorld {
                     .and_then(Value::as_i64)
                     .unwrap_or(0) as u64;
                 let local_profiles = Self::collect_all_persisted_profiles(&guard.store);
-                let leader = local_profiles
-                    .iter()
-                    .find(|p| {
-                        let gid = if p.guild_id > 0 {
-                            p.guild_id
-                        } else {
-                            10_000 + (p.uid % 10_000)
-                        };
-                        target_gid > 0 && gid == target_gid
+                let leader = guard
+                    .gameplay
+                    .cross_guild
+                    .all_guilds()
+                    .get(&target_gid)
+                    .and_then(|cg| guard.store.get_player(cg.leader_uid).cloned())
+                    .or_else(|| {
+                        local_profiles
+                            .iter()
+                            .find(|p| {
+                                let gid = if p.cross_guild_id > 0 {
+                                    p.cross_guild_id
+                                } else if p.guild_id > 0 {
+                                    p.guild_id
+                                } else {
+                                    10_000 + (p.uid % 10_000)
+                                };
+                                target_gid > 0 && gid == target_gid
+                            })
+                            .cloned()
                     })
-                    .or_else(|| guard.store.get_player(uid))
-                    .cloned();
+                    .or_else(|| guard.store.get_player(uid).cloned());
 
                 if let Some(p) = leader {
                     let mut entry = build_self_rank_entry(&p, Some(1));

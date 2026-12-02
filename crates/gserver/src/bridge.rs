@@ -335,6 +335,7 @@ pub fn profile_to_gameplay_state_with_store(
     gp.dress_id = profile.dress_id;
     gp.avatar_id = profile.avatar_id;
     gp.guild_id = profile.guild_id;
+    gp.cross_guild_id = profile.cross_guild_id;
     gp.online_accum_secs = profile.online_accum_time.max(gp.online_accum_secs);
     gp.chat_ban_until = profile.ban_chat_time;
     gp.server_id = format!("game{}", profile.group_id);
@@ -608,6 +609,7 @@ pub fn sync_gameplay_back_to_profile(
     profile.execution_time = gp.execution_time.max(now_ts);
     profile.energy_time = gp.energy_time.max(now_ts);
     profile.ban_chat_time = gp.chat_ban_until;
+    profile.cross_guild_id = gp.cross_guild_id;
 
     // Sync removed/sacrificed heroes as well as newly summoned or leveled heroes
     profile
@@ -960,7 +962,7 @@ pub fn export_gameplay_engines_to_profile(
     uid: u64,
     profile: &mut PlayerProfile,
 ) {
-    let entries: [(&str, Option<DtoValue>); 17] = [
+    let entries: [(&str, Option<DtoValue>); 18] = [
         ("gp_arena", gameplay.arena.export_player_state(uid)),
         ("gp_mail", gameplay.mail_center.export_player_state(uid)),
         ("gp_shop", gameplay.shop.export_player_state(uid)),
@@ -984,6 +986,7 @@ pub fn export_gameplay_engines_to_profile(
             gameplay.super_map_tasks.export_player_state(uid),
         ),
         ("gp_super_map", gameplay.super_map.export_player_state(uid)),
+        ("gp_cross_guild", gameplay.cross_guild.export_player_state(uid)),
     ];
     for (key, val_opt) in entries {
         if let Some(val) = val_opt {
@@ -1083,5 +1086,11 @@ pub fn import_gameplay_engines_from_profile(
         gameplay
             .super_map
             .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_cross_guild") {
+        gameplay
+            .cross_guild
+            .import_player_state(uid, &player_json_to_dto(v));
+        gameplay.cross_guild.sync_players(&mut gameplay.players);
     }
 }

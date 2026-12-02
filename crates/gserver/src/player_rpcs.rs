@@ -182,6 +182,7 @@ pub(crate) fn resync_gameplay_with_store(
             gp.chat_ban_until = prev.chat_ban_until;
         }
         gameplay.register_player(gp);
+        gameplay.cross_guild.sync_players(&mut gameplay.players);
     }
 }
 

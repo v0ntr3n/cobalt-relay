@@ -6547,17 +6547,44 @@ fn m3_iter3_time_machine_and_dota_strict_all() {
     }
 
     // 1. Boot-blocking MainScene_TM RPCs under --strict-all
+    // Finding 3: HeroBookEngine excludes protagonist `1`/`2` and only emits/activates the 32 unlockable htids.
     let hb = client.call_rpc("tmHeroBook.getInfo", vec![], false);
     assert_eq!(hb.err, "ok");
-    assert_eq!(hb.ret.get_field("1").and_then(Value::as_i64), Some(1));
-    let hb_act = client.call_rpc("tmHeroBook.activate", vec![Value::Int(1)], false);
+    assert!(
+        hb.ret.get_field("1").is_none(),
+        "protagonist 1 must not appear in tmHeroBook.getInfo: {:?}",
+        hb.ret
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmHeroBook.activate", vec![Value::Int(1)], false)
+            .err,
+        "invalid_htid"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("/hero 101".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let hb_with_101 = client.call_rpc("tmHeroBook.getInfo", vec![], false);
+    assert_eq!(hb_with_101.err, "ok");
+    assert_eq!(
+        hb_with_101.ret.get_field("101").and_then(Value::as_i64),
+        Some(1)
+    );
+    let hb_act = client.call_rpc("tmHeroBook.activate", vec![Value::Int(101)], false);
     assert_eq!(hb_act.err, "ok");
     assert_eq!(hb_act.ret.as_str(), Some("ok"));
     assert_eq!(
         client
             .call_rpc("heroBook.getInfo", vec![], false)
             .ret
-            .get_field("1")
+            .get_field("101")
             .and_then(Value::as_i64),
         Some(2)
     );
@@ -6926,12 +6953,10 @@ fn m3_iter3_time_machine_and_dota_strict_all() {
             .as_str(),
         Some("ok")
     );
+    let cold_hb = client2.call_rpc("tmHeroBook.getInfo", vec![], false);
+    assert!(cold_hb.ret.get_field("1").is_none());
     assert_eq!(
-        client2
-            .call_rpc("tmHeroBook.getInfo", vec![], false)
-            .ret
-            .get_field("1")
-            .and_then(Value::as_i64),
+        cold_hb.ret.get_field("101").and_then(Value::as_i64),
         Some(2)
     );
     assert_eq!(
@@ -7419,6 +7444,441 @@ fn strict_m3_iter4_tm_and_main_fixes_e2e() {
         .and_then(val_dense)
         .unwrap_or(&[])
         .is_empty());
+
+    drop(client2);
+    server2.shutdown();
+}
+
+#[test]
+fn e2e_m3_iter5_cross_guild_and_copy_isolation() {
+    let tmp = TempDirGuard::new("m3_iter5_cross_guild_copy");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start iter5 server");
+
+    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter5_acc", "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid.clone())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter5Hero".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    for cmd in ["/level 120", "/gold 100000", "/copper 600000000"] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(cmd.into())],
+                    false,
+                )
+                .err,
+            "ok"
+        );
+    }
+    for _ in 0..10 {
+        assert_eq!(
+            client
+                .call_rpc("user.buyExecution", vec![Value::Int(20)], false)
+                .err,
+            "ok"
+        );
+    }
+
+    // 1. CopyCampaignEngine Main-vs-TM bleed isolation:
+    // Clear & sweep Main `copy` 100101 99/99 -> TM `timeMachineCopy` MUST remain 0/99 & `tmTop` 0 stars!
+    assert_eq!(
+        client
+            .call_rpc("copy.attack", vec![Value::Int(1001), Value::Int(100101)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100101), Value::empty_array()],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.sweep",
+                vec![Value::Int(1001), Value::Int(100101), Value::Int(98)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.sweep",
+                vec![Value::Int(1001), Value::Int(100101), Value::Int(1)],
+                false,
+            )
+            .err,
+        "attack_limit_reached"
+    );
+
+    let tm_chap = client.call_rpc("timeMachineCopy.getCopy", vec![Value::Int(1001)], false);
+    assert_eq!(tm_chap.err, "ok");
+    assert_eq!(tm_chap.ret.get_field("score").and_then(Value::as_i64), Some(0));
+    let tm_rank_before = client.call_rpc(
+        "tmTop.getWorldCopyStarRank",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    assert_eq!(tm_rank_before.err, "ok");
+    assert_eq!(
+        tm_rank_before
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("star_normal"))
+            .and_then(Value::as_i64),
+        Some(0)
+    );
+
+    // Attack & pass TM `timeMachineCopy` 100101 -> succeeds independently!
+    assert_eq!(
+        client
+            .call_rpc(
+                "timeMachineCopy.attack",
+                vec![Value::Int(1001), Value::Int(100101)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "timeMachineCopy.pass",
+                vec![Value::Int(1001), Value::Int(100101), Value::empty_array()],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let tm_rank_after = client.call_rpc(
+        "tmTop.getWorldCopyStarRank",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    assert_eq!(
+        tm_rank_after
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("star_normal"))
+            .and_then(Value::as_i64),
+        Some(3)
+    );
+
+    // 2. [tm]CrossGuild.* + LegionCrossServerScene entry RPCs under --strict-all:
+    let glist = client.call_rpc(
+        "tmCrossGuild.getGuildList",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    assert_eq!(glist.err, "ok");
+    assert!(glist.ret.get_field("count").and_then(Value::as_i64).unwrap_or(0) >= 1);
+
+    let search = client.call_rpc(
+        "tmCrossGuild.getGuildListByName",
+        vec![Value::Int(0), Value::Int(10), Value::String("VôSong".into())],
+        false,
+    );
+    assert_eq!(search.err, "ok");
+    assert_eq!(search.ret.get_field("count").and_then(Value::as_i64), Some(1));
+
+    let apply = client.call_rpc("tmCrossGuild.applyGuild", vec![Value::Int(10001)], false);
+    assert_eq!(apply.err, "ok");
+    assert_eq!(apply.ret.as_str(), Some("ok"));
+    let cancel = client.call_rpc("tmCrossGuild.cancelApply", vec![Value::Int(10001)], false);
+    assert_eq!(cancel.err, "ok");
+
+    // Not in guild yet -> getGuildInfo returns "not_In_Guild"
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.getGuildInfo", vec![], false)
+            .ret
+            .as_str(),
+        Some("not_In_Guild")
+    );
+
+    // Create cross-server guild
+    let created = client.call_rpc(
+        "tmCrossGuild.createGuild",
+        vec![Value::String("LongHổ".into())],
+        false,
+    );
+    assert_eq!(created.err, "ok");
+    assert_eq!(
+        created.ret.get_field("ret").and_then(Value::as_str),
+        Some("ok")
+    );
+    let created_gid = created
+        .ret
+        .get_field("info")
+        .and_then(|i| i.get_field("guild_id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    assert!(created_gid >= 10_002);
+
+    // Essential scene-entry RPCs (`LegionCrossServerProxy:essentialData`)
+    let ginfo = client.call_rpc("tmCrossGuild.getGuildInfo", vec![], false);
+    assert_eq!(ginfo.err, "ok");
+    assert_eq!(
+        ginfo.ret.get_field("guild_name").and_then(Value::as_str),
+        Some("LongHổ")
+    );
+    let minfo = client.call_rpc(
+        "tmCrossGuild.getMemberInfo",
+        vec![Value::Int(2900161), Value::String(pid.clone())],
+        false,
+    );
+    assert_eq!(minfo.err, "ok");
+    assert_eq!(
+        minfo.ret.get_field("guild_id").and_then(Value::as_i64),
+        Some(created_gid)
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "tmCrossGuild.getGuildApplyList",
+                vec![Value::Int(0), Value::Int(10)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let rename_act = client.call_rpc("tmCrossGuildNameActivity.getInfo", vec![], false);
+    assert_eq!(rename_act.err, "ok");
+    assert!(rename_act.ret.get_field("createTime").is_some());
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuildTech.getInfo", vec![], false)
+            .err,
+        "ok"
+    );
+    let cgcb = client.call_rpc("tmCGCBBoss.getBaseInfo", vec![], false);
+    assert_eq!(cgcb.err, "ok");
+    assert_eq!(cgcb.ret.as_str(), Some("close"));
+
+    // Scene/Member/Setting actions
+    assert_eq!(
+        client
+            .call_rpc(
+                "tmCrossGuild.getMemberList",
+                vec![Value::Int(0), Value::Int(25)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.getDynamicList", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client.call_rpc("tmCrossGuild.sign", vec![], false).ret.as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.modifyPost", vec![Value::String("Chào mừng".into())], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "tmCrossGuild.modifySlogan",
+                vec![Value::String("Chiến thắng".into())],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.modifyQQ", vec![Value::String("888999".into())], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.modifyIcon", vec![Value::Int(3)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmCrossGuild.contribute", vec![Value::Int(1)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // tmTop & tmCrossGuildWar pick up created cross_guild_id & guild_name
+    let tm_cg_rank = client.call_rpc(
+        "tmTop.getTMCrossGuildFightForceRank",
+        vec![Value::Int(0), Value::Int(20)],
+        false,
+    );
+    assert_eq!(tm_cg_rank.err, "ok");
+    assert_eq!(
+        tm_cg_rank
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("cross_guild_id"))
+            .and_then(Value::as_i64),
+        Some(created_gid)
+    );
+    assert_eq!(
+        tm_cg_rank
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("guild_name"))
+            .and_then(Value::as_str),
+        Some("LongHổ")
+    );
+
+    drop(client);
+    server.shutdown();
+
+    // 3. Cold WAL restart verifies both isolated TM copy progress and CrossGuild state
+    let server2 = RunningServer::start(cfg).expect("cold restart iter5 server");
+    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter5_acc", "TamQuoc@2026");
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid)),
+                    ("hash", Value::String(hash2)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    let cold_user = client2.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(
+        cold_user.get_field("cross_guild_id").and_then(Value::as_i64),
+        Some(created_gid)
+    );
+    let cold_ginfo = client2.call_rpc("tmCrossGuild.getGuildInfo", vec![], false);
+    assert_eq!(cold_ginfo.err, "ok");
+    assert_eq!(
+        cold_ginfo.ret.get_field("guild_name").and_then(Value::as_str),
+        Some("LongHổ")
+    );
+    assert_eq!(
+        cold_ginfo.ret.get_field("qq").and_then(Value::as_str),
+        Some("888999")
+    );
+    let cold_tm_rank = client2.call_rpc(
+        "tmTop.getWorldCopyStarRank",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    assert_eq!(
+        cold_tm_rank
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("star_normal"))
+            .and_then(Value::as_i64),
+        Some(3)
+    );
+    let cold_main_chap = client2.call_rpc("copy.getCopy", vec![Value::Int(1001)], false);
+    assert_eq!(
+        cold_main_chap
+            .ret
+            .get_field("va_copy_info")
+            .and_then(|v| v.get_field("100101"))
+            .and_then(|s| s.get_field("pass"))
+            .and_then(Value::as_i64),
+        Some(99)
+    );
+    let cold_tm_chap = client2.call_rpc("timeMachineCopy.getCopy", vec![Value::Int(1001)], false);
+    assert_eq!(
+        cold_tm_chap
+            .ret
+            .get_field("va_copy_info")
+            .and_then(|v| v.get_field("100101"))
+            .and_then(|s| s.get_field("pass"))
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+
+    // Dismiss guild cleanly
+    assert_eq!(
+        client2
+            .call_rpc("tmCrossGuild.quitGuild", vec![], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client2
+            .call_rpc("tmCrossGuild.getGuildInfo", vec![], false)
+            .ret
+            .as_str(),
+        Some("not_In_Guild")
+    );
 
     drop(client2);
     server2.shutdown();
