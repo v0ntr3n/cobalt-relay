@@ -1004,3 +1004,17 @@ fn test_30_m3_monster_skills_extra_monsters_and_switch_rules() {
     assert!(FUNCTION_NODE_RULES.iter().any(|&(id, lv, _)| id == 133 && lv == 80));
     assert!(!TM_FUNCTION_NODE_RULES.is_empty());
 }
+
+#[test]
+fn test_31_strongh_daily_limits_generated_for_main_and_tm() {
+    use gserver_data::{strongh_daily_limit, STRONGH_DAILY_LIMITS, TM_STRONGH_DAILY_LIMITS};
+
+    assert!(!STRONGH_DAILY_LIMITS.is_empty());
+    assert!(!TM_STRONGH_DAILY_LIMITS.is_empty());
+    assert_eq!(strongh_daily_limit(100101, false), Some(99));
+    assert_eq!(strongh_daily_limit(100102, false), Some(10));
+    assert_eq!(strongh_daily_limit(100106, false), Some(5));
+    assert_eq!(strongh_daily_limit(200101, false), Some(5));
+    assert_eq!(strongh_daily_limit(100101, true), Some(99));
+    assert_eq!(strongh_daily_limit(999_999_999, false), None);
+}

@@ -1060,6 +1060,88 @@ pub fn try_handle_player_rpc(
             }))
         }
 
+        "transferSex.getInfo" => {
+            let Some(profile) = store.get_player(uid) else {
+                return Some(Err("player_missing".to_string()));
+            };
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::map([
+                    ("count", Value::Int(profile.transfer_sex_count as i32)),
+                    ("buy_time", u64_to_amf3(profile.transfer_sex_buy_time)),
+                ]),
+                caller_pushes: Vec::new(),
+                peer_pushes: Vec::new(),
+                refresh_roles_pid: None,
+            }))
+        }
+
+        "transferSex.transSex" => {
+            let Some(cur) = store.get_player(uid) else {
+                return Some(Err("player_missing".to_string()));
+            };
+            if cur.transfer_sex_count >= 2 {
+                return Some(Err("transfer_sex_limit_reached".to_string()));
+            }
+            let res = store.mutate_player(uid, now_ts, |p| {
+                if p.transfer_sex_count >= 2 {
+                    return Err(PlayerError::InvalidParameter(
+                        "transfer_sex_limit_reached".into(),
+                    ));
+                }
+                if !is_tm {
+                    p.consume_currency(CurrencyType::Gold, 500, now_ts)?;
+                }
+                p.utid = if p.utid % 2 == 1 {
+                    p.utid + 1
+                } else {
+                    p.utid.saturating_sub(1).max(1)
+                };
+                if let Some(hero) = p.heroes.get_mut(&p.protagonist_hid) {
+                    if (1..=36).contains(&hero.htid) {
+                        hero.htid = if hero.htid % 2 == 1 {
+                            hero.htid + 1
+                        } else {
+                            hero.htid - 1
+                        };
+                    } else {
+                        hero.htid = p.utid;
+                    }
+                }
+                p.transfer_sex_count = p.transfer_sex_count.saturating_add(1);
+                p.transfer_sex_buy_time = now_ts;
+                Ok(())
+            });
+            if let Err(e) = res {
+                let code = map_player_err(e);
+                let normalized = if code.contains("transfer_sex_limit_reached") {
+                    "transfer_sex_limit_reached".to_string()
+                } else {
+                    code
+                };
+                return Some(Err(normalized));
+            }
+            resync_gameplay_with_store(store, gameplay, data_store, uid);
+            let mut peer_pushes = Vec::new();
+            if let Some(gp) = gameplay.players.get(&uid) {
+                for (target_uid, pkt) in gameplay.town.sync_player_appearance(gp, now_ts) {
+                    peer_pushes.push((
+                        target_uid,
+                        S2cEnvelope::push(pkt.callback_name, dto_to_amf3(&pkt.ret, true))
+                            .with_time(now_i64),
+                    ));
+                }
+            }
+            let updated = store.get_player(uid).expect("exists");
+            let pid = updated.pid.clone();
+            let push = build_user_update_env(updated, is_tm, now_i64);
+            Some(Ok(PlayerRpcSuccess {
+                ret: Value::Bool(true),
+                caller_pushes: vec![push],
+                peer_pushes,
+                refresh_roles_pid: Some(pid),
+            }))
+        }
+
         "user.buyCopper" => {
             let count = arg_i64(req, 0).unwrap_or(1).clamp(1, 50) as u64;
             let unit_copper = 100_000u64;

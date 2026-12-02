@@ -2512,3 +2512,20 @@ fn test_50_game_data_store_backed_sell_direct_choose_randgift_require_ids_and_co
         .unwrap();
     assert_eq!(rs.rewards.get(&CurrencyType::HeroSoul), Some(&60));
 }
+
+#[test]
+fn test_transfer_sex_fields_persist_across_storage_json_roundtrip() {
+    let cfg = StarterPackConfig::default();
+    let mut p =
+        PlayerProfile::new_character(70051, "pid_51", "2900161", 1, "SexWal", 1_700_000_000, &cfg)
+            .unwrap();
+    assert_eq!(p.transfer_sex_count, 0);
+    assert_eq!(p.transfer_sex_buy_time, 0);
+
+    p.transfer_sex_count = 1;
+    p.transfer_sex_buy_time = 1_700_000_555;
+    let json = p.to_storage_json();
+    let restored = PlayerProfile::from_storage_json(&json).expect("restore profile");
+    assert_eq!(restored.transfer_sex_count, 1);
+    assert_eq!(restored.transfer_sex_buy_time, 1_700_000_555);
+}

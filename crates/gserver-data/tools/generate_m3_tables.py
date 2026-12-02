@@ -171,6 +171,20 @@ def main() -> int:
         if extras:
             stage_extras.append((sid, extras))
 
+    # 3b. Stronghold daily attack limits (`copy.db:strongh.default_limit` & `timeMachine_copy.db:timeMachine_strongh.default_limit`)
+    def extract_daily_limits(rows: List[dict]) -> List[Tuple[int, int]]:
+        out: List[Tuple[int, int]] = []
+        for r in sorted(rows, key=lambda row: pos_u32(row.get("id"))):
+            sid = pos_u32(r.get("id"))
+            lim = pos_u32(r.get("default_limit"))
+            if sid > 0 and lim > 0:
+                out.append((sid, lim))
+        return out
+
+    strongh_daily_limits = extract_daily_limits(strongh_rows)
+    _, tm_strongh_rows = read_db_table(args.db_dir / "timeMachine_copy.db", "timeMachine_strongh")
+    tm_strongh_daily_limits = extract_daily_limits(tm_strongh_rows)
+
     # 4. Function node rules (`function_node.db` & `timeMachine_function_node.db`)
     def extract_switch_rules(db_name: str, table_name: str) -> List[Tuple[int, int, int]]:
         _, rows = read_db_table(args.db_dir / f"{db_name}.db", table_name)
@@ -231,9 +245,25 @@ def main() -> int:
         lines.append(f"    ({nid}, {lv}, {st}),")
     lines.append("];")
     lines.append("")
+    lines.append(f"/// Sorted `(strongh_id, default_limit)` from `copy.db:strongh` ({len(strongh_daily_limits)} entries).")
+    lines.append("#[rustfmt::skip]")
+    lines.append("pub const STRONGH_DAILY_LIMITS: &[(u32, u32)] = &[")
+    for i in range(0, len(strongh_daily_limits), chunk_size):
+        chunk = ", ".join(f"({sid}, {lim})" for sid, lim in strongh_daily_limits[i : i + chunk_size])
+        lines.append(f"    {chunk},")
+    lines.append("];")
+    lines.append("")
+    lines.append(f"/// Sorted `(strongh_id, default_limit)` from `timeMachine_copy.db:timeMachine_strongh` ({len(tm_strongh_daily_limits)} entries).")
+    lines.append("#[rustfmt::skip]")
+    lines.append("pub const TM_STRONGH_DAILY_LIMITS: &[(u32, u32)] = &[")
+    for i in range(0, len(tm_strongh_daily_limits), chunk_size):
+        chunk = ", ".join(f"({sid}, {lim})" for sid, lim in tm_strongh_daily_limits[i : i + chunk_size])
+        lines.append(f"    {chunk},")
+    lines.append("];")
+    lines.append("")
 
     args.out.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Wrote {args.out}: {len(pairs)} pairs, {len(monster_index)} monsters, {len(stage_extras)} stages, {len(fn_rules)}/{len(tm_fn_rules)} switch nodes")
+    print(f"Wrote {args.out}: {len(pairs)} pairs, {len(monster_index)} monsters, {len(stage_extras)} stages, {len(fn_rules)}/{len(tm_fn_rules)} switch nodes, {len(strongh_daily_limits)}/{len(tm_strongh_daily_limits)} daily limits")
     return 0
 
 

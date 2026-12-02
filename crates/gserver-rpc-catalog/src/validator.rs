@@ -141,24 +141,21 @@ pub fn validate_response_for_method(
                 )),
             }
         }
-        net_const::CS_USER_CREATEUSER => {
-            if ret.as_str() != Some("ok") {
-                errs.push(LuaSchemaViolation::new(
-                    method,
-                    "ret",
-                    "CreateUserScene expects `ret == 'ok'` on successful character creation",
-                ));
-            }
+        net_const::CS_USER_CREATEUSER if ret.as_str() != Some("ok") => {
+            errs.push(LuaSchemaViolation::new(
+                method,
+                "ret",
+                "CreateUserScene expects `ret == 'ok'` on successful character creation",
+            ));
         }
-        net_const::CS_USER_USERLOGIN => {
-            if ret.as_str() != Some("ok") {
-                errs.push(LuaSchemaViolation::new(
-                    method,
-                    "ret",
-                    "LoginProxy:onLoginUid requires literal string `ret == 'ok'` ('fail' or 'ban:...' aborts bootstrap)",
-                ));
-            }
+        net_const::CS_USER_USERLOGIN if ret.as_str() != Some("ok") => {
+            errs.push(LuaSchemaViolation::new(
+                method,
+                "ret",
+                "LoginProxy:onLoginUid requires literal string `ret == 'ok'` ('fail' or 'ban:...' aborts bootstrap)",
+            ));
         }
+        net_const::CS_USER_CREATEUSER | net_const::CS_USER_USERLOGIN => {}
         net_const::CS_GET_USER => {
             validate_get_user(method, ret, &mut errs);
         }
@@ -217,15 +214,14 @@ pub fn validate_response_for_method(
                 )),
             }
         }
-        net_const::CS_ALL_ACTIVITY_GETACTIVITYINFO => {
-            if !ret.is_lua_table() {
-                errs.push(LuaSchemaViolation::new(
-                    method,
-                    "ret",
-                    "ActivityData:parseData / FestivalManager:initDb expects a Lua table",
-                ));
-            }
+        net_const::CS_ALL_ACTIVITY_GETACTIVITYINFO if !ret.is_lua_table() => {
+            errs.push(LuaSchemaViolation::new(
+                method,
+                "ret",
+                "ActivityData:parseData / FestivalManager:initDb expects a Lua table",
+            ));
         }
+        net_const::CS_ALL_ACTIVITY_GETACTIVITYINFO => {}
         net_const::CS_GET_BAG_DATA => {
             if request_args.len() != 1 || !request_args[0].is_lua_table() {
                 errs.push(LuaSchemaViolation::new(
@@ -239,15 +235,14 @@ pub fn validate_response_for_method(
         net_const::CS_FORMATION_GET_POSITION_INFO => {
             validate_position_info(method, ret, &mut errs);
         }
-        "halidom.getInfo" => {
-            if !ret.is_lua_table() {
-                errs.push(LuaSchemaViolation::new(
-                    method,
-                    "ret",
-                    "HalidomData:parseData calls `next(data)` which requires a Lua table",
-                ));
-            }
+        "halidom.getInfo" if !ret.is_lua_table() => {
+            errs.push(LuaSchemaViolation::new(
+                method,
+                "ret",
+                "HalidomData:parseData calls `next(data)` which requires a Lua table",
+            ));
         }
+        "halidom.getInfo" => {}
         net_const::CS_COPY_LIST => {
             if request_args.first().and_then(Amf3Value::as_i64).is_none() {
                 errs.push(LuaSchemaViolation::new(
@@ -321,15 +316,19 @@ pub fn validate_response_for_method(
         net_const::CS_REWARD_GETREWARDLIST
         | net_const::CS_CHAT_WORLD_GET
         | net_const::CS_CHAT_GUILD_GET
-        | "barrage.getBarrageRecord" => {
-            if !ret.is_lua_table() {
-                errs.push(LuaSchemaViolation::new(
-                    method,
-                    "ret",
-                    "Callback iterates `pairs(ret)` / `#ret`; `ret` must be a non-nil Lua table/array",
-                ));
-            }
+        | "barrage.getBarrageRecord"
+            if !ret.is_lua_table() =>
+        {
+            errs.push(LuaSchemaViolation::new(
+                method,
+                "ret",
+                "Callback iterates `pairs(ret)` / `#ret`; `ret` must be a non-nil Lua table/array",
+            ));
         }
+        net_const::CS_REWARD_GETREWARDLIST
+        | net_const::CS_CHAT_WORLD_GET
+        | net_const::CS_CHAT_GUILD_GET
+        | "barrage.getBarrageRecord" => {}
         "barrage.get" => {
             if ret.get_field("is_open").and_then(Amf3Value::as_bool).is_none() {
                 errs.push(LuaSchemaViolation::new(

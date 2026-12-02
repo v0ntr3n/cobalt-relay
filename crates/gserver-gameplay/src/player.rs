@@ -1016,6 +1016,7 @@ pub struct PlayerState {
     pub title_id: u32,
     pub avatar_id: u32,
     pub quality: u32,
+    pub guild_id: u64,
     pub guild_name: String,
     pub server_id: String,
     /// Must be 14-digit `"YYYYMMDDHHMMSS"` so `UserData:parseData` & `MainProxy:ctor` never crash!
@@ -1131,6 +1132,7 @@ impl PlayerState {
             title_id: 0,
             avatar_id: utid,
             quality: 4,
+            guild_id: 0,
             guild_name: String::new(),
             server_id: "game2900161".to_owned(),
             server_open_time: "20260101090000".to_owned(),

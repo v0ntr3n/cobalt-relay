@@ -105,10 +105,14 @@ impl BxhSnapshot {
         self_profile: Option<&PlayerProfile>,
         local_profiles: &[PlayerProfile],
     ) -> Value {
+        let default_sid = self_profile.map_or(2_900_161, |p| p.server_id);
         if let Some(tab_val) = self.top_tabs.get(tab) {
             let mut out = BTreeMap::new();
             if let Some(rank_val) = tab_val.get("rank") {
-                out.insert("rank".to_string(), rank_val.clone());
+                out.insert(
+                    "rank".to_string(),
+                    ensure_rank_rows_server_id(rank_val, default_sid),
+                );
             } else {
                 out.insert("rank".to_string(), PlayerJson::Object(BTreeMap::new()));
             }
@@ -149,10 +153,14 @@ impl BxhSnapshot {
         self_profile: Option<&PlayerProfile>,
         local_profiles: &[PlayerProfile],
     ) -> Value {
+        let default_sid = self_profile.map_or(2_900_161, |p| p.server_id);
         if let Some(ref wf) = self.world_fight_force {
             let mut out = BTreeMap::new();
             if let Some(rank_val) = wf.get("rank") {
-                out.insert("rank".to_string(), rank_val.clone());
+                out.insert(
+                    "rank".to_string(),
+                    ensure_rank_rows_server_id(rank_val, default_sid),
+                );
             } else {
                 out.insert("rank".to_string(), PlayerJson::Object(BTreeMap::new()));
             }
@@ -164,16 +172,29 @@ impl BxhSnapshot {
         self.build_top_get_reply("fight_force_max", self_profile, local_profiles)
     }
 
-    /// Serves `top.getUserInfo(uid)` from the captured snapshot.
+    /// Serves `top.getUserInfo(uid)` from the captured snapshot, ensuring numeric `server_id`.
     pub fn get_user_info(&self, target_uid: u64) -> Option<Value> {
-        self.players_by_uid
-            .get(&target_uid)
-            .map(player_json_to_amf3)
+        self.players_by_uid.get(&target_uid).map(|entry| {
+            let normalized = ensure_row_server_id(entry, 2_900_161);
+            player_json_to_amf3(&normalized)
+        })
     }
 
-    /// Serves `formation.getOtherPositionInfo(uid)` from the captured snapshot.
+    /// Finds a captured snapshot player's `uid` by `pid` (used by `top.getFullPlatFormation` / `tmTop.getFormation`).
+    pub fn find_uid_by_pid(&self, pid: &str) -> Option<u64> {
+        self.players_by_uid
+            .iter()
+            .find(|(_, entry)| entry.get("pid").and_then(PlayerJson::as_str) == Some(pid))
+            .map(|(&uid, _)| uid)
+    }
+
+    /// Serves `formation.getOtherPositionInfo(uid)` / `top.getFormation` from the captured snapshot,
+    /// sanitizing `position` (1-based keys, no `hid == 0`) and ensuring full non-TM `HeroFormationInfo` fields.
     pub fn get_other_formation(&self, target_uid: u64) -> Option<Value> {
-        self.formations.get(&target_uid).map(player_json_to_amf3)
+        self.formations.get(&target_uid).map(|fval| {
+            let sanitized = sanitize_snapshot_formation(fval);
+            player_json_to_amf3(&sanitized)
+        })
     }
 
     /// Extracts arena ladder entries from `top.arena` or `arena.res.top10` for `ArenaService`.
@@ -270,13 +291,121 @@ fn json_as_u64(v: Option<&PlayerJson>) -> Option<u64> {
     }
 }
 
-fn build_self_rank_entry(p: &PlayerProfile, rank: Option<u32>) -> PlayerJson {
+fn ensure_row_server_id(row: &PlayerJson, default_server_id: u32) -> PlayerJson {
+    let mut cloned = row.clone();
+    if let PlayerJson::Object(ref mut m) = cloned {
+        if json_as_u64(m.get("server_id")).is_none() {
+            m.insert("server_id".to_string(), PlayerJson::from(default_server_id));
+        }
+    }
+    cloned
+}
+
+fn ensure_rank_rows_server_id(rank_val: &PlayerJson, default_server_id: u32) -> PlayerJson {
+    match rank_val {
+        PlayerJson::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), ensure_row_server_id(v, default_server_id));
+            }
+            PlayerJson::Object(out)
+        }
+        PlayerJson::Array(arr) => PlayerJson::Array(
+            arr.iter()
+                .map(|v| ensure_row_server_id(v, default_server_id))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn empty_subslot_json(count: u8) -> PlayerJson {
+    let mut m = BTreeMap::new();
+    for i in 1..=count {
+        m.insert(i.to_string(), PlayerJson::Object(BTreeMap::new()));
+    }
+    PlayerJson::Object(m)
+}
+
+fn sanitize_snapshot_formation(fval: &PlayerJson) -> PlayerJson {
+    let mut cloned = fval.clone();
+    let PlayerJson::Object(ref mut root) = cloned else {
+        return cloned;
+    };
+    let all_heros_keys: std::collections::HashSet<String> = root
+        .get("allHeros")
+        .and_then(PlayerJson::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    if let Some(pos_val) = root.get("position").cloned() {
+        let mut new_pos = BTreeMap::new();
+        match pos_val {
+            PlayerJson::Object(map) => {
+                for (k, v) in map {
+                    let hid = json_as_u64(Some(&v)).unwrap_or(0);
+                    if hid > 0 && (all_heros_keys.is_empty() || all_heros_keys.contains(&hid.to_string())) {
+                        let slot_key = if k == "0" { "1".to_string() } else { k };
+                        new_pos.insert(slot_key, PlayerJson::from(hid));
+                    }
+                }
+            }
+            PlayerJson::Array(arr) => {
+                for (idx, v) in arr.iter().enumerate() {
+                    let hid = json_as_u64(Some(v)).unwrap_or(0);
+                    if hid > 0 && (all_heros_keys.is_empty() || all_heros_keys.contains(&hid.to_string())) {
+                        new_pos.insert((idx + 1).to_string(), PlayerJson::from(hid));
+                    }
+                }
+            }
+            _ => {}
+        }
+        root.insert("position".to_string(), PlayerJson::Object(new_pos));
+    }
+
+    if let Some(PlayerJson::Object(ref mut heroes)) = root.get_mut("allHeros") {
+        for hval in heroes.values_mut() {
+            if let PlayerJson::Object(ref mut hm) = hval {
+                hm.entry("equip".to_string())
+                    .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
+                hm.entry("spirit".to_string())
+                    .or_insert_with(|| empty_subslot_json(6));
+                hm.entry("yanWu".to_string())
+                    .or_insert_with(|| empty_subslot_json(4));
+                hm.entry("brochure".to_string())
+                    .or_insert_with(|| empty_subslot_json(6));
+                hm.entry("arrSkill".to_string())
+                    .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
+                hm.entry("heroAttr".to_string())
+                    .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
+            }
+        }
+    }
+
+    for key in ["partner", "buddy", "godanimal", "topanimal", "bingfu", "bingshu", "jobSkill", "arrCounsellor"] {
+        root.entry(key.to_string())
+            .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
+    }
+    root.entry("soulStone".to_string())
+        .or_insert_with(|| empty_subslot_json(6));
+    root.entry("soulJade".to_string())
+        .or_insert_with(|| empty_subslot_json(6));
+    root.entry("morePowerOpenCount".to_string())
+        .or_insert_with(|| PlayerJson::from(0u32));
+    root.entry("morale".to_string())
+        .or_insert_with(|| PlayerJson::from(0u32));
+
+    cloned
+}
+
+pub fn build_self_rank_entry(p: &PlayerProfile, rank: Option<u32>) -> PlayerJson {
     let mut m = BTreeMap::new();
     if let Some(r) = rank {
         m.insert("rank".to_string(), PlayerJson::from(r));
     }
     m.insert("uid".to_string(), PlayerJson::from(p.uid));
     m.insert("pid".to_string(), PlayerJson::from(p.pid.clone()));
+    m.insert("server_id".to_string(), PlayerJson::from(p.server_id));
     m.insert("uname".to_string(), PlayerJson::from(p.uname.clone()));
     m.insert("utid".to_string(), PlayerJson::from(p.utid));
     m.insert("htid".to_string(), PlayerJson::from(p.utid));
@@ -284,8 +413,8 @@ fn build_self_rank_entry(p: &PlayerProfile, rank: Option<u32>) -> PlayerJson {
     m.insert("vip".to_string(), PlayerJson::from(p.vip));
     m.insert("fight_force".to_string(), PlayerJson::from(p.fc));
     m.insert("quality".to_string(), PlayerJson::from(2u32));
-    m.insert("dress_id".to_string(), PlayerJson::from(1u32));
-    m.insert("avatar_id".to_string(), PlayerJson::from(0u32));
+    m.insert("dress_id".to_string(), PlayerJson::from(p.dress_id.max(1)));
+    m.insert("avatar_id".to_string(), PlayerJson::from(p.avatar_id));
     m.insert("title_id".to_string(), PlayerJson::from(0u32));
     m.insert("praised_num".to_string(), PlayerJson::from(0u32));
     m.insert("guild_id".to_string(), PlayerJson::from(p.guild_id));

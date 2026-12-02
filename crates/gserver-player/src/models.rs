@@ -841,6 +841,8 @@ pub struct PlayerProfile {
     pub town_id: u32,
     pub hero_bag_buy_times: u32,
     pub uname_change_num: u32,
+    pub transfer_sex_count: u32,
+    pub transfer_sex_buy_time: u64,
     pub create_time: u64,
     pub login_time: u64,
     pub last_login_time: u64,
@@ -958,6 +960,8 @@ impl PlayerProfile {
             town_id: 1,
             hero_bag_buy_times: 0,
             uname_change_num: 0,
+            transfer_sex_count: 0,
+            transfer_sex_buy_time: 0,
             create_time: now_ts,
             login_time: now_ts,
             last_login_time: now_ts,
@@ -1290,6 +1294,8 @@ impl PlayerProfile {
     pub fn to_vnsg2_user_update(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("uname".into(), JsonValue::from(self.uname.clone()));
+        m.insert("utid".into(), JsonValue::from(self.utid));
+        m.insert("htid".into(), JsonValue::from(self.utid));
         m.insert("level".into(), JsonValue::from(self.level));
         m.insert("exp".into(), JsonValue::from(self.exp));
         m.insert("vip".into(), JsonValue::from(self.vip));
@@ -1665,6 +1671,14 @@ impl PlayerProfile {
             "uname_change_num".into(),
             JsonValue::from(self.uname_change_num),
         );
+        m.insert(
+            "transfer_sex_count".into(),
+            JsonValue::from(self.transfer_sex_count),
+        );
+        m.insert(
+            "transfer_sex_buy_time".into(),
+            JsonValue::from(self.transfer_sex_buy_time),
+        );
         m.insert("create_time".into(), JsonValue::from(self.create_time));
         m.insert("login_time".into(), JsonValue::from(self.login_time));
         m.insert(
@@ -1911,6 +1925,8 @@ impl PlayerProfile {
             town_id: r.opt_u32("town_id", 1)?,
             hero_bag_buy_times: r.opt_u32("hero_bag_buy_times", 0)?,
             uname_change_num: r.opt_u32("uname_change_num", 0)?,
+            transfer_sex_count: r.opt_u32("transfer_sex_count", 0)?,
+            transfer_sex_buy_time: r.opt_u64("transfer_sex_buy_time", 0)?,
             create_time: r.opt_u64("create_time", 0)?,
             login_time: r.opt_u64("login_time", 0)?,
             last_login_time: r.opt_u64("last_login_time", 0)?,

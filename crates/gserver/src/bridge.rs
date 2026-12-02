@@ -334,6 +334,7 @@ pub fn profile_to_gameplay_state_with_store(
 
     gp.dress_id = profile.dress_id;
     gp.avatar_id = profile.avatar_id;
+    gp.guild_id = profile.guild_id;
     gp.online_accum_secs = profile.online_accum_time.max(gp.online_accum_secs);
     gp.chat_ban_until = profile.ban_chat_time;
     gp.server_id = format!("game{}", profile.group_id);
@@ -959,7 +960,7 @@ pub fn export_gameplay_engines_to_profile(
     uid: u64,
     profile: &mut PlayerProfile,
 ) {
-    let entries: [(&str, Option<DtoValue>); 16] = [
+    let entries: [(&str, Option<DtoValue>); 17] = [
         ("gp_arena", gameplay.arena.export_player_state(uid)),
         ("gp_mail", gameplay.mail_center.export_player_state(uid)),
         ("gp_shop", gameplay.shop.export_player_state(uid)),
@@ -982,6 +983,7 @@ pub fn export_gameplay_engines_to_profile(
             "gp_super_map_tasks",
             gameplay.super_map_tasks.export_player_state(uid),
         ),
+        ("gp_super_map", gameplay.super_map.export_player_state(uid)),
     ];
     for (key, val_opt) in entries {
         if let Some(val) = val_opt {
@@ -1075,6 +1077,11 @@ pub fn import_gameplay_engines_from_profile(
     if let Some(v) = profile.raffle_state.get("gp_super_map_tasks") {
         gameplay
             .super_map_tasks
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_super_map") {
+        gameplay
+            .super_map
             .import_player_state(uid, &player_json_to_dto(v));
     }
 }

@@ -6968,3 +6968,458 @@ fn m3_iter3_time_machine_and_dota_strict_all() {
     drop(client2);
     server2.shutdown();
 }
+
+#[test]
+fn strict_m3_iter4_tm_and_main_fixes_e2e() {
+    let tmp = TempDirGuard::new("m3_iter4_fixes_strict_all");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
+    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter4_acc", "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid.clone())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter4TM".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    for cmd in ["/level 90", "/gold 100000", "/copper 500000"] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(cmd.into())],
+                    false,
+                )
+                .err,
+            "ok"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .call_rpc("user.buyExecution", vec![Value::Int(20)], false)
+                .err,
+            "ok"
+        );
+    }
+
+    // 1. copy.sweep limit honors copy.db:strongh.default_limit (`100101 -> 99`)
+    assert_eq!(
+        client
+            .call_rpc("copy.getCopy", vec![Value::Int(1001)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.attack",
+                vec![Value::Int(1001), Value::Int(100101)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy.pass",
+                vec![Value::Int(1001), Value::Int(100101), Value::empty_array()],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let sweep_98 = client.call_rpc(
+        "copy.sweep",
+        vec![Value::Int(1001), Value::Int(100101), Value::Int(98)],
+        false,
+    );
+    assert_eq!(sweep_98.err, "ok");
+    let sweep_100 = client.call_rpc(
+        "copy.sweep",
+        vec![Value::Int(1001), Value::Int(100101), Value::Int(1)],
+        false,
+    );
+    assert_eq!(sweep_100.err, "attack_limit_reached");
+
+    // 2. transferSex.* (500 gold in Main) & tmTransferSex.* (free in TM)
+    let ts0 = client.call_rpc("transferSex.getInfo", vec![], false);
+    assert_eq!(ts0.err, "ok");
+    assert_eq!(ts0.ret.get_field("count").and_then(Value::as_i64), Some(0));
+
+    let gold_before = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold_num")
+        .and_then(Value::as_i64)
+        .unwrap();
+    let tr1 = client.call_rpc("transferSex.transSex", vec![], false);
+    assert_eq!(tr1.err, "ok");
+    assert_eq!(tr1.ret, Value::Bool(true));
+    let user_after_tr1 = client.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(
+        user_after_tr1.get_field("gold_num").and_then(Value::as_i64),
+        Some(gold_before - 500)
+    );
+    assert_eq!(
+        user_after_tr1.get_field("utid").and_then(Value::as_i64),
+        Some(2)
+    );
+
+    let tm_ts1 = client.call_rpc("tmTransferSex.getInfo", vec![], false);
+    assert_eq!(tm_ts1.err, "ok");
+    assert_eq!(tm_ts1.ret.get_field("count").and_then(Value::as_i64), Some(1));
+    assert!(
+        tm_ts1
+            .ret
+            .get_field("buy_time")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+
+    let tr2 = client.call_rpc("tmTransferSex.transSex", vec![], false);
+    assert_eq!(tr2.err, "ok");
+    assert_eq!(tr2.ret, Value::Bool(true));
+    let user_after_tr2 = client.call_rpc("user.getUser", vec![], false).ret;
+    assert_eq!(
+        user_after_tr2.get_field("gold_num").and_then(Value::as_i64),
+        Some(gold_before - 500),
+        "tmTransferSex.transSex must be free in TM"
+    );
+    assert_eq!(
+        user_after_tr2.get_field("utid").and_then(Value::as_i64),
+        Some(1)
+    );
+    let tr3 = client.call_rpc("tmTransferSex.transSex", vec![], false);
+    assert_ne!(tr3.err, "ok", "3rd transferSex must be rejected (max 2)");
+
+    // 3. Formation DTOs (`position` 1-based `"1".."6"`, no `0`, full HeroFormationInfo fields)
+    for method in [
+        "timeMachineArena.getFormation",
+        "timeMachineDotaTop.getFormation",
+        "tmTop.getFormation",
+        "top.getFullPlatFormation",
+        "top.getWorldFormation",
+    ] {
+        let resp = client.call_rpc(
+            method,
+            vec![Value::Int(2900161), Value::String(pid.clone()), Value::Int(uid as i32)],
+            false,
+        );
+        assert_eq!(resp.err, "ok", "{method} must succeed");
+        let Some(Value::Object(pos)) = resp.ret.get_field("position") else {
+            panic!("{method} missing position map");
+        };
+        assert!(pos.get("0").is_none(), "{method} must not emit slot 0");
+        assert!(
+            pos.get("1").and_then(Value::as_i64).unwrap_or(0) > 0,
+            "{method} must have slot 1"
+        );
+        for k in ["1", "2", "3", "4", "5", "6"] {
+            if let Some(val) = pos.get(k) {
+                assert_ne!(val.as_i64(), Some(0), "{method} slot {k} must omit 0");
+            }
+        }
+        assert!(resp.ret.get_field("soulStone").is_some(), "{method} missing soulStone");
+        assert!(resp.ret.get_field("soulJade").is_some(), "{method} missing soulJade");
+        assert!(resp.ret.get_field("topanimal").is_some(), "{method} missing topanimal");
+    }
+
+    // 4. tmTop.* & top.* rank endpoints with numeric server_id
+    for (method, extra_key) in [
+        ("tmTop.getWorldFightForceRank", "fight_force"),
+        ("tmTop.getWorldCopyStarRank", "star_normal"),
+        ("tmTop.getWorldDotaLayerRank", "normal_layer"),
+        ("tmTop.getTMCrossGuildFightForceRank", "guild_fight_force"),
+    ] {
+        let r = client.call_rpc(method, vec![Value::Int(0), Value::Int(50)], false);
+        assert_eq!(r.err, "ok", "{method} must succeed");
+        let self_entry = r
+            .ret
+            .get_field("self")
+            .unwrap_or_else(|| panic!("{method} missing self"));
+        assert!(
+            self_entry
+                .get_field("server_id")
+                .and_then(Value::as_i64)
+                .is_some(),
+            "{method} self.server_id must be numeric"
+        );
+        assert!(
+            self_entry.get_field(extra_key).is_some(),
+            "{method} self missing {extra_key}"
+        );
+        let rank_val = r
+            .ret
+            .get_field("rank")
+            .unwrap_or_else(|| panic!("{method} missing rank"));
+        let rows: Vec<&Value> = match rank_val {
+            Value::Array { dense, assoc } => {
+                dense.iter().chain(assoc.iter().map(|(_, v)| v)).collect()
+            }
+            Value::Object(obj) => obj.iter().map(|(_, v)| v).collect(),
+            other => panic!("{method} unexpected rank value: {other:?}"),
+        };
+        assert!(!rows.is_empty(), "{method} rank must be non-empty");
+        for row in rows {
+            assert!(
+                row.get_field("server_id").and_then(Value::as_i64).is_some(),
+                "{method} rank row server_id must be numeric"
+            );
+        }
+    }
+
+    let pres = client.call_rpc("tmTop.getCrossGuildPresidentInfo", vec![], false);
+    assert_eq!(pres.err, "ok");
+    assert!(pres
+        .ret
+        .get_field("server_id")
+        .and_then(Value::as_i64)
+        .is_some());
+    assert!(pres.ret.get_field("fight_force_max").is_some());
+
+    let uinfo = client.call_rpc(
+        "top.getUserInfo",
+        vec![Value::Int(2900161), Value::String(pid.clone()), Value::Int(uid as i32)],
+        false,
+    );
+    assert_eq!(uinfo.err, "ok");
+    assert!(uinfo
+        .ret
+        .get_field("server_id")
+        .and_then(Value::as_i64)
+        .is_some());
+
+    // 5. tmCrossGuildWar.* SuperMap dual-socket flow
+    let host = client.call_rpc("tmCrossGuildWar.getHostInfo", vec![], false);
+    assert_eq!(host.err, "ok");
+    assert!(host.ret.get_field("ip").and_then(Value::as_str).is_some());
+    assert!(host.ret.get_field("port").and_then(Value::as_i64).is_some());
+
+    let mut sm_client = StrictWireClient::connect(server.tcp_addr);
+    let sm_login = sm_client.call_rpc(
+        "tmCrossGuildWar.login",
+        vec![
+            Value::String("game2900161".into()),
+            Value::String(pid.clone()),
+            Value::Int(uid as i32),
+        ],
+        false,
+    );
+    assert_eq!(sm_login.err, "ok");
+
+    let sm_enter = sm_client.call_rpc("tmCrossGuildWar.userEnter", vec![], true);
+    assert_eq!(sm_enter.err, "ok");
+    let pushes = sm_client.drain_pushes();
+    assert!(
+        pushes
+            .iter()
+            .any(|p| p.callback_name.as_deref() == Some("tmGuildWar.PushUserMapAllData")),
+        "expected tmGuildWar.PushUserMapAllData push on tmCrossGuildWar.userEnter, got: {:?}",
+        pushes.iter().map(|p| &p.callback_name).collect::<Vec<_>>()
+    );
+
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.justPlay", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.preMarch", vec![Value::Int(100601)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.march", vec![Value::Int(100601)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.marchSpeedUp", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc(
+                "tmCrossGuildWar.challenge",
+                vec![Value::Int(uid as i32)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.reborn", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.revive", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.getGuildRankList", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.getPersonalRankList", vec![], false)
+            .err,
+        "ok"
+    );
+    let b_logs = sm_client.call_rpc("tmCrossGuildWar.getGuildBattleLog", vec![], false);
+    assert_eq!(b_logs.err, "ok");
+    assert!(!b_logs
+        .ret
+        .get_field("ret")
+        .and_then(|r| r.get_field("UserBattleLogList"))
+        .and_then(val_dense)
+        .unwrap_or(&[])
+        .is_empty());
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.getProceedInfo", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.receivePorceed", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.getPromoted", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.getJointMemberList", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.register", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.receiveGuildGift", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.tryBuyGuildGift", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        sm_client
+            .call_rpc("tmCrossGuildWar.userLeave", vec![], false)
+            .err,
+        "ok"
+    );
+    drop(sm_client);
+    drop(client);
+    server.shutdown();
+
+    // 6. Cold WAL restart verifies transferSex & SuperMap state persistence
+    let server2 = RunningServer::start(cfg).expect("cold restart iter4 server");
+    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter4_acc", "TamQuoc@2026");
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid)),
+                    ("hash", Value::String(hash2)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let ts_cold = client2.call_rpc("transferSex.getInfo", vec![], false);
+    assert_eq!(ts_cold.ret.get_field("count").and_then(Value::as_i64), Some(2));
+    assert!(
+        ts_cold
+            .ret
+            .get_field("buy_time")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+    let cold_logs = client2.call_rpc("tmCrossGuildWar.getGuildBattleLog", vec![], false);
+    assert_eq!(cold_logs.err, "ok");
+    assert!(!cold_logs
+        .ret
+        .get_field("ret")
+        .and_then(|r| r.get_field("UserBattleLogList"))
+        .and_then(val_dense)
+        .unwrap_or(&[])
+        .is_empty());
+
+    drop(client2);
+    server2.shutdown();
+}

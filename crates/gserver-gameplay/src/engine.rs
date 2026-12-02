@@ -8,7 +8,7 @@ use crate::battle_copy::{
     AchievementEngine, ArenaEngine, AwakeCopyEngine, BabelTowerEngine, CopyCampaignEngine,
     DailyCopyEngine, DailyTaskEngine, DevilCopyEngine, DiscoverEngine, DotaTowerEngine,
     EatChickenService, EliteCopyEngine, FindBackEngine, HeroBookEngine, SignAndOnlineService,
-    SoaringCopyEngine, SuperMapTaskEngine, TmProgressEngine, TmTreasureBoxEngine,
+    SoaringCopyEngine, SuperMapEngine, SuperMapTaskEngine, TmProgressEngine, TmTreasureBoxEngine,
     WorldBossAndRebelEngine,
 };
 use crate::chat_gm::{ChatChannel, ChatMsgType, ChatService};
@@ -63,6 +63,7 @@ pub struct GameplayEngine {
     pub tm_treasure_box: TmTreasureBoxEngine,
     pub hero_book: HeroBookEngine,
     pub super_map_tasks: SuperMapTaskEngine,
+    pub super_map: SuperMapEngine,
     pub bound_tcp_port: u16,
 }
 
@@ -75,6 +76,10 @@ impl Default for GameplayEngine {
 /// Rewrites Base-mode S2C push callback names into `game_TM` (`consts_TM/NetConst.lua`) push names
 /// when a `tm*` / `timeMachine*` RPC triggered the mutation.
 pub fn rewrite_push_for_tm(pkt: &mut PushPacket) {
+    if let Some(rest) = pkt.callback_name.strip_prefix("guildWar.") {
+        pkt.callback_name = format!("tmGuildWar.{rest}");
+        return;
+    }
     let mapped = match pkt.callback_name.as_str() {
         "user.updateUser" => Some("tmUser.updateUser"),
         "bag.update" => Some("tmBag.update"),
@@ -206,6 +211,7 @@ impl GameplayEngine {
             tm_treasure_box: TmTreasureBoxEngine::new(),
             hero_book: HeroBookEngine::new(),
             super_map_tasks: SuperMapTaskEngine::new(),
+            super_map: SuperMapEngine::new(),
             bound_tcp_port: 9001,
         }
     }
@@ -1055,7 +1061,9 @@ impl GameplayEngine {
                     let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
                     let num = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
-                    let out = self.copy.sweep_stage(player, chapter_id, copy_id, num, now_ts);
+                    let out = self
+                        .copy
+                        .sweep_stage_ext(player, chapter_id, copy_id, num, now_ts, is_tm);
                     if out.is_ok() {
                         self.daily_task.record_progress(uid, 1, num, 1);
                     }
@@ -1943,6 +1951,112 @@ impl GameplayEngine {
                     self.hero_book.activate(uid, htid)
                 }
                 "crossGuildWar.getTaskInfo" => Ok(self.super_map_tasks.get_task_info(uid)),
+                "crossGuildWar.getHostInfo" => Ok(TownRoomManager::imperial_city_host_dto(
+                    "127.0.0.1",
+                    self.bound_tcp_port,
+                    &req.token,
+                )),
+                "crossGuildWar.login" => Ok(DtoValue::map([
+                    ("ret", DtoValue::from("ok")),
+                    ("uid", DtoValue::from(uid)),
+                    ("server_id", DtoValue::from(self.players[&uid].server_id.as_str())),
+                ])),
+                "crossGuildWar.userEnter" => {
+                    let (ret, pushes) =
+                        self.super_map
+                            .user_enter(&self.players[&uid], &self.players, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.userLeave" => Ok(self.super_map.user_leave(uid)),
+                "crossGuildWar.justPlay" => {
+                    let (ret, pushes) = self.super_map.just_play(uid, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.preMarch" => {
+                    let target = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_301);
+                    Ok(self.super_map.pre_march(uid, target))
+                }
+                "crossGuildWar.march" => {
+                    let target = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_301);
+                    let (ret, pushes) = self.super_map.march(uid, target, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.marchSpeedUp" => {
+                    let (ret, pushes) = self.super_map.march_speed_up(uid, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.reborn" => {
+                    let (ret, pushes) = self.super_map.reborn(uid, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.revive" => {
+                    let (ret, pushes) = self.super_map.revive(uid, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.challenge" => {
+                    let target_uid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    let (ret, pushes) =
+                        self.super_map
+                            .challenge(player, target_uid, &mut self.copy, now_ts);
+                    client_pushes.extend(pushes);
+                    Ok(ret)
+                }
+                "crossGuildWar.register" => Ok(self.super_map.register(&self.players[&uid])),
+                "crossGuildWar.getProceedInfo" => {
+                    Ok(self.super_map.get_proceed_info(uid, now_ts))
+                }
+                "crossGuildWar.receivePorceed" | "crossGuildWar.receiveProceed" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.super_map
+                        .receive_proceed(player, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "crossGuildWar.getGuildRankList" => Ok(self
+                    .super_map
+                    .get_guild_rank_list(&self.players[&uid], &self.players)),
+                "crossGuildWar.getPersonalRankList" => Ok(self
+                    .super_map
+                    .get_personal_rank_list(&self.players[&uid], &self.players)),
+                "crossGuildWar.getPromoted" => Ok(self
+                    .super_map
+                    .get_promoted(&self.players[&uid], &self.players)),
+                "crossGuildWar.getJointMemberList" => {
+                    let gid = req
+                        .args
+                        .get(1)
+                        .or_else(|| req.args.first())
+                        .and_then(DtoValue::as_u64)
+                        .unwrap_or(0);
+                    Ok(self.super_map.get_joint_member_list(
+                        gid,
+                        &self.players[&uid],
+                        &self.players,
+                    ))
+                }
+                "crossGuildWar.getGuildBattleLog" | "crossGuildWar.GetGuildBattleLog" => Ok(self
+                    .super_map
+                    .get_guild_battle_log(&self.players[&uid], &self.players)),
+                "crossGuildWar.receiveGuildGift" => {
+                    let prod_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let gift_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.super_map
+                        .receive_guild_gift(player, prod_id, gift_idx, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
                 "worldChampion.getInfo" => Ok(DtoValue::map([("ret", DtoValue::from("data_empty"))])),
 
                 // --- Sign, SuperCheckin, Online, DailyTask, MainTask, Achievements & EatChicken ---

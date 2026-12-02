@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::should_implement_trait, clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
+#![allow(clippy::should_implement_trait, clippy::manual_is_multiple_of)]
 
 //! `gserver-qa-harness` — Pure-Rust, zero-dependency adversarial QA, deterministic PRNG fuzzing,
 //! 32-thread concurrency stress simulator, and local private-server gateway for the GServer (`vnsg2`)

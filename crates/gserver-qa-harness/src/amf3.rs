@@ -805,10 +805,10 @@ pub fn audit_lua_client_hazards(val: &Amf3Value) -> Vec<LuaClientHazard> {
 
 fn audit_inner(val: &Amf3Value, hazards: &mut Vec<LuaClientHazard>) {
     match val {
-        Amf3Value::Double(d) => {
-            if d.is_finite() && d.fract() == 0.0 && d.abs() > (MAX_SAFE_F64_INT as f64) {
-                hazards.push(LuaClientHazard::UnsafeLargeFloatInteger);
-            }
+        Amf3Value::Double(d)
+            if d.is_finite() && d.fract() == 0.0 && d.abs() > (MAX_SAFE_F64_INT as f64) =>
+        {
+            hazards.push(LuaClientHazard::UnsafeLargeFloatInteger);
         }
         Amf3Value::Array { assoc, dense } => {
             for (_, v) in assoc {

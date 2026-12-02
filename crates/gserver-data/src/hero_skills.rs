@@ -481,6 +481,21 @@ pub fn stage_extra_monsters(strongh_id: u32) -> &'static [u32] {
     }
 }
 
+/// Looks up authentic per-stage daily attack/sweep cap (`default_limit`) from
+/// `copy.db:strongh` (`is_tm = false`) or `timeMachine_copy.db:timeMachine_strongh` (`is_tm = true`).
+pub fn strongh_daily_limit(strongh_id: u32, is_tm: bool) -> Option<u32> {
+    use crate::generated_m3_tables::{STRONGH_DAILY_LIMITS, TM_STRONGH_DAILY_LIMITS};
+    let table = if is_tm {
+        TM_STRONGH_DAILY_LIMITS
+    } else {
+        STRONGH_DAILY_LIMITS
+    };
+    table
+        .binary_search_by_key(&strongh_id, |&(id, _)| id)
+        .ok()
+        .map(|idx| table[idx].1)
+}
+
 /// Resolves `(normal_skill_id, rage_skill_id)` for an NPC/monster/defender unit:
 /// - If `htid` belongs to a valid hero template, returns that hero's authentic `(com_atk, angry_atk)`.
 /// - Else if `htid` matches an entry in `monster.db`, returns that monster's authentic `(com_atk, angry_atk)`.
