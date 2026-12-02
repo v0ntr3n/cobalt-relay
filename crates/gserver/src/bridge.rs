@@ -959,7 +959,7 @@ pub fn export_gameplay_engines_to_profile(
     uid: u64,
     profile: &mut PlayerProfile,
 ) {
-    let entries: [(&str, Option<DtoValue>); 11] = [
+    let entries: [(&str, Option<DtoValue>); 16] = [
         ("gp_arena", gameplay.arena.export_player_state(uid)),
         ("gp_mail", gameplay.mail_center.export_player_state(uid)),
         ("gp_shop", gameplay.shop.export_player_state(uid)),
@@ -971,6 +971,17 @@ pub fn export_gameplay_engines_to_profile(
         ("gp_achievements", gameplay.achievements.export_player_state(uid)),
         ("gp_eat_chicken", gameplay.eat_chicken.export_player_state(uid)),
         ("gp_find_back", gameplay.find_back.export_player_state(uid)),
+        ("gp_dota", gameplay.dota_tower.export_player_state(uid)),
+        ("gp_tm_progress", gameplay.tm_progress.export_player_state(uid)),
+        (
+            "gp_tm_treasure_box",
+            gameplay.tm_treasure_box.export_player_state(uid),
+        ),
+        ("gp_hero_book", gameplay.hero_book.export_player_state(uid)),
+        (
+            "gp_super_map_tasks",
+            gameplay.super_map_tasks.export_player_state(uid),
+        ),
     ];
     for (key, val_opt) in entries {
         if let Some(val) = val_opt {
@@ -1039,6 +1050,31 @@ pub fn import_gameplay_engines_from_profile(
     if let Some(v) = profile.raffle_state.get("gp_find_back") {
         gameplay
             .find_back
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_dota") {
+        gameplay
+            .dota_tower
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_tm_progress") {
+        gameplay
+            .tm_progress
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_tm_treasure_box") {
+        gameplay
+            .tm_treasure_box
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_hero_book") {
+        gameplay
+            .hero_book
+            .import_player_state(uid, &player_json_to_dto(v));
+    }
+    if let Some(v) = profile.raffle_state.get("gp_super_map_tasks") {
+        gameplay
+            .super_map_tasks
             .import_player_state(uid, &player_json_to_dto(v));
     }
 }

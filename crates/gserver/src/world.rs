@@ -1315,29 +1315,6 @@ impl ServerWorld {
                 now_i64,
             ),
 
-            "timeMachineTreasureBox.getInfo" => {
-                let boxes: Vec<Value> = (1..=4)
-                    .map(|id| {
-                        Value::map([
-                            ("id", Value::Int(id)),
-                            ("level", Value::Int(1)),
-                            ("exp", Value::Int(0)),
-                        ])
-                    })
-                    .collect();
-                Self::ok_reply(req, session, Value::dense_array(boxes), now_i64)
-            }
-
-            "progress.getInfo" => Self::ok_reply(
-                req,
-                session,
-                Value::map([
-                    ("data", Value::empty_array()),
-                    ("status", Value::empty_array()),
-                ]),
-                now_i64,
-            ),
-
             "heroTitle.getAllHeroTitle" => Self::ok_reply(
                 req,
                 session,

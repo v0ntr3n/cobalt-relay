@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use crate::battle_copy::{
     AchievementEngine, ArenaEngine, AwakeCopyEngine, BabelTowerEngine, CopyCampaignEngine,
     DailyCopyEngine, DailyTaskEngine, DevilCopyEngine, DiscoverEngine, DotaTowerEngine,
-    EatChickenService, EliteCopyEngine, FindBackEngine, SignAndOnlineService, SoaringCopyEngine,
+    EatChickenService, EliteCopyEngine, FindBackEngine, HeroBookEngine, SignAndOnlineService,
+    SoaringCopyEngine, SuperMapTaskEngine, TmProgressEngine, TmTreasureBoxEngine,
     WorldBossAndRebelEngine,
 };
 use crate::chat_gm::{ChatChannel, ChatMsgType, ChatService};
@@ -58,6 +59,10 @@ pub struct GameplayEngine {
     pub achievements: AchievementEngine,
     pub eat_chicken: EatChickenService,
     pub find_back: FindBackEngine,
+    pub tm_progress: TmProgressEngine,
+    pub tm_treasure_box: TmTreasureBoxEngine,
+    pub hero_book: HeroBookEngine,
+    pub super_map_tasks: SuperMapTaskEngine,
     pub bound_tcp_port: u16,
 }
 
@@ -97,6 +102,10 @@ fn normalize_gameplay_method(method: &str) -> (String, bool) {
             return (format!("copy_daily.{rest}"), true);
         }
         return (method.to_owned(), true);
+    }
+    // Normalize `tmCopyDaily.*` -> `copy_daily.*` while keeping `is_tm = true`
+    if let Some(rest) = method.strip_prefix("tmCopyDaily.") {
+        return (format!("copy_daily.{rest}"), true);
     }
     if matches!(
         method,
@@ -193,6 +202,10 @@ impl GameplayEngine {
             achievements: AchievementEngine::default(),
             eat_chicken: EatChickenService::default(),
             find_back: FindBackEngine::default(),
+            tm_progress: TmProgressEngine::new(),
+            tm_treasure_box: TmTreasureBoxEngine::new(),
+            hero_book: HeroBookEngine::new(),
+            super_map_tasks: SuperMapTaskEngine::new(),
             bound_tcp_port: 9001,
         }
     }
@@ -1051,6 +1064,17 @@ impl GameplayEngine {
                         ret
                     })
                 }
+                "timeMachineCopy.oneKeySweepCopy" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    let out = self.copy.one_key_sweep_tm_copy(player, now_ts);
+                    if out.is_ok() {
+                        self.daily_task.record_progress(uid, 1, 1, 1);
+                    }
+                    out.map(|(ret, pushes)| {
+                        client_pushes.extend(pushes);
+                        ret
+                    })
+                }
                 rpc::COPY_RESET_ATK
                 | "copy.resetAtkNum"
                 | rpc::COPY_ONE_KEY_RESET_ATK
@@ -1304,21 +1328,29 @@ impl GameplayEngine {
                         })
                 }
 
-                // --- Trial Tower & Purgatory (`dota.*` & `purgatory.*`) ---
-                "dota.getInfo" | "dota.getDotaInfo" | "purgatory.getInfo" | "purgatory.getPurgatoryInfo" => {
-                    Ok(self.dota_tower.get_info(uid))
-                }
+                // --- Trial Tower & Purgatory (`dota.*`, `tmDota.*`, `timeMachineDotaTop.*`, `purgatory.*`) ---
+                "dota.getInfo"
+                | "dota.getDotaInfo"
+                | "purgatory.getInfo"
+                | "purgatory.getPurgatoryInfo" => Ok(self.dota_tower.get_info(uid)),
                 "dota.attack"
+                | "dota.attackNormalTower"
                 | "dota.attackElite"
+                | "dota.attackEliteTower"
                 | "purgatory.attack"
                 | "purgatory.attackPurgatory" => {
                     let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     self.dota_tower
                         .attack_ext(&self.players[&uid], layer, is_tm, &mut self.copy)
                 }
-                "dota.pass" | "dota.battleResult" => {
+                "dota.pass" | "dota.battleResult" | "dota.resultNormalTower" => {
                     let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let is_win = req.args.get(1).and_then(DtoValue::as_bool).unwrap_or(true);
+                    let is_win = req
+                        .args
+                        .get(2)
+                        .and_then(DtoValue::as_bool)
+                        .or_else(|| req.args.get(1).and_then(DtoValue::as_bool))
+                        .unwrap_or(true);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
                         .pass(player, 0, layer, is_win, now_ts)
@@ -1327,7 +1359,7 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "dota.passElite" => {
+                "dota.passElite" | "dota.passEliteTower" => {
                     let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
@@ -1347,7 +1379,7 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "dota.openBox" | "purgatory.openBox" => {
+                "dota.openBox" | "dota.openBoxReward" | "purgatory.openBox" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
                         .open_box_ext(player, is_tm, now_ts)
@@ -1356,14 +1388,32 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "dota.sweep" => {
+                "dota.sweep" | "dota.sweepNormalTower" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower.sweep(player, 0, now_ts).map(|(ret, pushes)| {
                         client_pushes.extend(pushes);
                         ret
                     })
                 }
-                "dota.sweepElite" => {
+                "dota.sweepNormalTowerQuick" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.dota_tower
+                        .quick_sweep(player, is_tm, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "dota.oneKeySweepNormalTower" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.dota_tower
+                        .one_key_sweep_normal_tower(player, is_tm, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "dota.sweepElite" | "dota.sweepEliteTower" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower.sweep(player, 1, now_ts).map(|(ret, pushes)| {
                         client_pushes.extend(pushes);
@@ -1377,14 +1427,14 @@ impl GameplayEngine {
                         ret
                     })
                 }
-                "dota.reset" | "purgatory.reset" => {
+                "dota.reset" | "dota.resetNormalTower" | "purgatory.reset" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower.reset(player, now_ts).map(|(ret, pushes)| {
                         client_pushes.extend(pushes);
                         ret
                     })
                 }
-                "dota.buyAtkNum" => {
+                "dota.buyAtkNum" | "dota.buyNormalAttackNum" => {
                     let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
@@ -1394,7 +1444,7 @@ impl GameplayEngine {
                             ret
                         })
                 }
-                "dota.buyEliteAtkNum" => {
+                "dota.buyEliteAtkNum" | "dota.buyEliteAttackNum" => {
                     let count = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
@@ -1413,6 +1463,40 @@ impl GameplayEngine {
                             client_pushes.extend(pushes);
                             ret
                         })
+                }
+                "timeMachineDotaTop.getInfo" => Ok(self.dota_tower.top_get_info(uid)),
+                "timeMachineDotaTop.getLayerRank" => Ok(self
+                    .dota_tower
+                    .top_get_layer_rank(&self.players[&uid], &self.players)),
+                "timeMachineDotaTop.getRankHistory" => {
+                    Ok(self.dota_tower.top_get_rank_history(uid, now_ts))
+                }
+                "timeMachineDotaTop.recTodayReward" => {
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.dota_tower
+                        .top_rec_today_reward(player, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "timeMachineDotaTop.recRankReward" => {
+                    let activity_day = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.dota_tower
+                        .top_rec_rank_reward(player, activity_day, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "timeMachineDotaTop.getFormation" => {
+                    let target_pid = dto_to_key_string(req.args.get(1).or_else(|| req.args.first()));
+                    Ok(self.arena.build_other_formation_dto(
+                        &target_pid,
+                        &self.players[&uid],
+                        &self.players,
+                    ))
                 }
 
                 // --- Awake Copy (`awakeCopy.*`) ---
@@ -1717,10 +1801,75 @@ impl GameplayEngine {
                 | "tmArena.getInfo"
                 | "tmArena.getArenaInfo"
                 | "tmArena.getBaseData"
-                | "tmArena.enterArena" => Ok(self.arena.tm_get_info(&self.players[&uid])),
+                | "tmArena.enterArena" => Ok(self
+                    .arena
+                    .tm_get_info_with_time(&self.players[&uid], now_ts)),
                 "timeMachineArena.enter" | "tmArena.enter" => {
                     let _ = self.arena.ensure_registered(&self.players[&uid]);
                     Ok(DtoValue::from("ok"))
+                }
+                "timeMachineArena.leave" | "tmArena.leave" => Ok(DtoValue::from("ok")),
+                "timeMachineArena.match" | "tmArena.match" => {
+                    Ok(self.arena.tm_match(&self.players[&uid], false, now_ts))
+                }
+                "timeMachineArena.refreshMatchPlayer" | "tmArena.refreshMatchPlayer" => {
+                    Ok(self.arena.tm_match(&self.players[&uid], true, now_ts))
+                }
+                "timeMachineArena.attackMatchPlayer" | "tmArena.attackMatchPlayer" => {
+                    let target_pid = dto_to_key_string(req.args.get(1).or_else(|| req.args.first()));
+                    let snapshot = self.players.clone();
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.arena
+                        .tm_attack_match_player(player, &target_pid, &snapshot, &mut self.copy, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "timeMachineArena.challengeWinner" | "tmArena.challengeWinner" => {
+                    let target_pid = dto_to_key_string(req.args.get(1).or_else(|| req.args.first()));
+                    let snapshot = self.players.clone();
+                    let player = self.players.get_mut(&uid).unwrap();
+                    let out = self.arena.tm_challenge_winner(
+                        player,
+                        &target_pid,
+                        &snapshot,
+                        &mut self.copy,
+                        now_ts,
+                    );
+                    if let Ok((ref ret, _)) = out {
+                        if ret.get("err").and_then(DtoValue::as_str) == Some("ok") {
+                            self.daily_task.record_progress(uid, 3, 1, 1);
+                        }
+                    }
+                    out.map(|(ret, pushes)| {
+                        client_pushes.extend(pushes);
+                        ret
+                    })
+                }
+                "timeMachineArena.getDefendRank" | "tmArena.getDefendRank" => Ok(self
+                    .arena
+                    .tm_get_defend_rank(&self.players[&uid], &self.players)),
+                "timeMachineArena.getFormation" | "tmArena.getFormation" => {
+                    let target_pid = dto_to_key_string(req.args.get(1).or_else(|| req.args.first()));
+                    Ok(self.arena.build_other_formation_dto(
+                        &target_pid,
+                        &self.players[&uid],
+                        &self.players,
+                    ))
+                }
+                "timeMachineArena.getRankHistory" | "tmArena.getRankHistory" => {
+                    Ok(self.arena.tm_get_rank_history(uid, now_ts))
+                }
+                "timeMachineArena.recRankReward" | "tmArena.recRankReward" => {
+                    let activity_day = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.arena
+                        .tm_rec_rank_reward(player, activity_day, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
                 }
                 "timeMachineArena.challenge" | "tmArena.challenge" => {
                     let player = self.players.get_mut(&uid).unwrap();
@@ -1751,6 +1900,50 @@ impl GameplayEngine {
                             ret
                         })
                 }
+
+                // --- Time Machine Progress, TreasureBox, HeroBook, CrossGuildWar, WorldChampion ---
+                "progress.getInfo" => {
+                    let max_copy = self.copy.max_tm_copy_stage_id(uid);
+                    let max_dota = self.dota_tower.max_normal_layer(uid);
+                    Ok(self
+                        .tm_progress
+                        .get_info(&self.players[&uid], max_copy, max_dota))
+                }
+                "progress.receiveReward" => {
+                    let id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let max_copy = self.copy.max_tm_copy_stage_id(uid);
+                    let max_dota = self.dota_tower.max_normal_layer(uid);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.tm_progress
+                        .receive_reward(player, max_copy, max_dota, id, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "timeMachineTreasureBox.getInfo" => Ok(self.tm_treasure_box.get_info(uid)),
+                "timeMachineTreasureBox.openBox" => {
+                    let box_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let explicit_count = req.args.get(1).and_then(DtoValue::as_u32);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    self.tm_treasure_box
+                        .open_box(player, box_id, explicit_count, now_ts)
+                        .map(|(ret, pushes)| {
+                            client_pushes.extend(pushes);
+                            ret
+                        })
+                }
+                "timeMachineTreasureBox.boxLevelUp" => {
+                    let box_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    self.tm_treasure_box.box_level_up(uid, box_id)
+                }
+                "heroBook.getInfo" => Ok(self.hero_book.get_info(&self.players[&uid])),
+                "heroBook.activate" => {
+                    let htid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    self.hero_book.activate(uid, htid)
+                }
+                "crossGuildWar.getTaskInfo" => Ok(self.super_map_tasks.get_task_info(uid)),
+                "worldChampion.getInfo" => Ok(DtoValue::map([("ret", DtoValue::from("data_empty"))])),
 
                 // --- Sign, SuperCheckin, Online, DailyTask, MainTask, Achievements & EatChicken ---
                 rpc::SIGN_GET_INFO | "sign.getSignInfo" | "sign.getNormalInfo" => {

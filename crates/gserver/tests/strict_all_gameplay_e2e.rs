@@ -6472,3 +6472,499 @@ fn m3_iter2_timers_babel_recover_reward_and_lv1_to_lv90_essential_rpcs_strict_al
     drop(client2);
     server2.shutdown();
 }
+
+fn val_dense(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Array { dense, .. } => Some(dense.as_slice()),
+        _ => None,
+    }
+}
+
+#[test]
+fn m3_iter3_time_machine_and_dota_strict_all() {
+    let tmp = TempDirGuard::new("m3_iter3_tm_strict_all");
+    let cfg = DaemonConfig::strict_all(tmp.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start strict_all server");
+    let (pid, hash, _) = strict_auth_account(server.http_addr, "m3_iter3_acc", "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid.clone())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter3TM".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    for cmd in [
+        "/level 90",
+        "/gold 100000",
+        "/copper 500000",
+        "/item 19178 800",
+        "/item 19186 2",
+    ] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(cmd.into())],
+                    false,
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    // 1. Boot-blocking MainScene_TM RPCs under --strict-all
+    let hb = client.call_rpc("tmHeroBook.getInfo", vec![], false);
+    assert_eq!(hb.err, "ok");
+    assert_eq!(hb.ret.get_field("1").and_then(Value::as_i64), Some(1));
+    let hb_act = client.call_rpc("tmHeroBook.activate", vec![Value::Int(1)], false);
+    assert_eq!(hb_act.err, "ok");
+    assert_eq!(hb_act.ret.as_str(), Some("ok"));
+    assert_eq!(
+        client
+            .call_rpc("heroBook.getInfo", vec![], false)
+            .ret
+            .get_field("1")
+            .and_then(Value::as_i64),
+        Some(2)
+    );
+
+    let gw = client.call_rpc("tmCrossGuildWar.getTaskInfo", vec![], false);
+    assert_eq!(gw.err, "ok");
+    assert_eq!(
+        client.call_rpc("crossGuildWar.getTaskInfo", vec![], false).err,
+        "ok"
+    );
+
+    let wc = client.call_rpc("tmWorldChampion.getInfo", vec![], false);
+    assert_eq!(wc.err, "ok");
+    assert_eq!(wc.ret.get_field("ret").and_then(Value::as_str), Some("data_empty"));
+    assert_eq!(
+        client
+            .call_rpc("worldChampion.getInfo", vec![], false)
+            .ret
+            .get_field("ret")
+            .and_then(Value::as_str),
+        Some("data_empty")
+    );
+
+    let cd_tm = client.call_rpc("tmCopyDaily.getDailyCopyInfo", vec![], false);
+    assert_eq!(cd_tm.err, "ok");
+
+    // 2. dota.* / tmDota.* & timeMachineDotaTop.*
+    let dota_info = client.call_rpc("tmDota.getInfo", vec![], false);
+    assert_eq!(dota_info.err, "ok");
+    assert!(dota_info.ret.get_field("normal_now_attack_num").is_some());
+    assert!(dota_info.ret.get_field("elite_now_attack_num").is_some());
+
+    assert_eq!(
+        client
+            .call_rpc("dota.attackNormalTower", vec![Value::Int(20)], false)
+            .err,
+        "ok"
+    );
+    // DotaProxy.lua sends { layer, battleInfo, isWin } (3 args)
+    assert_eq!(
+        client
+            .call_rpc(
+                "dota.resultNormalTower",
+                vec![Value::Int(20), Value::empty_array(), Value::Bool(true)],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.openBoxReward", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.attackEliteTower", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.passEliteTower", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.sweepEliteTower", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.buyNormalAttackNum", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.buyEliteAttackNum", vec![Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.resetNormalTower", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.sweepNormalTower", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.resetNormalTower", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.sweepNormalTowerQuick", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("dota.resetNormalTower", vec![], false)
+            .err,
+        "ok"
+    );
+    let onekey_dota = client.call_rpc("tmDota.oneKeySweepNormalTower", vec![], false);
+    assert_eq!(onekey_dota.err, "ok");
+    assert_eq!(
+        onekey_dota.ret.get_field("layer").and_then(Value::as_i64),
+        Some(21)
+    );
+
+    let top_info = client.call_rpc("timeMachineDotaTop.getInfo", vec![], false);
+    assert_eq!(top_info.err, "ok");
+    assert_eq!(
+        top_info.ret.get_field("isRecDay").and_then(Value::as_i64),
+        Some(0)
+    );
+
+    let layer_rank = client.call_rpc("timeMachineDotaTop.getLayerRank", vec![], false);
+    assert_eq!(layer_rank.err, "ok");
+    assert_eq!(
+        layer_rank
+            .ret
+            .get_field("self")
+            .and_then(|s| s.get_field("layer"))
+            .and_then(Value::as_i64),
+        Some(21)
+    );
+    let first_rank_row = layer_rank
+        .ret
+        .get_field("rank")
+        .and_then(val_dense)
+        .and_then(|a| a.first())
+        .expect("at least 1 rank row");
+    assert!(
+        first_rank_row
+            .get_field("server_id")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "server_id must be numeric for Lua modulo"
+    );
+    assert_ne!(
+        first_rank_row.get_field("dress_id").and_then(Value::as_i64),
+        Some(0),
+        "dress_id must be omitted (nil) rather than 0"
+    );
+
+    let top_hist = client.call_rpc("timeMachineDotaTop.getRankHistory", vec![], false);
+    assert_eq!(top_hist.err, "ok");
+    assert_eq!(
+        client
+            .call_rpc("timeMachineDotaTop.recTodayReward", vec![], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("timeMachineDotaTop.recTodayReward", vec![], false)
+            .ret
+            .as_str(),
+        Some("received")
+    );
+    assert_eq!(
+        client
+            .call_rpc("timeMachineDotaTop.recRankReward", vec![Value::Int(0)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let top_form = client.call_rpc(
+        "timeMachineDotaTop.getFormation",
+        vec![Value::Int(2900161), Value::String(pid.clone())],
+        false,
+    );
+    assert_eq!(top_form.err, "ok");
+    assert!(top_form.ret.get_field("userInfo").is_some());
+    assert!(top_form.ret.get_field("position").is_some());
+    assert!(top_form.ret.get_field("allHeros").is_some());
+
+    // 3. timeMachineArena.*
+    let tma_info = client.call_rpc("timeMachineArena.getInfo", vec![], false);
+    assert_eq!(tma_info.err, "ok");
+    let top_entry = tma_info
+        .ret
+        .get_field("topInfo")
+        .and_then(val_dense)
+        .and_then(|a| a.first())
+        .expect("topInfo[0]");
+    assert!(top_entry.get_field("server_id").and_then(Value::as_i64).is_some());
+    assert!(top_entry.get_field("dress_id").is_none());
+
+    assert_eq!(
+        client
+            .call_rpc("timeMachineArena.match", vec![], false)
+            .err,
+        "ok"
+    );
+    let refreshed = client.call_rpc("timeMachineArena.refreshMatchPlayer", vec![], false);
+    assert_eq!(refreshed.err, "ok");
+    assert!(refreshed
+        .ret
+        .get_field("playerInfo")
+        .and_then(val_dense)
+        .is_some_and(|a| !a.is_empty()));
+
+    let atk_match = client.call_rpc(
+        "timeMachineArena.attackMatchPlayer",
+        vec![Value::Int(2900161), Value::String("pid_1".into())],
+        false,
+    );
+    assert_eq!(atk_match.err, "ok");
+    assert_eq!(
+        atk_match.ret.get_field("err").and_then(Value::as_str),
+        Some("ok")
+    );
+    assert!(atk_match.ret.get_field("battleRecord").is_some());
+
+    let clg_win = client.call_rpc(
+        "timeMachineArena.challengeWinner",
+        vec![Value::Int(2900161), Value::String("pid_1".into())],
+        false,
+    );
+    assert_eq!(clg_win.err, "ok");
+    assert_eq!(
+        clg_win.ret.get_field("err").and_then(Value::as_str),
+        Some("ok")
+    );
+
+    let def_rank = client.call_rpc("timeMachineArena.getDefendRank", vec![], false);
+    assert_eq!(def_rank.err, "ok");
+    assert!(def_rank.ret.get_field("self").is_some());
+    assert!(def_rank.ret.get_field("rank").is_some());
+
+    let tma_form = client.call_rpc(
+        "timeMachineArena.getFormation",
+        vec![Value::Int(2900161), Value::String("pid_1".into())],
+        false,
+    );
+    assert_eq!(tma_form.err, "ok");
+    assert!(tma_form.ret.get_field("userInfo").is_some());
+    assert!(tma_form.ret.get_field("allHeros").is_some());
+
+    assert_eq!(
+        client
+            .call_rpc("timeMachineArena.getRankHistory", vec![], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc("timeMachineArena.recRankReward", vec![Value::Int(0)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("timeMachineArena.leave", vec![], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    // 4. timeMachineCopy.oneKeySweepCopy
+    let tm_onekey = client.call_rpc("timeMachineCopy.oneKeySweepCopy", vec![], false);
+    assert_eq!(tm_onekey.err, "ok");
+    assert!(tm_onekey.ret.get_field("drop").is_some());
+    assert!(tm_onekey.ret.get_field("reward").is_some());
+    assert!(tm_onekey
+        .ret
+        .get_field("list")
+        .and_then(|l| l.get_field("copyData"))
+        .is_some());
+
+    // 5. tmProgress.getInfo & tmProgress.receiveReward (MHT layer 21 => "3" == 10021 => ID 301 eligible!)
+    let prog = client.call_rpc("tmProgress.getInfo", vec![], false);
+    assert_eq!(prog.err, "ok");
+    assert_eq!(
+        prog.ret
+            .get_field("data")
+            .and_then(|d| d.get_field("3"))
+            .and_then(Value::as_i64),
+        Some(10021)
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmProgress.receiveReward", vec![Value::Int(301)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client
+            .call_rpc("tmProgress.receiveReward", vec![Value::Int(301)], false)
+            .ret
+            .as_str(),
+        Some("received")
+    );
+
+    // 6. timeMachineTreasureBox.{getInfo, openBox, boxLevelUp}
+    let tb_open_1arg = client.call_rpc("timeMachineTreasureBox.openBox", vec![Value::Int(1)], false);
+    assert_eq!(tb_open_1arg.err, "ok");
+    assert!(tb_open_1arg.ret.get_field("copper").is_some());
+    assert!(tb_open_1arg.ret.get_field("item").is_some());
+
+    // Open remaining 750 boxes to cross 4000 box exp and level up box 1
+    let tb_open_batch = client.call_rpc(
+        "timeMachineTreasureBox.openBox",
+        vec![Value::Int(1), Value::Int(750)],
+        false,
+    );
+    assert_eq!(tb_open_batch.err, "ok");
+    assert_eq!(
+        client
+            .call_rpc("timeMachineTreasureBox.boxLevelUp", vec![Value::Int(1)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let tb_info = client.call_rpc("timeMachineTreasureBox.getInfo", vec![], false);
+    assert_eq!(tb_info.err, "ok");
+    let box1_lv = val_dense(&tb_info.ret)
+        .and_then(|a| a.first())
+        .and_then(|b| b.get_field("level"))
+        .and_then(Value::as_i64);
+    assert_eq!(box1_lv, Some(2));
+
+    drop(client);
+    server.shutdown();
+
+    // 7. Cold WAL restart parity for M3 Iter3 engines
+    let server2 = RunningServer::start(cfg).expect("cold restart iter3 server");
+    let (_, hash2, _) = strict_auth_account(server2.http_addr, "m3_iter3_acc", "TamQuoc@2026");
+    let mut client2 = StrictWireClient::connect(server2.tcp_addr);
+    assert_eq!(
+        client2
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid)),
+                    ("qid", Value::String("m3_iter3_acc".into())),
+                    ("hash", Value::String(hash2)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client2
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client2
+            .call_rpc("tmHeroBook.getInfo", vec![], false)
+            .ret
+            .get_field("1")
+            .and_then(Value::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        client2
+            .call_rpc("tmProgress.receiveReward", vec![Value::Int(301)], false)
+            .ret
+            .as_str(),
+        Some("received")
+    );
+    let cold_tb = client2.call_rpc("timeMachineTreasureBox.getInfo", vec![], false);
+    assert_eq!(
+        val_dense(&cold_tb.ret)
+            .and_then(|a| a.first())
+            .and_then(|b| b.get_field("level"))
+            .and_then(Value::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        client2
+            .call_rpc("timeMachineDotaTop.getInfo", vec![], false)
+            .ret
+            .get_field("isRecDay")
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        client2
+            .call_rpc("timeMachineArena.getInfo", vec![], false)
+            .ret
+            .get_field("atkNum")
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    drop(client2);
+    server2.shutdown();
+}

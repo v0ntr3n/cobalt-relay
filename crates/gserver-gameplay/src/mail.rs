@@ -27,8 +27,12 @@ pub enum RewardEntry {
     HeroSoul(u64),
     /// Type `8`: Arena Prestige / Coin (`[8, 0, amount]`).
     ArenaCoin(u64),
-    /// Type `10`: Direct Hero Card (`[10, htid, qty]`).
+    /// Type `10` (`tid == 0`): Trial Tower Coin (`[10, 0, amount]`).
+    TowerCoin(u64),
+    /// Type `10` (`tid > 0`): Direct Hero Card (`[10, htid, qty]`).
     Hero { htid: u32, count: u32 },
+    /// Type `201`: Time Machine Treasure Shop Coin (`[201, 0, amount]`).
+    TmTreasureCoin(u64),
 }
 
 impl RewardEntry {
@@ -49,11 +53,17 @@ impl RewardEntry {
             Self::ArenaCoin(amt) => {
                 DtoValue::array([DtoValue::from(8), DtoValue::from(0), DtoValue::from(amt)])
             }
+            Self::TowerCoin(amt) => {
+                DtoValue::array([DtoValue::from(10), DtoValue::from(0), DtoValue::from(amt)])
+            }
             Self::Hero { htid, count } => DtoValue::array([
                 DtoValue::from(10),
                 DtoValue::from(htid),
                 DtoValue::from(count),
             ]),
+            Self::TmTreasureCoin(amt) => {
+                DtoValue::array([DtoValue::from(201), DtoValue::from(0), DtoValue::from(amt)])
+            }
         }
     }
 
@@ -74,10 +84,12 @@ impl RewardEntry {
             }),
             7 => Some(Self::HeroSoul(amt.max(0) as u64)),
             8 => Some(Self::ArenaCoin(amt.max(0) as u64)),
+            10 if tid == 0 => Some(Self::TowerCoin(amt.max(0) as u64)),
             10 => Some(Self::Hero {
                 htid: tid,
                 count: amt.max(0) as u32,
             }),
+            201 => Some(Self::TmTreasureCoin(amt.max(0) as u64)),
             _ => None,
         }
     }
@@ -107,6 +119,8 @@ pub fn grant_rewards_to_player(
     let mut copper_over_max = false;
     let mut soul_changed = false;
     let mut arena_changed = false;
+    let mut tower_changed = false;
+    let mut tm_treasure_changed = false;
     let mut bag_deltas = Vec::new();
     let mut pushes = Vec::new();
 
@@ -134,6 +148,14 @@ pub fn grant_rewards_to_player(
                 player.arena_coin = player.arena_coin.saturating_add(amt);
                 arena_changed = true;
             }
+            RewardEntry::TowerCoin(amt) => {
+                player.tower_num = player.tower_num.saturating_add(amt);
+                tower_changed = true;
+            }
+            RewardEntry::TmTreasureCoin(amt) => {
+                player.tm_treasure_shop_coin = player.tm_treasure_shop_coin.saturating_add(amt);
+                tm_treasure_changed = true;
+            }
             RewardEntry::Item { tid, qty } => {
                 let deltas = player.bag.add_item(tid, qty, now_ts)?;
                 bag_deltas.extend(deltas);
@@ -159,6 +181,15 @@ pub fn grant_rewards_to_player(
     }
     if arena_changed {
         user_fields.push(("arena_coin", DtoValue::from(player.arena_coin)));
+    }
+    if tower_changed {
+        user_fields.push(("tower_coin", DtoValue::from(player.tower_num)));
+    }
+    if tm_treasure_changed {
+        user_fields.push((
+            "tm_treasure_shop_coin",
+            DtoValue::from(player.tm_treasure_shop_coin),
+        ));
     }
     if !user_fields.is_empty() {
         pushes.insert(0, PlayerState::build_user_update_push(user_fields, now_ts));
