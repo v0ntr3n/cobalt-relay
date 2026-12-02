@@ -648,30 +648,26 @@ fn parse_bag_expand_args(
 fn extract_option_idx(val: Option<&Value>) -> Option<usize> {
     let v = val?;
     if let Some(n) = val_as_i64_loose(v) {
-        if n >= 0 {
-            return Some(n as usize);
+        if let Ok(idx) = usize::try_from(n) {
+            return Some(idx);
         }
     }
     match v {
         Value::Array { dense, assoc } => {
             if let Some((_, v0)) = assoc.iter().find(|(k, _)| k == "0") {
-                return val_as_i64_loose(v0)
-                    .filter(|&n| n >= 0)
-                    .map(|n| n as usize);
+                return val_as_i64_loose(v0).and_then(|n| usize::try_from(n).ok());
             }
             dense
                 .first()
                 .and_then(val_as_i64_loose)
-                .filter(|&n| n >= 0)
-                .map(|n| n as usize)
+                .and_then(|n| usize::try_from(n).ok())
         }
         Value::Object(obj) => obj
             .get("0")
             .or_else(|| obj.get("1"))
             .or_else(|| obj.get("chooseIdx"))
             .and_then(val_as_i64_loose)
-            .filter(|&n| n >= 0)
-            .map(|n| n as usize),
+            .and_then(|n| usize::try_from(n).ok()),
         _ => None,
     }
 }
@@ -1773,11 +1769,11 @@ pub fn try_handle_player_rpc(
             let Some(cur) = store.get_player(uid) else {
                 return Some(Err("player_missing".to_string()));
             };
-            let frag_tid = if let Some(cand_tid) = u32::try_from(raw_id)
+            let Some(frag_tid) = (if let Some(cand_tid) = u32::try_from(raw_id)
                 .ok()
                 .filter(|&tid| (50_001..=60_000).contains(&tid) && cur.inventory.count_by_template(tid) > 0)
             {
-                cand_tid
+                Some(cand_tid)
             } else {
                 u32::try_from(raw_id)
                     .ok()
@@ -1792,7 +1788,9 @@ pub fn try_handle_player_rpc(
                             .get_by_item_id(raw_id as u64)
                             .map(|(_, it)| it.item_template_id)
                     })
-                    .unwrap_or(raw_id as u32)
+                    .or_else(|| u32::try_from(raw_id).ok())
+            }) else {
+                return Some(Err("invalid_fragment_id".to_string()));
             };
             if !(50_001..=60_000).contains(&frag_tid) {
                 return Some(Err("not_hero_fragment".to_string()));
@@ -1873,14 +1871,14 @@ pub fn try_handle_player_rpc(
             let Some(cur) = store.get_player(uid) else {
                 return Some(Err("player_missing".to_string()));
             };
-            let frag_tid = if let Some(cand_tid) = u32::try_from(raw_id)
+            let Some(frag_tid) = (if let Some(cand_tid) = u32::try_from(raw_id)
                 .ok()
                 .filter(|&tid| {
                     PlayerProfile::resolve_item_frag_recipe(tid, Some(data_store)).is_ok()
                         && cur.inventory.count_by_template(tid) > 0
                 })
             {
-                cand_tid
+                Some(cand_tid)
             } else {
                 u32::try_from(raw_id)
                     .ok()
@@ -1898,7 +1896,9 @@ pub fn try_handle_player_rpc(
                             .get_by_item_id(raw_id as u64)
                             .map(|(_, it)| it.item_template_id)
                     })
-                    .unwrap_or(raw_id as u32)
+                    .or_else(|| u32::try_from(raw_id).ok())
+            }) else {
+                return Some(Err("invalid_fragment_id".to_string()));
             };
 
             let mut out_opt = None;
@@ -1971,14 +1971,14 @@ pub fn try_handle_player_rpc(
         }
 
         "exchange.oneKeycomposeTreasure" | "exchange.oneKeyComposeTreasure" => {
-            let tid = arg_i64(req, 0).unwrap_or(0);
-            if tid <= 0 {
-                return Some(Err("invalid_treasure_id".to_string()));
-            }
+            let tid = match parse_optional_positive_u32(arg_val(req, 0), "invalid_treasure_id") {
+                Ok(Some(t)) => t,
+                _ => return Some(Err("invalid_treasure_id".to_string())),
+            };
             let mut out_opt = None;
             let res = store.mutate_player(uid, now_ts, |p| {
                 let out =
-                    p.one_key_compose_treasure(tid as u32, Some(data_store), now_ts)?;
+                    p.one_key_compose_treasure(tid, Some(data_store), now_ts)?;
                 out_opt = Some(out);
                 Ok(())
             });
@@ -2837,7 +2837,10 @@ pub fn try_handle_player_rpc(
                     for (idx, v) in dense.iter().enumerate() {
                         if let Some(hid) = val_as_i64_loose(v) {
                             if hid > 0 {
-                                grid_map.insert((idx + 1) as u8, hid as u64);
+                                let Ok(cell) = u8::try_from(idx + 1) else {
+                                    return Some(Err("invalid_grid_formation".to_string()));
+                                };
+                                grid_map.insert(cell, hid as u64);
                             }
                         }
                     }
@@ -3110,7 +3113,10 @@ pub fn try_handle_player_rpc(
                 for (idx, v) in dense.iter().enumerate() {
                     if let Some(id) = val_as_i64_loose(v) {
                         if id > 0 {
-                            let es = match EquipSlotType::from_u8((idx + 1) as u8) {
+                            let Ok(slot_u8) = u8::try_from(idx + 1) else {
+                                return Some(Err("invalid_equip_args".to_string()));
+                            };
+                            let es = match EquipSlotType::from_u8(slot_u8) {
                                 Ok(e) => e,
                                 Err(err) => return Some(Err(map_player_err(err))),
                             };
@@ -3282,7 +3288,10 @@ pub fn try_handle_player_rpc(
             if let Some(Value::Array { dense, assoc }) = req.args.get(1) {
                 for (idx, v) in dense.iter().enumerate() {
                     if let Some(id) = val_as_i64_loose(v).filter(|&x| x > 0) {
-                        pairs.push(((idx + 1) as u8, id as u64));
+                        let Ok(pos) = u8::try_from(idx + 1) else {
+                            return Some(Err("invalid_spirit_args".to_string()));
+                        };
+                        pairs.push((pos, id as u64));
                     }
                 }
                 for (k, v) in assoc {
@@ -3363,7 +3372,11 @@ pub fn try_handle_player_rpc(
             let to_sq = arg_i64(req, 1).unwrap_or(0);
             let from_pos = arg_i64(req, 2).unwrap_or(1);
             let to_pos = arg_i64(req, 3).unwrap_or(from_pos);
-            if !(1..=6).contains(&from_sq) || !(1..=6).contains(&to_sq) {
+            if !(1..=6).contains(&from_sq)
+                || !(1..=6).contains(&to_sq)
+                || !(1..=8).contains(&from_pos)
+                || !(1..=8).contains(&to_pos)
+            {
                 return Some(Err("invalid_spirit_args".to_string()));
             }
             let res = store.mutate_player(uid, now_ts, |p| {
@@ -3788,6 +3801,9 @@ pub fn try_handle_player_rpc(
 
         "forge.armWashCancel" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -3818,6 +3834,9 @@ pub fn try_handle_player_rpc(
         "forge.armWashTransfer" => {
             let raw_src = arg_i64(req, 0).unwrap_or(0);
             let raw_dst = arg_i64(req, 1).unwrap_or(0);
+            if raw_src <= 0 || raw_dst <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some((src_id, dst_id)) = store.get_player(uid).and_then(|p| {
                 Some((
                     resolve_any_item_id(p, raw_src as u64)?,
@@ -3897,6 +3916,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradeRune" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -3929,6 +3951,9 @@ pub fn try_handle_player_rpc(
 
         "forge.reinforcePet" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -3973,6 +3998,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradePet" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4007,6 +4035,9 @@ pub fn try_handle_player_rpc(
 
         "forge.breakPet" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4039,6 +4070,9 @@ pub fn try_handle_player_rpc(
 
         "forge.reinforceGodAnimal" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4083,6 +4117,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradeGodAnimal" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4127,6 +4164,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradeStarGodAnimal" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4159,6 +4199,9 @@ pub fn try_handle_player_rpc(
 
         "forge.armRefineryLock" | "forge.armRefineryUnLock" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let lock = m == "forge.armRefineryLock";
             let mut bag_upserted = Vec::new();
             let res = store.mutate_player(uid, now_ts, |p| {
@@ -4192,6 +4235,9 @@ pub fn try_handle_player_rpc(
 
         "forge.reinforceTreasure" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4241,6 +4287,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradeTreasure" | "forge.oneKeyUpgradeTreasure" | "forge.evolveTreasure" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4280,6 +4329,9 @@ pub fn try_handle_player_rpc(
 
         "forge.upgradeAwake" | "forge.oneKeyUpgradeAwake" | "awake.upgrade" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4329,6 +4381,9 @@ pub fn try_handle_player_rpc(
         | "godarm.wash"
         | "godarm.replaceWash" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4390,6 +4445,9 @@ pub fn try_handle_player_rpc(
         | "spirit.reinforce"
         | "spirit.upgrade" => {
             let raw_target = arg_i64(req, 0).unwrap_or(0);
+            if raw_target <= 0 {
+                return Some(Err("item_not_found".to_string()));
+            }
             let Some(item_id) = store
                 .get_player(uid)
                 .and_then(|p| resolve_any_item_id(p, raw_target as u64))
@@ -4865,5 +4923,185 @@ mod tests {
         assert_eq!(parsed_scalar.len(), 1);
         assert_eq!(parsed_scalar[0].gid, 30005);
         assert_eq!(parsed_scalar[0].num, Some(2));
+    }
+
+    #[test]
+    fn rem6_compose_rejects_unmatched_u64_truncation_and_preserves_item_id_lookup() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "gserver_player_rpcs_rem6_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+        let now_ts = 1_700_000_000u64;
+        let mut store =
+            PlayerStore::open(&tmp_dir, gserver_player::StarterPackConfig::default())
+                .expect("open PlayerStore");
+        store
+            .register_account("pid_rem6", "qid_rem6", "rem6_user", "tok", now_ts)
+            .expect("register account");
+        let prof = store
+            .create_character("pid_rem6", "game2900161", 1, "Rem6Unit", now_ts)
+            .expect("create character");
+        let uid = prof.uid;
+
+        let mut gameplay = GameplayEngine::new(1);
+        let data_store = GameDataStore::new_embedded();
+        resync_gameplay_with_store(&store, &mut gameplay, &data_store, uid);
+
+        let large_hero_item_id: u64 = (1u64 << 33) + 50_105;
+        let large_arm_item_id: u64 = (1u64 << 33) + 3_113_001;
+        store
+            .mutate_player(uid, now_ts, |p| {
+                p.grant_currency(CurrencyType::Copper, 1_000_000, now_ts);
+                p.inventory
+                    .insert_instance(BagItem::new(0, large_hero_item_id, 50_105, 100, now_ts)?)?;
+                p.inventory
+                    .insert_instance(BagItem::new(0, large_arm_item_id, 3_113_001, 40, now_ts)?)?;
+                p.add_item_with_delta(3_220_011, 5, now_ts)?;
+                p.add_item_with_delta(3_220_012, 5, now_ts)?;
+                p.add_item_with_delta(3_220_013, 5, now_ts)?;
+                Ok(())
+            })
+            .expect("seed player items");
+
+        // Unmatched `>= 2^32` IDs must reject cleanly instead of truncating `as u32`!
+        let bad_hero_id = ((1i64 << 32) + 50_105) as f64;
+        let bad_arm_id = ((1i64 << 32) + 3_113_001) as f64;
+        let bad_treas_id = ((1i64 << 32) + 182_001) as f64;
+
+        let res_hero = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id(
+                "exchange.composeHero",
+                10,
+                vec![Value::Double(bad_hero_id), Value::Int(1)],
+                "tok",
+            ),
+            now_ts,
+        )
+        .expect("handled");
+        assert_eq!(res_hero.err(), Some("invalid_fragment_id".to_string()));
+
+        for sibling in [
+            "exchange.composeArm",
+            "exchange.composeTreasureByFragment",
+            "forge.composeSoulSkill",
+        ] {
+            let res_arm = try_handle_player_rpc(
+                &mut store,
+                &mut gameplay,
+                &data_store,
+                uid,
+                &RpcRequest::with_seq_id(
+                    sibling,
+                    11,
+                    vec![Value::Double(bad_arm_id), Value::Int(1)],
+                    "tok",
+                ),
+                now_ts,
+            )
+            .expect("handled");
+            assert_eq!(
+                res_arm.err(),
+                Some("invalid_fragment_id".to_string()),
+                "{sibling} must reject unmatched >= 2^32"
+            );
+        }
+
+        for treas_m in ["exchange.oneKeycomposeTreasure", "exchange.oneKeyComposeTreasure"] {
+            let res_tr = try_handle_player_rpc(
+                &mut store,
+                &mut gameplay,
+                &data_store,
+                uid,
+                &RpcRequest::with_seq_id(treas_m, 12, vec![Value::Double(bad_treas_id)], "tok"),
+                now_ts,
+            )
+            .expect("handled");
+            assert_eq!(
+                res_tr.err(),
+                Some("invalid_treasure_id".to_string()),
+                "{treas_m} must reject unmatched >= 2^32"
+            );
+            let res_tr_omitted = try_handle_player_rpc(
+                &mut store,
+                &mut gameplay,
+                &data_store,
+                uid,
+                &RpcRequest::with_seq_id(treas_m, 13, vec![], "tok"),
+                now_ts,
+            )
+            .expect("handled");
+            assert_eq!(
+                res_tr_omitted.err(),
+                Some("invalid_treasure_id".to_string()),
+                "{treas_m} must reject omitted tid"
+            );
+        }
+
+        // Valid `u64` `item_id` lookup (`>= 2^32`) when present in `cur.inventory` MUST still work!
+        let res_hero_ok = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id(
+                "exchange.composeHero",
+                14,
+                vec![Value::Double(large_hero_item_id as f64), Value::Int(1)],
+                "tok",
+            ),
+            now_ts,
+        )
+        .expect("handled");
+        assert!(
+            res_hero_ok.is_ok(),
+            "composeHero by valid u64 item_id failed: {:?}",
+            res_hero_ok.as_ref().err()
+        );
+
+        let res_arm_ok = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id(
+                "exchange.composeArm",
+                15,
+                vec![Value::Double(large_arm_item_id as f64), Value::Int(1)],
+                "tok",
+            ),
+            now_ts,
+        )
+        .expect("handled");
+        assert!(
+            res_arm_ok.is_ok(),
+            "composeArm by valid u64 item_id failed: {:?}",
+            res_arm_ok.as_ref().err()
+        );
+
+        // `spirit.transferSpirit` must reject out-of-range pos values (`257` -> `1` truncation)!
+        let res_spirit = try_handle_player_rpc(
+            &mut store,
+            &mut gameplay,
+            &data_store,
+            uid,
+            &RpcRequest::with_seq_id(
+                "spirit.transferSpirit",
+                16,
+                vec![Value::Int(1), Value::Int(2), Value::Int(257), Value::Int(258)],
+                "tok",
+            ),
+            now_ts,
+        )
+        .expect("handled");
+        assert_eq!(res_spirit.err(), Some("invalid_spirit_args".to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

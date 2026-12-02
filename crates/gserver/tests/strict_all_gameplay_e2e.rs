@@ -11450,3 +11450,189 @@ fn m4_t5_tier5_iter4_rem5_copy_daily_bag_full_atomicity_strict_all() {
     drop(client);
     server.shutdown();
 }
+
+#[test]
+fn m4_t5_tier5_iter5_rem6_and_truncation_hardening_strict_all() {
+    let dir = TempDirGuard::new("m4_t5_iter5_rem6");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    let dev = "m4t5_iter5_rem6_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter5Rem6Tester".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    for gm in [
+        "/level 100",
+        "/copper 50000000",
+        "/item 50105 100",
+        "/item 3113001 40",
+        "/item 3220011 5",
+        "/item 3220012 5",
+        "/item 3220013 5",
+    ] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(gm.into())],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    let heroes_before = match client.call_rpc("hero.getAllHeroes", vec![], false).ret {
+        Value::Object(m) => m.dynamic_members.len(),
+        other => panic!("expected hero map, got {other:?}"),
+    };
+    let bag_before = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let frag_50105_before = sum_bag_template_count(&bag_before, "heroFrag", 50_105);
+    let frag_3113001_before = sum_bag_template_count(&bag_before, "armFrag", 3_113_001);
+    assert!(frag_50105_before >= 100);
+    assert!(frag_3113001_before >= 40);
+
+    // [REM-6] `>= 2^32` unmatched IDs must reject cleanly instead of truncating `as u32`
+    let trunc_hero = Value::Double(((1i64 << 32) + 50_105) as f64);
+    let trunc_arm = Value::Double(((1i64 << 32) + 3_113_001) as f64);
+    let trunc_treas = Value::Double(((1i64 << 32) + 182_001) as f64);
+
+    assert_eq!(
+        client
+            .call_rpc("exchange.composeHero", vec![trunc_hero, Value::Int(1)], false)
+            .err,
+        "invalid_fragment_id"
+    );
+    assert_eq!(
+        client
+            .call_rpc("exchange.composeArm", vec![trunc_arm.clone(), Value::Int(1)], false)
+            .err,
+        "invalid_fragment_id"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "exchange.composeTreasureByFragment",
+                vec![trunc_arm, Value::Int(1)],
+                false
+            )
+            .err,
+        "invalid_fragment_id"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "exchange.oneKeycomposeTreasure",
+                vec![trunc_treas.clone()],
+                false
+            )
+            .err,
+        "invalid_treasure_id"
+    );
+    assert_eq!(
+        client
+            .call_rpc("exchange.oneKeyComposeTreasure", vec![trunc_treas], false)
+            .err,
+        "invalid_treasure_id"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "spirit.transferSpirit",
+                vec![Value::Int(1), Value::Int(2), Value::Int(257), Value::Int(258)],
+                false
+            )
+            .err,
+        "invalid_spirit_args"
+    );
+
+    // Verify no heroes were crafted and no fragments were consumed by rejected calls
+    let heroes_after_rej = match client.call_rpc("hero.getAllHeroes", vec![], false).ret {
+        Value::Object(m) => m.dynamic_members.len(),
+        other => panic!("expected hero map, got {other:?}"),
+    };
+    assert_eq!(heroes_after_rej, heroes_before);
+    let bag_after_rej = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    assert_eq!(
+        sum_bag_template_count(&bag_after_rej, "heroFrag", 50_105),
+        frag_50105_before
+    );
+    assert_eq!(
+        sum_bag_template_count(&bag_after_rej, "armFrag", 3_113_001),
+        frag_3113001_before
+    );
+
+    // Verify valid IDs AND valid `item_id` lookup from `bag.bagInfo` still succeed
+    let hero_item_id = match bag_after_rej.get_field("heroFrag") {
+        Some(Value::Object(m)) => m
+            .iter()
+            .find_map(|(_, v)| {
+                (v.get_field("item_template_id").and_then(Value::as_i64) == Some(50_105))
+                    .then(|| v.get_field("item_id").and_then(Value::as_i64))
+                    .flatten()
+            })
+            .expect("50105 item_id"),
+        other => panic!("expected heroFrag map, got {other:?}"),
+    };
+    assert_eq!(
+        client
+            .call_rpc(
+                "exchange.composeHero",
+                vec![Value::Double(hero_item_id as f64), Value::Int(1)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "exchange.composeArm",
+                vec![Value::Int(3_113_001), Value::Int(1)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "exchange.oneKeycomposeTreasure",
+                vec![Value::Int(182_001)],
+                false
+            )
+            .err,
+        "ok"
+    );
+
+    drop(client);
+    server.shutdown();
+}

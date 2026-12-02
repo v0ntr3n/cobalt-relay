@@ -412,8 +412,16 @@ impl GameplayEngine {
                 rpc::CITY_ENTER => {
                     let town_id = parse_optional_positive_dto_u32(req.args.first(), "invalid_town_id")?
                         .unwrap_or(1);
-                    let x = req.args.get(1).and_then(DtoValue::as_i64).map(|v| v as i32);
-                    let y = req.args.get(2).and_then(DtoValue::as_i64).map(|v| v as i32);
+                    let x = req
+                        .args
+                        .get(1)
+                        .and_then(DtoValue::as_i64)
+                        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+                    let y = req
+                        .args
+                        .get(2)
+                        .and_then(DtoValue::as_i64)
+                        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
                     self.town
                         .enter_town(&self.players[&uid], town_id, x, y, now_ts)
                         .map(|(ret, bcasts)| {
@@ -427,8 +435,16 @@ impl GameplayEngine {
                     Ok(self.town.enter_shadow_info(&self.players[&uid], town_id))
                 }
                 rpc::ROYALCITY_ENTER | "royalcity.enter" => {
-                    let x = req.args.first().and_then(DtoValue::as_i64).map(|v| v as i32);
-                    let y = req.args.get(1).and_then(DtoValue::as_i64).map(|v| v as i32);
+                    let x = req
+                        .args
+                        .first()
+                        .and_then(DtoValue::as_i64)
+                        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+                    let y = req
+                        .args
+                        .get(1)
+                        .and_then(DtoValue::as_i64)
+                        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
                     self.town
                         .enter_town(&self.players[&uid], 999, x, y, now_ts)
                         .map(|(ret, bcasts)| {
@@ -452,8 +468,16 @@ impl GameplayEngine {
                 }
                 rpc::CITY_GET_ENTER_LIST => Ok(self.town.get_enter_list(uid)),
                 rpc::TOWN_MOVE | rpc::ROYALCITY_MOVE | "royalcity.move" => {
-                    let x = req.args.first().and_then(DtoValue::as_i64).unwrap_or(100) as i32;
-                    let y = req.args.get(1).and_then(DtoValue::as_i64).unwrap_or(100) as i32;
+                    let x = req
+                        .args
+                        .first()
+                        .and_then(DtoValue::as_i64)
+                        .map_or(100, |v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+                    let y = req
+                        .args
+                        .get(1)
+                        .and_then(DtoValue::as_i64)
+                        .map_or(100, |v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
                     self.town.move_player(uid, x, y, now_ts).map(|(ret, bcasts)| {
                         peer_pushes.extend(bcasts);
                         ret

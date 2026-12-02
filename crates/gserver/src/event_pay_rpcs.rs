@@ -1551,6 +1551,11 @@ fn parse_u64_field(v: Option<&Value>) -> Option<u64> {
         .map(|n| n as u64)
 }
 
+fn parse_u32_field(v: Option<&Value>) -> Option<u32> {
+    v.and_then(val_as_i64_loose)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
 fn parse_triplets_from_value(v: Option<&Value>) -> Vec<Triplet> {
     let Some(Value::Array { dense, .. }) = v else {
         return Vec::new();
@@ -1563,7 +1568,9 @@ fn parse_triplets_from_value(v: Option<&Value>) -> Vec<Triplet> {
                 let tid = val_as_i64_loose(&tr[1]).unwrap_or(0);
                 let qty = val_as_i64_loose(&tr[2]).unwrap_or(0);
                 if pt > 0 && qty > 0 && tid >= 0 {
-                    out.push((pt as u32, tid as u32, qty as u64));
+                    if let (Ok(pt_u32), Ok(tid_u32)) = (u32::try_from(pt), u32::try_from(tid)) {
+                        out.push((pt_u32, tid_u32, qty as u64));
+                    }
                 }
             }
         }
@@ -1575,7 +1582,7 @@ fn parse_instant_buy_params(req: &RpcRequest) -> InstantBuyParams {
     let map_opt = req.args.first().or_else(|| req.arg_zero()).or(req.raw_args.as_ref());
     let get_f = |k: &str| map_opt.and_then(|m| m.get_field(k));
 
-    let mut pay_id = parse_u64_field(get_f("pay_id")).unwrap_or(0) as u32;
+    let mut pay_id = parse_u32_field(get_f("pay_id")).unwrap_or(0);
     let pay_price = parse_u64_field(get_f("pay_price"))
         .or_else(|| parse_u64_field(get_f("consume_money")))
         .unwrap_or(0);
@@ -1588,54 +1595,34 @@ fn parse_instant_buy_params(req: &RpcRequest) -> InstantBuyParams {
         })
         .unwrap_or_else(|| "00".to_string());
 
-    let mut buy_type = parse_u64_field(get_f("buy_type")).unwrap_or(0) as u32;
-    let mut item_id = parse_u64_field(get_f("item_id")).unwrap_or(0) as u32;
+    let mut buy_type = parse_u32_field(get_f("buy_type")).unwrap_or(0);
+    let mut item_id = parse_u32_field(get_f("item_id")).unwrap_or(0);
 
     if let Some(extra) = get_f("extra_data") {
         match extra {
             Value::Array { dense, .. } => {
                 if pay_type == "05" {
                     if item_id == 0 {
-                        item_id = dense
-                            .first()
-                            .and_then(val_as_i64_loose)
-                            .unwrap_or(0)
-                            .max(0) as u32;
+                        item_id = parse_u32_field(dense.first()).unwrap_or(0);
                     }
                     if pay_id == 0 {
-                        pay_id = dense
-                            .get(1)
-                            .and_then(val_as_i64_loose)
-                            .unwrap_or(0)
-                            .max(0) as u32;
+                        pay_id = parse_u32_field(dense.get(1)).unwrap_or(0);
                     }
                 } else {
                     if buy_type == 0 {
-                        buy_type = dense
-                            .first()
-                            .and_then(val_as_i64_loose)
-                            .unwrap_or(0)
-                            .max(0) as u32;
+                        buy_type = parse_u32_field(dense.first()).unwrap_or(0);
                     }
                     if item_id == 0 {
-                        item_id = dense
-                            .get(1)
-                            .and_then(val_as_i64_loose)
-                            .unwrap_or(0)
-                            .max(0) as u32;
+                        item_id = parse_u32_field(dense.get(1)).unwrap_or(0);
                     }
                     if pay_id == 0 {
-                        pay_id = dense
-                            .get(2)
-                            .and_then(val_as_i64_loose)
-                            .unwrap_or(0)
-                            .max(0) as u32;
+                        pay_id = parse_u32_field(dense.get(2)).unwrap_or(0);
                     }
                 }
             }
             _ => {
                 if item_id == 0 {
-                    item_id = val_as_i64_loose(extra).unwrap_or(0).max(0) as u32;
+                    item_id = parse_u32_field(Some(extra)).unwrap_or(0);
                 }
             }
         }
@@ -1644,7 +1631,7 @@ fn parse_instant_buy_params(req: &RpcRequest) -> InstantBuyParams {
     let pay_row = get_f("pay_row");
     let row_f = |k: &str| pay_row.and_then(|r| r.get_field(k));
     if pay_id == 0 {
-        pay_id = parse_u64_field(row_f("id")).unwrap_or(0) as u32;
+        pay_id = parse_u32_field(row_f("id")).unwrap_or(0);
     }
 
     let row_vip_exp = parse_u64_field(row_f("vip_exp"))

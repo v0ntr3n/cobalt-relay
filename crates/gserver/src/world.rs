@@ -2317,6 +2317,7 @@ impl ServerWorld {
                 } else {
                     req.args.first().and_then(Value::as_i64)
                 }
+                .filter(|&n| n >= 0)
                 .unwrap_or(0) as u64;
                 let resolved_uid = if target_uid == 0 {
                     req.args
@@ -2606,7 +2607,11 @@ impl ServerWorld {
                     }
                 }
 
-                let target_sid = req.args.first().and_then(Value::as_i64).map(|n| n as u32);
+                let target_sid = req
+                    .args
+                    .first()
+                    .and_then(Value::as_i64)
+                    .and_then(|n| u32::try_from(n).ok());
                 let local_profiles = Self::collect_all_persisted_profiles(&guard.store);
                 let matched_local = resolved_uid
                     .and_then(|id| guard.store.get_player(id).cloned())
@@ -2654,6 +2659,7 @@ impl ServerWorld {
                     .get(1)
                     .or_else(|| req.args.first())
                     .and_then(Value::as_i64)
+                    .filter(|&n| n >= 0)
                     .unwrap_or(0) as u64;
                 let local_profiles = Self::collect_all_persisted_profiles(&guard.store);
                 let cg_opt = guard.gameplay.cross_guild.all_guilds().get(&target_gid);
