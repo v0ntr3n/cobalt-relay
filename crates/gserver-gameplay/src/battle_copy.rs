@@ -1545,10 +1545,18 @@ impl CopyCampaignEngine {
             ));
         }
 
-        player.execution = player.execution.saturating_sub(exec_cost);
-        player.execution_time = now_ts;
-        let exp_gain = u64::from(player.level.max(1)) * 60;
-        Self::add_player_exp_with_level_up(player, exp_gain);
+        let mut staged_player = player.clone();
+        let prev_progress = self.progress.get(&(staged_player.uid, is_tm, copy_type)).cloned();
+        let prev_elite = if !is_tm && copy_type == 1 {
+            self.progress.get(&(staged_player.uid, false, 2)).cloned()
+        } else {
+            None
+        };
+
+        staged_player.execution = staged_player.execution.saturating_sub(exec_cost);
+        staged_player.execution_time = now_ts;
+        let exp_gain = u64::from(staged_player.level.max(1)) * 60;
+        Self::add_player_exp_with_level_up(&mut staged_player, exp_gain);
 
         let new_stars = pending.sim.stars.max(1);
         let stage_list = if is_tm {
@@ -1560,7 +1568,7 @@ impl CopyCampaignEngine {
 
         let mut unlocked_chapters = Vec::new();
         let chap_score = {
-            let chapters = self.ensure_player_chapters(player.uid, is_tm, copy_type);
+            let chapters = self.ensure_player_chapters(staged_player.uid, is_tm, copy_type);
             let chap = chapters.entry(chapter_id).or_default();
             let rec = chap.stages.entry(copy_id).or_default();
             rec.stars = rec.stars.max(new_stars);
@@ -1579,9 +1587,14 @@ impl CopyCampaignEngine {
         };
 
         // If clearing Normal chapter `1001`..`1170` final stage and level >= 26, ensure matching Elite chapter can open
-        if !is_tm && copy_type == 1 && is_final_stage && player.level >= 26 && (1001..=1170).contains(&chapter_id) {
+        if !is_tm
+            && copy_type == 1
+            && is_final_stage
+            && staged_player.level >= 26
+            && (1001..=1170).contains(&chapter_id)
+        {
             let elite_chap = chapter_id + 1000;
-            let elite_chaps = self.ensure_player_chapters(player.uid, false, 2);
+            let elite_chaps = self.ensure_player_chapters(staged_player.uid, false, 2);
             if elite_chap == 2001
                 || elite_chaps
                     .get(&(elite_chap - 1))
@@ -1596,7 +1609,28 @@ impl CopyCampaignEngine {
             }
         }
 
-        let mut pushes = grant_rewards_to_player(player, &pending.drops, now_ts)?;
+        let mut pushes = match grant_rewards_to_player(&mut staged_player, &pending.drops, now_ts) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(prev) = prev_progress {
+                    self.progress
+                        .insert((staged_player.uid, is_tm, copy_type), prev);
+                } else {
+                    self.progress.remove(&(staged_player.uid, is_tm, copy_type));
+                }
+                if !is_tm && copy_type == 1 {
+                    if let Some(prev_el) = prev_elite {
+                        self.progress.insert((staged_player.uid, false, 2), prev_el);
+                    } else {
+                        self.progress.remove(&(staged_player.uid, false, 2));
+                    }
+                }
+                self.pending_battles
+                    .insert((staged_player.uid, is_tm), pending);
+                return Err(e);
+            }
+        };
+        *player = staged_player;
         pushes.insert(
             0,
             PlayerState::build_user_update_push(
@@ -1638,19 +1672,27 @@ impl CopyCampaignEngine {
         Ok((ret, pushes))
     }
 
-    pub fn battle_fail(&mut self, uid: u64, chapter_id: u32, copy_id: u32) -> DtoValue {
+    pub fn battle_fail(
+        &mut self,
+        uid: u64,
+        chapter_id: u32,
+        copy_id: u32,
+    ) -> Result<DtoValue, &'static str> {
         self.battle_fail_ext(uid, chapter_id, copy_id, false)
     }
 
     pub fn battle_fail_ext(
         &mut self,
         uid: u64,
-        _chapter_id: u32,
-        _copy_id: u32,
+        chapter_id: u32,
+        copy_id: u32,
         is_tm: bool,
-    ) -> DtoValue {
+    ) -> Result<DtoValue, &'static str> {
+        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
+            return Err("invalid_copy_stage");
+        }
         self.pending_battles.remove(&(uid, is_tm));
-        DtoValue::map([("ret", DtoValue::from("ok"))])
+        Ok(DtoValue::map([("ret", DtoValue::from("ok"))]))
     }
 
     fn add_player_exp_with_level_up(player: &mut PlayerState, exp_gain: u64) {
@@ -1805,6 +1847,9 @@ impl CopyCampaignEngine {
         now_ts: u64,
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
+            return Err("invalid_copy_stage");
+        }
         let copy_type = Self::copy_type_for_chapter(chapter_id);
         let cur_resets = self
             .progress
@@ -1875,6 +1920,14 @@ impl CopyCampaignEngine {
         now_ts: u64,
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        let valid_chapter = if is_tm {
+            !tm_chapter_stage_ids(chapter_id).is_empty()
+        } else {
+            !chapter_stage_ids(chapter_id).is_empty()
+        };
+        if !valid_chapter {
+            return Err("invalid_copy_stage");
+        }
         let thresholds = chapter_star_thresholds(chapter_id);
         let Some(&req_stars) = thresholds.get(box_idx_zero_based as usize) else {
             return Err("invalid_box_idx");
@@ -1892,7 +1945,6 @@ impl CopyCampaignEngine {
             if (chap.prize_mask & bit) != 0 {
                 return Err("prize_already_claimed");
             }
-            chap.prize_mask |= bit;
             cur_stars
         };
 
@@ -1901,10 +1953,12 @@ impl CopyCampaignEngine {
             RewardEntry::Item { tid: 16012, qty: 1 },
         ];
         let pushes = grant_rewards_to_player(player, &reward, now_ts)?;
-        let prize_mask = self
-            .ensure_player_chapters(player.uid, is_tm, copy_type)
-            .get(&chapter_id)
-            .map_or(bit, |c| c.prize_mask);
+        let prize_mask = {
+            let chapters = self.ensure_player_chapters(player.uid, is_tm, copy_type);
+            let chap = chapters.entry(chapter_id).or_default();
+            chap.prize_mask |= bit;
+            chap.prize_mask
+        };
         let reward_dto = DtoValue::Array(reward.iter().copied().map(RewardEntry::to_triplet_dto).collect());
         Ok((
             DtoValue::map([
@@ -1947,6 +2001,9 @@ impl CopyCampaignEngine {
         now_ts: u64,
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
+            return Err("invalid_copy_stage");
+        }
         let copy_type = Self::copy_type_for_chapter(chapter_id);
         {
             let chapters = self.ensure_player_chapters(player.uid, is_tm, copy_type);
@@ -1954,7 +2011,7 @@ impl CopyCampaignEngine {
                 .entry(chapter_id)
                 .or_default()
                 .stages
-                .get_mut(&copy_id)
+                .get(&copy_id)
                 .ok_or("stage_not_cleared")?;
             if rec.stars == 0 {
                 return Err("stage_not_cleared");
@@ -1962,13 +2019,21 @@ impl CopyCampaignEngine {
             if rec.box_claimed {
                 return Err("box_already_claimed");
             }
-            rec.box_claimed = true;
         }
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(50), RewardEntry::Copper(10_000)],
             now_ts,
         )?;
+        if let Some(rec) = self
+            .ensure_player_chapters(player.uid, is_tm, copy_type)
+            .entry(chapter_id)
+            .or_default()
+            .stages
+            .get_mut(&copy_id)
+        {
+            rec.box_claimed = true;
+        }
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -2042,6 +2107,8 @@ impl CopyCampaignEngine {
                 .unwrap_or(1001)
         };
 
+        let mut staged_player = player.clone();
+        let prev_progress = self.progress.get(&(staged_player.uid, true, 1)).cloned();
         let mut swept_count: u32 = 0;
         let mut cur_chap = start_chap;
         let mut all_drops = Vec::new();
@@ -2052,7 +2119,7 @@ impl CopyCampaignEngine {
             let stage_ids = tm_chapter_stage_ids(cur_chap);
             let mut next_stage: Option<u32> = None;
             {
-                let chapters = self.ensure_player_chapters(player.uid, true, 1);
+                let chapters = self.ensure_player_chapters(staged_player.uid, true, 1);
                 let chap = chapters.entry(cur_chap).or_default();
                 for &sid in &stage_ids {
                     if chap.stages.get(&sid).is_none_or(|r| r.stars == 0) {
@@ -2064,7 +2131,7 @@ impl CopyCampaignEngine {
             let Some(stage_id) = next_stage else {
                 if cur_chap < 1150 {
                     cur_chap += 1;
-                    self.ensure_player_chapters(player.uid, true, 1)
+                    self.ensure_player_chapters(staged_player.uid, true, 1)
                         .entry(cur_chap)
                         .or_default();
                     continue;
@@ -2075,7 +2142,7 @@ impl CopyCampaignEngine {
             let stage_idx = stage_id % 100;
             let is_final = stage_ids.last().copied() == Some(stage_id);
             {
-                let chapters = self.ensure_player_chapters(player.uid, true, 1);
+                let chapters = self.ensure_player_chapters(staged_player.uid, true, 1);
                 let chap = chapters.entry(cur_chap).or_default();
                 let rec = chap.stages.entry(stage_id).or_default();
                 rec.stars = 3;
@@ -2086,11 +2153,11 @@ impl CopyCampaignEngine {
             }
 
             swept_count += 1;
-            player.execution = player.execution.saturating_sub(exec_cost);
-            player.execution_time = now_ts;
-            let stage_exp = u64::from(player.level.max(1)) * 60;
+            staged_player.execution = staged_player.execution.saturating_sub(exec_cost);
+            staged_player.execution_time = now_ts;
+            let stage_exp = u64::from(staged_player.level.max(1)) * 60;
             total_exp += stage_exp;
-            Self::add_player_exp_with_level_up(player, stage_exp);
+            Self::add_player_exp_with_level_up(&mut staged_player, stage_exp);
 
             all_drops.push(RewardEntry::Copper(1_500 + i64::from(stage_idx) * 250));
             all_drops.push(RewardEntry::HeroSoul(50 + u64::from(stage_idx) * 10));
@@ -2104,7 +2171,7 @@ impl CopyCampaignEngine {
             let frontier_chap = cur_chap.min(1150);
             let sid = *tm_chapter_stage_ids(frontier_chap).last().unwrap_or(&100_110);
             {
-                let chapters = self.ensure_player_chapters(player.uid, true, 1);
+                let chapters = self.ensure_player_chapters(staged_player.uid, true, 1);
                 let rec = chapters
                     .entry(frontier_chap)
                     .or_default()
@@ -2115,11 +2182,11 @@ impl CopyCampaignEngine {
                 rec.attacks_today += 1;
             }
             swept_count = 1;
-            player.execution = player.execution.saturating_sub(exec_cost);
-            player.execution_time = now_ts;
-            let stage_exp = u64::from(player.level.max(1)) * 60;
+            staged_player.execution = staged_player.execution.saturating_sub(exec_cost);
+            staged_player.execution_time = now_ts;
+            let stage_exp = u64::from(staged_player.level.max(1)) * 60;
             total_exp += stage_exp;
-            Self::add_player_exp_with_level_up(player, stage_exp);
+            Self::add_player_exp_with_level_up(&mut staged_player, stage_exp);
             all_drops.push(RewardEntry::Copper(1_800));
             all_drops.push(RewardEntry::HeroSoul(50));
             all_drops.push(RewardEntry::Item { tid: 17002, qty: 1 });
@@ -2127,7 +2194,19 @@ impl CopyCampaignEngine {
 
         let mut combined_grants = all_drops.clone();
         combined_grants.extend(extra_rewards.iter().copied());
-        let mut pushes = grant_rewards_to_player(player, &combined_grants, now_ts)?;
+        let mut pushes = match grant_rewards_to_player(&mut staged_player, &combined_grants, now_ts)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(prev) = prev_progress {
+                    self.progress.insert((staged_player.uid, true, 1), prev);
+                } else {
+                    self.progress.remove(&(staged_player.uid, true, 1));
+                }
+                return Err(e);
+            }
+        };
+        *player = staged_player;
         pushes.insert(
             0,
             PlayerState::build_user_update_push(
@@ -6770,20 +6849,18 @@ impl TmTreasureBoxEngine {
             }
         };
 
+        let mut staged_player = player.clone();
         let mut pushes = Vec::new();
-        let deltas = player.bag.consume_item(cost_tid, count)?;
+        let deltas = staged_player.bag.consume_item(cost_tid, count)?;
         if let Some(bp) = BagState::build_update_push(&deltas, now_ts) {
             pushes.push(bp);
         }
-
-        let state = self.ensure_player_mut(player.uid);
-        state[idx].1 += u64::from(count) * box_exp;
 
         let copper_gain = i64::from(count) * i64::from(box_id) * 2_000;
         let coin_gain = count * box_id * 50;
         let reward_tid = 10_015u32;
         pushes.extend(grant_rewards_to_player(
-            player,
+            &mut staged_player,
             &[
                 RewardEntry::Copper(copper_gain),
                 RewardEntry::Item {
@@ -6793,6 +6870,10 @@ impl TmTreasureBoxEngine {
             ],
             now_ts,
         )?);
+
+        *player = staged_player;
+        let state = self.ensure_player_mut(player.uid);
+        state[idx].1 += u64::from(count) * box_exp;
 
         let mut item_map = BTreeMap::new();
         item_map.insert(reward_tid.to_string(), DtoValue::from(coin_gain));
@@ -7543,8 +7624,11 @@ impl SuperMapEngine {
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
         let key = format!("{product_id}_{gift_index}");
-        let st = self.players.entry(player.uid).or_default();
-        if !st.claimed_guild_gifts.insert(key) {
+        if self
+            .players
+            .get(&player.uid)
+            .is_some_and(|st| st.claimed_guild_gifts.contains(&key))
+        {
             return Ok((DtoValue::from("busy"), Vec::new()));
         }
         let pushes = grant_rewards_to_player(
@@ -7552,6 +7636,11 @@ impl SuperMapEngine {
             &[RewardEntry::Copper(25_000), RewardEntry::TmTreasureCoin(50)],
             now_ts,
         )?;
+        self.players
+            .entry(player.uid)
+            .or_default()
+            .claimed_guild_gifts
+            .insert(key);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -8022,18 +8111,16 @@ impl SignAndOnlineService {
         if self.last_sign_day_bucket.get(&player.uid).copied() == Some(day_bucket) {
             return Err("already_signed_today");
         }
-        let days = self.sign_days.entry(player.uid).or_insert(0);
-        *days += 1;
-        let cur_day = *days;
-        self.last_sign_day_bucket.insert(player.uid, day_bucket);
-        self.last_sign_timestamps.insert(player.uid, now_ts);
-        self.last_sign_vip_claimed.insert(player.uid, false);
-
+        let cur_day = self.sign_days.get(&player.uid).copied().unwrap_or(0) + 1;
         let rewards = [
             RewardEntry::Gold(50 + i64::from(cur_day) * 10),
             RewardEntry::Copper(50_000),
         ];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.sign_days.insert(player.uid, cur_day);
+        self.last_sign_day_bucket.insert(player.uid, day_bucket);
+        self.last_sign_timestamps.insert(player.uid, now_ts);
+        self.last_sign_vip_claimed.insert(player.uid, false);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -8065,11 +8152,10 @@ impl SignAndOnlineService {
         if req_days == 0 || cur_days < req_days {
             return Err("sign_days_not_enough");
         }
-        if !self
+        if self
             .acc_sign_claimed
-            .entry(player.uid)
-            .or_default()
-            .insert(req_days)
+            .get(&player.uid)
+            .is_some_and(|set| set.contains(&req_days))
         {
             return Err("acc_reward_already_claimed");
         }
@@ -8081,6 +8167,10 @@ impl SignAndOnlineService {
             ],
             now_ts,
         )?;
+        self.acc_sign_claimed
+            .entry(player.uid)
+            .or_default()
+            .insert(req_days);
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -8106,13 +8196,13 @@ impl SignAndOnlineService {
         {
             return Err("vip_bonus_already_claimed");
         }
-        self.last_sign_vip_claimed.insert(player.uid, true);
         let cur_day = self.sign_days.get(&player.uid).copied().unwrap_or(1);
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(50 + i64::from(cur_day) * 10)],
             now_ts,
         )?;
+        self.last_sign_vip_claimed.insert(player.uid, true);
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -8126,11 +8216,10 @@ impl SignAndOnlineService {
         if charge_tier == 0 {
             return Err("invalid_charge_tier");
         }
-        if !self
+        if self
             .recharge_sign_claimed
-            .entry(player.uid)
-            .or_default()
-            .insert(charge_tier)
+            .get(&player.uid)
+            .is_some_and(|set| set.contains(&charge_tier))
         {
             return Err("already_claimed");
         }
@@ -8139,6 +8228,10 @@ impl SignAndOnlineService {
             &[RewardEntry::Gold(100), RewardEntry::Item { tid: 22102, qty: 2 }],
             now_ts,
         )?;
+        self.recharge_sign_claimed
+            .entry(player.uid)
+            .or_default()
+            .insert(charge_tier);
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -8171,30 +8264,38 @@ impl SignAndOnlineService {
             return Err("invalid_day");
         }
         let cur_day = (((now_ts / 86_400) % 30) + 1) as u32;
-        let days = self.super_checkin_days.entry(player.uid).or_default();
-        if days.contains_key(&day) {
+        if self
+            .super_checkin_days
+            .get(&player.uid)
+            .is_some_and(|days| days.contains_key(&day))
+        {
             return Err("already_checked_in");
         }
+        let mut staged_player = player.clone();
         let mut pushes = Vec::new();
         let state = if day < cur_day {
-            if player.gold < 20 {
+            if staged_player.gold < 20 {
                 return Err("not_enough_gold");
             }
-            player.gold -= 20;
+            staged_player.gold -= 20;
             pushes.push(PlayerState::build_user_update_push(
-                [("gold", DtoValue::from(player.gold))],
+                [("gold", DtoValue::from(staged_player.gold))],
                 now_ts,
             ));
             2u32 // complement sign
         } else {
             1u32 // normal sign
         };
-        days.insert(day, state);
         pushes.extend(grant_rewards_to_player(
-            player,
+            &mut staged_player,
             &[RewardEntry::Gold(50), RewardEntry::Copper(30_000)],
             now_ts,
         )?);
+        *player = staged_player;
+        self.super_checkin_days
+            .entry(player.uid)
+            .or_default()
+            .insert(day, state);
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -8203,13 +8304,13 @@ impl SignAndOnlineService {
         player: &mut PlayerState,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        let acc = self.super_checkin_acc.entry(player.uid).or_insert(0);
-        *acc += 1;
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(150), RewardEntry::Item { tid: 16012, qty: 1 }],
             now_ts,
         )?;
+        let acc = self.super_checkin_acc.entry(player.uid).or_insert(0);
+        *acc += 1;
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -9237,8 +9338,9 @@ impl FindBackEngine {
             }
         }
 
+        let mut staged_player = player.clone();
         let mut user_fields: BTreeMap<&'static str, DtoValue> = BTreeMap::new();
-        if let Some((k, v)) = player.spend_currency_by_price_type(cost_pt, total_cost)? {
+        if let Some((k, v)) = staged_player.spend_currency_by_price_type(cost_pt, total_cost)? {
             user_fields.insert(k, v);
         }
 
@@ -9246,21 +9348,22 @@ impl FindBackEngine {
         for (pt, tid, qty) in pending_rewards {
             match pt {
                 4 => {
-                    bag_deltas.extend(player.bag.add_item(tid, qty as u32, now_ts)?);
+                    bag_deltas.extend(staged_player.bag.add_item(tid, qty as u32, now_ts)?);
                 }
                 6 => {
-                    let copper_amt = qty.saturating_mul(u64::from(player.level.max(1)));
-                    if let Some((k, v)) = player.add_currency_by_price_type(1, copper_amt) {
+                    let copper_amt = qty.saturating_mul(u64::from(staged_player.level.max(1)));
+                    if let Some((k, v)) = staged_player.add_currency_by_price_type(1, copper_amt) {
                         user_fields.insert(k, v);
                     }
                 }
                 other_pt => {
-                    if let Some((k, v)) = player.add_currency_by_price_type(other_pt, qty) {
+                    if let Some((k, v)) = staged_player.add_currency_by_price_type(other_pt, qty) {
                         user_fields.insert(k, v);
                     }
                 }
             }
         }
+        *player = staged_player;
 
         for (id, used) in req_counts {
             if let Some(cur) = available_counts.get_mut(&id) {
@@ -10521,5 +10624,63 @@ mod unit_tests {
             soaring.pass(&mut p, 1, &mut copy, TS).unwrap_err(),
             "stage_already_cleared"
         );
+    }
+
+    #[test]
+    fn rem2_reset_atk_num_and_copy_box_reject_invalid_stage_before_gold_and_rem1_atomicity() {
+        let mut copy = CopyCampaignEngine::default();
+        let mut p = PlayerState::new(777, "CopyTester", 1);
+        p.gold = 50_000;
+        p.vip = 10;
+
+        for (cid, sid, is_tm) in [(0, 0, false), (1001, 0, false), (1001, 999_999, true)] {
+            assert_eq!(
+                copy.reset_attack_count_ext(&mut p, cid, sid, TS, is_tm).unwrap_err(),
+                "invalid_copy_stage"
+            );
+            assert_eq!(p.gold, 50_000);
+        }
+        assert_eq!(
+            EliteCopyEngine::reset(&mut copy, &mut p, 2001, 0, TS).unwrap_err(),
+            "invalid_copy_stage"
+        );
+        assert_eq!(p.gold, 50_000);
+        assert_eq!(
+            copy.fetch_chapter_prize_ext(&mut p, 0, 1, TS, false).unwrap_err(),
+            "invalid_copy_stage"
+        );
+        assert_eq!(
+            copy.fetch_stage_box_reward_ext(&mut p, 1001, 0, TS, false).unwrap_err(),
+            "invalid_copy_stage"
+        );
+        assert_eq!(
+            copy.battle_fail_ext(p.uid, 1001, 0, false).unwrap_err(),
+            "invalid_copy_stage"
+        );
+
+        // REM-1 atomicity on bag_full for SignAndOnlineService and TmTreasureBoxEngine
+        assert!(p.bag.add_item(19_178, 5, TS).is_ok());
+        for cat in crate::player::BagCategory::ALL {
+            p.bag.grid_max.insert(cat, if cat == crate::player::BagCategory::Item { 1 } else { 0 });
+        }
+        let gold_before = p.gold;
+        let key_before = p.bag.count_by_tid(19_178);
+
+        let mut tm_box = TmTreasureBoxEngine::default();
+        assert_eq!(tm_box.open_box(&mut p, 1, Some(1), TS).unwrap_err(), "bag_full");
+        assert_eq!(p.gold, gold_before);
+        assert_eq!(p.bag.count_by_tid(19_178), key_before);
+        assert_eq!(tm_box.boxes.get(&p.uid).map_or(0, |v| v[0].1), 0);
+
+        let mut sign = SignAndOnlineService::default();
+        assert!(sign.sign_today(&mut p, TS).is_ok());
+        let gold_after_sign = p.gold;
+        assert_eq!(sign.gain_acc_sign_reward(&mut p, 1, TS).unwrap_err(), "bag_full");
+        assert!(sign.acc_sign_claimed.get(&p.uid).is_none_or(|s| s.is_empty()));
+        assert_eq!(p.gold, gold_after_sign);
+
+        assert_eq!(sign.super_checkin_fetch_reward(&mut p, TS).unwrap_err(), "bag_full");
+        assert_eq!(sign.super_checkin_acc.get(&p.uid).copied().unwrap_or(0), 0);
+        assert_eq!(p.gold, gold_after_sign);
     }
 }

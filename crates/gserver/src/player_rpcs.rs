@@ -297,6 +297,46 @@ pub(crate) fn parse_optional_positive_u32(val: Option<&Value>, err_code: &str) -
     }
 }
 
+pub(crate) fn parse_optional_nonneg_u32(val: Option<&Value>, err_code: &str) -> Result<Option<u32>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, Value::Null | Value::Undefined) {
+        return Ok(None);
+    }
+    match val_as_i64_loose(v) {
+        Some(n) if n >= 0 => u32::try_from(n).map(Some).map_err(|_| err_code.to_string()),
+        _ => Err(err_code.to_string()),
+    }
+}
+
+pub(crate) fn parse_optional_positive_u64(val: Option<&Value>, err_code: &str) -> Result<Option<u64>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, Value::Null | Value::Undefined) {
+        return Ok(None);
+    }
+    match val_as_i64_loose(v) {
+        Some(n) if n > 0 => Ok(Some(n as u64)),
+        _ => Err(err_code.to_string()),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_optional_nonneg_u64(val: Option<&Value>, err_code: &str) -> Result<Option<u64>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, Value::Null | Value::Undefined) {
+        return Ok(None);
+    }
+    match val_as_i64_loose(v) {
+        Some(n) if n >= 0 => Ok(Some(n as u64)),
+        _ => Err(err_code.to_string()),
+    }
+}
+
 /// Parses a single sell tuple `{ [0]=gid, [1]=item_id, [2]=num }` OR `[gid, item_id, num]` OR `[gid]`.
 fn parse_single_sell_entry(val: &Value) -> Result<Option<SellBagEntry>, String> {
     if let Some(gid) = val_as_i64_loose(val).and_then(|g| (g > 0).then(|| u32::try_from(g).ok()).flatten()) {
@@ -2011,14 +2051,17 @@ pub fn try_handle_player_rpc(
         }
 
         "exchange.exchangeAwake" => {
-            let target_tid = arg_i64(req, 0).unwrap_or(0);
-            let universal_tid = arg_i64(req, 1).unwrap_or(0).max(0) as u32;
-            if target_tid <= 0 {
-                return Some(Err("invalid_awake_id".to_string()));
-            }
+            let target_tid = match parse_optional_positive_u32(arg_val(req, 0), "invalid_awake_id") {
+                Ok(Some(v)) => v,
+                _ => return Some(Err("invalid_awake_id".to_string())),
+            };
+            let universal_tid = match parse_optional_nonneg_u32(arg_val(req, 1), "invalid_universal_id") {
+                Ok(opt) => opt.unwrap_or(0),
+                Err(code) => return Some(Err(code)),
+            };
             let mut delta = BagDelta::new();
             let res = store.mutate_player(uid, now_ts, |p| {
-                delta = p.exchange_awake_vnsg2(target_tid as u32, universal_tid, now_ts)?;
+                delta = p.exchange_awake_vnsg2(target_tid, universal_tid, now_ts)?;
                 Ok(())
             });
             if let Err(e) = res {
@@ -2507,7 +2550,10 @@ pub fn try_handle_player_rpc(
                     refresh_roles_pid: None,
                 }));
             }
-            let dress_id = arg_i64(req, 0).unwrap_or(1).max(1) as u32;
+            let dress_id = match parse_optional_positive_u32(arg_val(req, 0), "invalid_dress_id") {
+                Ok(opt) => opt.unwrap_or(1),
+                Err(code) => return Some(Err(code)),
+            };
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.dress_id = dress_id;
                 p.attr_dress_id = dress_id;
@@ -3807,15 +3853,21 @@ pub fn try_handle_player_rpc(
         | "forge.armWashApply"
         | "forge.armOneKeyWash"
         | "forge.wash" => {
-            let raw_target = arg_i64(req, 0).unwrap_or(0);
+            let raw_target = match parse_optional_positive_u64(arg_val(req, 0), "item_not_found") {
+                Ok(Some(v)) => v,
+                _ => return Some(Err("item_not_found".to_string())),
+            };
             let Some(item_id) = store
                 .get_player(uid)
-                .and_then(|p| resolve_any_item_id(p, raw_target as u64))
+                .and_then(|p| resolve_any_item_id(p, raw_target))
             else {
                 return Some(Err("item_not_found".to_string()));
             };
             let apply = m == "forge.armWashApply";
-            let lock_mask = arg_i64(req, 1).unwrap_or(0).max(0) as u32;
+            let lock_mask = match parse_optional_nonneg_u32(arg_val(req, 1), "invalid_lock_mask") {
+                Ok(opt) => opt.unwrap_or(0),
+                Err(code) => return Some(Err(code)),
+            };
             let use_gold = arg_i64(req, 2).unwrap_or(0) != 0 || m == "forge.armOneKeyWash";
             let mut wash_json = PlayerJson::Null;
             let mut delta = BagDelta::new();

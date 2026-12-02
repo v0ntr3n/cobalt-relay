@@ -1547,7 +1547,10 @@ impl ServerWorld {
             }
 
             "evaluate.getHeroEvaluate" => {
-                let htid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let htid = match crate::player_rpcs::parse_optional_nonneg_u32(req.args.first(), "invalid_htid") {
+                    Ok(opt) => opt.unwrap_or(0),
+                    Err(code) => return Self::err_reply(req, &code, now_i64),
+                };
                 let entries = guard.evaluates.get(&htid).cloned().unwrap_or_default();
                 let mut praise_eids = Vec::new();
                 let mut hot_evals = Vec::new();
@@ -1586,7 +1589,10 @@ impl ServerWorld {
                 let Some(profile) = guard.store.get_player(uid).cloned() else {
                     return Self::err_reply(req, "player_missing", now_i64);
                 };
-                let htid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let htid = match crate::player_rpcs::parse_optional_nonneg_u32(req.args.first(), "invalid_htid") {
+                    Ok(opt) => opt.unwrap_or(0),
+                    Err(code) => return Self::err_reply(req, &code, now_i64),
+                };
                 let msg = req
                     .args
                     .get(1)
@@ -1613,7 +1619,10 @@ impl ServerWorld {
             }
 
             "evaluate.praise" => {
-                let eid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let eid = match crate::player_rpcs::parse_optional_positive_u32(req.args.first(), "invalid_eval_id") {
+                    Ok(Some(v)) => v,
+                    _ => return Self::err_reply(req, "invalid_eval_id", now_i64),
+                };
                 for list in guard.evaluates.values_mut() {
                     if let Some(entry) = list.iter_mut().find(|e| e.eid == eid) {
                         if entry.praised_uids.insert(uid) {
@@ -1626,7 +1635,10 @@ impl ServerWorld {
             }
 
             "evaluate.negative" => {
-                let eid = req.args.first().and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                let eid = match crate::player_rpcs::parse_optional_positive_u32(req.args.first(), "invalid_eval_id") {
+                    Ok(Some(v)) => v,
+                    _ => return Self::err_reply(req, "invalid_eval_id", now_i64),
+                };
                 for list in guard.evaluates.values_mut() {
                     if let Some(entry) = list.iter_mut().find(|e| e.eid == eid) {
                         entry.negative += 1;

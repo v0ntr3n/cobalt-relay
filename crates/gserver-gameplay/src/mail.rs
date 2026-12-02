@@ -114,6 +114,7 @@ pub fn grant_rewards_to_player(
         }
     }
 
+    let mut staged = player.clone();
     let mut gold_changed = false;
     let mut copper_changed = false;
     let mut copper_over_max = false;
@@ -127,42 +128,42 @@ pub fn grant_rewards_to_player(
     for &entry in rewards {
         match entry {
             RewardEntry::Copper(amt) => {
-                let next = player.copper.saturating_add(amt);
+                let next = staged.copper.saturating_add(amt);
                 if next > PlayerState::COPPER_CAP {
-                    player.copper = PlayerState::COPPER_CAP;
+                    staged.copper = PlayerState::COPPER_CAP;
                     copper_over_max = true;
                 } else {
-                    player.copper = next;
+                    staged.copper = next;
                 }
                 copper_changed = true;
             }
             RewardEntry::Gold(amt) => {
-                player.gold = player.gold.saturating_add(amt);
+                staged.gold = staged.gold.saturating_add(amt);
                 gold_changed = true;
             }
             RewardEntry::HeroSoul(amt) => {
-                player.hero_soul = player.hero_soul.saturating_add(amt);
+                staged.hero_soul = staged.hero_soul.saturating_add(amt);
                 soul_changed = true;
             }
             RewardEntry::ArenaCoin(amt) => {
-                player.arena_coin = player.arena_coin.saturating_add(amt);
+                staged.arena_coin = staged.arena_coin.saturating_add(amt);
                 arena_changed = true;
             }
             RewardEntry::TowerCoin(amt) => {
-                player.tower_num = player.tower_num.saturating_add(amt);
+                staged.tower_num = staged.tower_num.saturating_add(amt);
                 tower_changed = true;
             }
             RewardEntry::TmTreasureCoin(amt) => {
-                player.tm_treasure_shop_coin = player.tm_treasure_shop_coin.saturating_add(amt);
+                staged.tm_treasure_shop_coin = staged.tm_treasure_shop_coin.saturating_add(amt);
                 tm_treasure_changed = true;
             }
             RewardEntry::Item { tid, qty } => {
-                let deltas = player.bag.add_item(tid, qty, now_ts)?;
+                let deltas = staged.bag.add_item(tid, qty, now_ts)?;
                 bag_deltas.extend(deltas);
             }
             RewardEntry::Hero { htid, count } => {
                 for _ in 0..count {
-                    let (_, hero_push) = player.roster.recruit_hero(htid, 1, now_ts);
+                    let (_, hero_push) = staged.roster.recruit_hero(htid, 1, now_ts);
                     pushes.push(hero_push);
                 }
             }
@@ -171,24 +172,24 @@ pub fn grant_rewards_to_player(
 
     let mut user_fields = Vec::new();
     if gold_changed {
-        user_fields.push(("gold", DtoValue::from(player.gold)));
+        user_fields.push(("gold", DtoValue::from(staged.gold)));
     }
     if copper_changed {
-        user_fields.push(("copper", DtoValue::from(player.copper)));
+        user_fields.push(("copper", DtoValue::from(staged.copper)));
     }
     if soul_changed {
-        user_fields.push(("hero_soul", DtoValue::from(player.hero_soul)));
+        user_fields.push(("hero_soul", DtoValue::from(staged.hero_soul)));
     }
     if arena_changed {
-        user_fields.push(("arena_coin", DtoValue::from(player.arena_coin)));
+        user_fields.push(("arena_coin", DtoValue::from(staged.arena_coin)));
     }
     if tower_changed {
-        user_fields.push(("tower_coin", DtoValue::from(player.tower_num)));
+        user_fields.push(("tower_coin", DtoValue::from(staged.tower_num)));
     }
     if tm_treasure_changed {
         user_fields.push((
             "tm_treasure_shop_coin",
-            DtoValue::from(player.tm_treasure_shop_coin),
+            DtoValue::from(staged.tm_treasure_shop_coin),
         ));
     }
     if !user_fields.is_empty() {
@@ -205,6 +206,7 @@ pub fn grant_rewards_to_player(
         pushes.push(bag_push);
     }
 
+    *player = staged;
     Ok(pushes)
 }
 

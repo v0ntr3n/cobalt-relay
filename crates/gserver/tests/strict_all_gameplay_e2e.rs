@@ -11028,3 +11028,182 @@ fn m4_t5_tier5_adversarial_hardening_regression_strict_all() {
     drop(client);
     server.shutdown();
 }
+
+#[test]
+fn m4_t5_tier5_iter3_rem1_to_rem4_strict_all() {
+    let dir = TempDirGuard::new("m4_t5_iter3_rem1_to_rem4");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    let dev = "m4t5_iter3_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter3Tester".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+
+    for gm in ["/level 100", "/gold 50000000", "/vip 10"] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(gm.into())],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    let get_gold = |c: &mut StrictWireClient| -> i64 {
+        c.call_rpc("user.getUser", vec![], false)
+            .ret
+            .get_field("gold")
+            .and_then(Value::as_i64)
+            .unwrap()
+    };
+
+    // REM-1: shop.buy([8, "", 10, 10, 200]) fails with bag_full without deducting gold,
+    // and gold remains preserved across a subsequent valid RPC.
+    assert_eq!(client.call_rpc("shop.getInfo", vec![Value::Int(8)], false).err, "ok");
+    let gold_rem1 = get_gold(&mut client);
+    let bag_full_resp = client.call_rpc(
+        "shop.buy",
+        vec![
+            Value::Int(8),
+            Value::String(String::new()),
+            Value::Int(10),
+            Value::Int(10),
+            Value::Int(200),
+        ],
+        false,
+    );
+    assert_eq!(bag_full_resp.err, "bag_full");
+    assert_eq!(get_gold(&mut client), gold_rem1, "gold must not drop on bag_full");
+    let valid_buy = client.call_rpc(
+        "shop.buy",
+        vec![
+            Value::Int(8),
+            Value::String(String::new()),
+            Value::Int(18),
+            Value::Int(18),
+            Value::Int(1),
+        ],
+        false,
+    );
+    assert_eq!(valid_buy.err, "ok");
+    assert_eq!(get_gold(&mut client), gold_rem1 - 10);
+
+    // REM-2: copy.resetAtkNum, timeMachineCopy.resetAtkNum, ecopy.reset, fetchPrize, fetchBoxReward, fail
+    let gold_rem2 = get_gold(&mut client);
+    let ov_1001 = Value::Double(((1u64 << 32) + 1001) as f64);
+    let ov_200101 = Value::Double(((1u64 << 32) + 200_101) as f64);
+    for (m, args, expected) in [
+        ("copy.resetAtkNum", vec![Value::Int(0), Value::Int(0)], "invalid_copy_stage"),
+        ("copy.resetAtkNum", vec![Value::Int(1001), Value::Int(0)], "invalid_copy_stage"),
+        ("copy.resetAtkNum", vec![Value::Int(1001), Value::Int(-1)], "invalid_copy_stage"),
+        ("timeMachineCopy.resetAtkNum", vec![Value::Int(1001), Value::Int(0)], "invalid_copy_stage"),
+        ("timeMachineCopy.resetAtkNum", vec![ov_1001.clone(), Value::Int(100_101)], "invalid_copy_stage"),
+        ("ecopy.reset", vec![Value::Int(2001), Value::Int(0)], "invalid_copy_stage"),
+        ("ecopy.reset", vec![Value::Int(2001), ov_200101], "invalid_copy_stage"),
+        ("copy.fetchPrize", vec![Value::Int(0), Value::Int(1)], "invalid_copy_stage"),
+        ("copy.fetchBoxReward", vec![Value::Int(1001), Value::Int(0)], "invalid_copy_stage"),
+        ("copy.fail", vec![Value::Int(1001), Value::Int(0)], "invalid_copy_stage"),
+    ] {
+        let resp = client.call_rpc(m, args, false);
+        assert_eq!(resp.err, expected, "REM-2 {m} unexpected err");
+    }
+    assert_eq!(get_gold(&mut client), gold_rem2);
+
+    // REM-3: arena.challenge rejects invalid/zero/negative/overflow target positions
+    assert_eq!(client.call_rpc("arena.getArenaInfo", vec![], false).err, "ok");
+    let bad_inputs = [
+        Value::Int(0),
+        Value::Int(-1),
+        Value::String("abc".into()),
+        Value::Double((1u64 << 32) as f64),
+        Value::Double(((1u64 << 32) + 2) as f64),
+    ];
+    for bad in &bad_inputs {
+        let r1 = client.call_rpc("arena.challenge", vec![bad.clone()], false);
+        assert_eq!(r1.err, "opponents_err", "REM-3 1-arg arena.challenge on {bad:?}");
+        let r2 = client.call_rpc("arena.challenge", vec![Value::Int(0), bad.clone()], false);
+        assert_eq!(r2.err, "opponents_err", "REM-3 2-arg arena.challenge on {bad:?}");
+    }
+
+    // REM-4: activityActiveTaskShop.{exchange,buy}, babeltowerShop.buy, and audited siblings reject bad inputs
+    let gold_rem4 = get_gold(&mut client);
+    for bad in &bad_inputs {
+        assert_eq!(
+            client
+                .call_rpc("activityActiveTaskShop.exchange", vec![bad.clone(), Value::Int(1)], false)
+                .err,
+            "invalid_ware_id"
+        );
+        assert_eq!(
+            client
+                .call_rpc("activityActiveTaskShop.buy", vec![bad.clone()], false)
+                .err,
+            "invalid_gift_id"
+        );
+        assert_eq!(
+            client
+                .call_rpc("babeltowerShop.buy", vec![bad.clone(), Value::Int(1)], false)
+                .err,
+            "invalid_goods_id"
+        );
+        assert_eq!(
+            client
+                .call_rpc("babeltowerShop.buy", vec![Value::Int(1001), bad.clone()], false)
+                .err,
+            "invalid_buy_num"
+        );
+        for (m, expected) in [
+            ("dailyDiscount.receive", "invalid_daily_id"),
+            ("firstGift.receiveReward", "invalid_first_gift_tier"),
+            ("sign.gainAccSignReward", "invalid_sign_days"),
+            ("superSign.sign", "invalid_day"),
+            ("weekGift.buy", "invalid_gift_id"),
+            ("activityBattlePass.recvReward", "invalid_reward_id"),
+            ("evaluate.praise", "invalid_eval_id"),
+            ("dress.wear", "invalid_dress_id"),
+            ("exchange.exchangeAwake", "invalid_awake_id"),
+        ] {
+            assert_eq!(
+                client.call_rpc(m, vec![bad.clone()], false).err,
+                expected,
+                "REM-4 sibling {m} failed on {bad:?}"
+            );
+        }
+    }
+    assert_eq!(get_gold(&mut client), gold_rem4);
+
+    drop(client);
+    server.shutdown();
+}

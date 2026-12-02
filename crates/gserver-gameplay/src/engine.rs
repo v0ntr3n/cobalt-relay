@@ -185,6 +185,78 @@ pub(crate) fn parse_optional_positive_dto_u32(
     }
 }
 
+pub(crate) fn parse_optional_nonneg_dto_u32(
+    val: Option<&DtoValue>,
+    err_code: &'static str,
+) -> Result<Option<u32>, &'static str> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, DtoValue::Null) {
+        return Ok(None);
+    }
+    let parsed = match v {
+        DtoValue::Int(n) => Some(*n),
+        DtoValue::Float(d) if d.is_finite() && d.fract() == 0.0 && (*d as i64 as f64) == *d => {
+            Some(*d as i64)
+        }
+        DtoValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if n >= 0 => u32::try_from(n).map(Some).map_err(|_| err_code),
+        _ => Err(err_code),
+    }
+}
+
+pub(crate) fn parse_optional_positive_dto_u64(
+    val: Option<&DtoValue>,
+    err_code: &'static str,
+) -> Result<Option<u64>, &'static str> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, DtoValue::Null) {
+        return Ok(None);
+    }
+    let parsed = match v {
+        DtoValue::Int(n) => Some(*n),
+        DtoValue::Float(d) if d.is_finite() && d.fract() == 0.0 && (*d as i64 as f64) == *d => {
+            Some(*d as i64)
+        }
+        DtoValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if n > 0 => Ok(Some(n as u64)),
+        _ => Err(err_code),
+    }
+}
+
+pub(crate) fn parse_optional_nonneg_dto_u64(
+    val: Option<&DtoValue>,
+    err_code: &'static str,
+) -> Result<Option<u64>, &'static str> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if matches!(v, DtoValue::Null) {
+        return Ok(None);
+    }
+    let parsed = match v {
+        DtoValue::Int(n) => Some(*n),
+        DtoValue::Float(d) if d.is_finite() && d.fract() == 0.0 && (*d as i64 as f64) == *d => {
+            Some(*d as i64)
+        }
+        DtoValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(n) if n >= 0 => Ok(Some(n as u64)),
+        _ => Err(err_code),
+    }
+}
+
 fn parse_positive_id_arg_or_default(val: Option<&DtoValue>, default: u32) -> u32 {
     match val {
         None => default,
@@ -215,27 +287,28 @@ fn parse_nonneg_u32_or_default(val: Option<&DtoValue>, default: u32) -> u32 {
     }
 }
 
-fn parse_pos_and_count(req: &RpcRequest, default_count: u32) -> (u32, u32) {
+fn parse_pos_and_count(req: &RpcRequest, default_count: u32) -> Result<(u32, u32), &'static str> {
     if let Some(z) = req.arg_zero() {
-        let pos = z.as_u32().unwrap_or(0);
+        let pos = parse_optional_nonneg_dto_u32(Some(z), "invalid_raffle_pos")?.unwrap_or(0);
         let cnt = req
             .arg_at_lua0(1)
             .and_then(DtoValue::as_u32)
             .filter(|&n| n == 1 || n == 10)
             .unwrap_or(default_count);
-        (pos, cnt)
+        Ok((pos, cnt))
     } else if req.args.len() == 1 && req.args[0].as_u32() == Some(10) {
         // Legacy 1-arg 10x Red draw (`args = [10]`); real Lua `RaffleProxy` sends `pos` in `{0, 1}`.
-        (0, 10)
+        Ok((0, 10))
     } else {
-        let pos = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+        let pos =
+            parse_optional_nonneg_dto_u32(req.args.first(), "invalid_raffle_pos")?.unwrap_or(0);
         let cnt = req
             .args
             .get(1)
             .and_then(DtoValue::as_u32)
             .filter(|&n| n == 1 || n == 10)
             .unwrap_or(default_count);
-        (pos, cnt)
+        Ok((pos, cnt))
     }
 }
 
@@ -325,7 +398,8 @@ impl GameplayEngine {
                 ret
             })
         } else {
-            match m {
+            (|| -> Result<DtoValue, &'static str> {
+                match m {
                 // --- User, Bag, Hero & Formation ---
                 rpc::USER_GET_USER => Ok(self.players[&uid].to_user_dto()),
                 rpc::BAG_INFO => Ok(self.players[&uid].bag.to_bag_info_dto()),
@@ -336,7 +410,8 @@ impl GameplayEngine {
 
                 // --- Town, City, RoyalCity, ImperialCity & Castle ---
                 rpc::CITY_ENTER => {
-                    let town_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let town_id = parse_optional_positive_dto_u32(req.args.first(), "invalid_town_id")?
+                        .unwrap_or(1);
                     let x = req.args.get(1).and_then(DtoValue::as_i64).map(|v| v as i32);
                     let y = req.args.get(2).and_then(DtoValue::as_i64).map(|v| v as i32);
                     self.town
@@ -347,7 +422,8 @@ impl GameplayEngine {
                         })
                 }
                 rpc::CITY_ENTER_SHADOW_INFO => {
-                    let town_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let town_id = parse_optional_positive_dto_u32(req.args.first(), "invalid_town_id")?
+                        .unwrap_or(1);
                     Ok(self.town.enter_shadow_info(&self.players[&uid], town_id))
                 }
                 rpc::ROYALCITY_ENTER | "royalcity.enter" => {
@@ -707,45 +783,48 @@ impl GameplayEngine {
                         "shop.getShopInfo" => 8,
                         _ => 1,
                     };
-                    let shop_type = req
-                        .args
-                        .first()
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(default_type);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(default_type);
                     Ok(self.shop.get_info_ext(uid, shop_type, is_tm, now_ts))
                 }
                 rpc::SHOP_BUY => {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(1);
                     let goods_key = dto_to_key_string(req.args.get(1));
-                    let idx = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let id = req.args.get(3).and_then(DtoValue::as_u32).unwrap_or(0);
-                    match parse_optional_positive_dto_u32(req.args.get(4), "invalid_buy_num") {
-                        Err(code) => Err(code),
-                        Ok(buy_num_opt) => {
-                            let buy_num = buy_num_opt.unwrap_or(1);
-                            let player = self.players.get_mut(&uid).unwrap();
-                            let out = self.shop.buy_ext(
-                                player,
-                                shop_type,
-                                is_tm,
-                                &goods_key,
-                                idx,
-                                id,
-                                buy_num,
-                                now_ts,
-                            );
-                            if out.is_ok() {
-                                self.daily_task.record_progress(uid, 4, 1, 1);
-                            }
-                            out.map(|(ret, pushes)| {
-                                client_pushes.extend(pushes);
-                                ret
-                            })
-                        }
+                    let idx =
+                        parse_optional_nonneg_dto_u32(req.args.get(2), "invalid_offer_idx")?
+                            .unwrap_or(1);
+                    let id =
+                        parse_optional_nonneg_dto_u32(req.args.get(3), "invalid_offer_id")?
+                            .unwrap_or(0);
+                    let buy_num =
+                        parse_optional_positive_dto_u32(req.args.get(4), "invalid_buy_num")?
+                            .unwrap_or(1);
+                    let player = self.players.get_mut(&uid).unwrap();
+                    let out = self.shop.buy_ext(
+                        player,
+                        shop_type,
+                        is_tm,
+                        &goods_key,
+                        idx,
+                        id,
+                        buy_num,
+                        now_ts,
+                    );
+                    if out.is_ok() {
+                        self.daily_task.record_progress(uid, 4, 1, 1);
                     }
+                    out.map(|(ret, pushes)| {
+                        client_pushes.extend(pushes);
+                        ret
+                    })
                 }
                 rpc::SHOP_REFRESH => {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.shop
                         .refresh_ext(player, shop_type, is_tm, now_ts)
@@ -755,7 +834,9 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SHOP_MULTI_REFRESH => {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.shop
                         .multi_refresh(player, shop_type, now_ts)
@@ -765,12 +846,20 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SHOP_QUICK_BUY => {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(1);
                     let items = dto_to_u32_vec(req.args.get(1));
                     let heroes = dto_to_u32_vec(req.args.get(2));
-                    let refresh_mode = req.args.get(3).and_then(DtoValue::as_u32).unwrap_or(1);
-                    let gold_limit = req.args.get(4).and_then(DtoValue::as_u64).unwrap_or(500);
-                    let max_refresh = req.args.get(5).and_then(DtoValue::as_u32).unwrap_or(5);
+                    let refresh_mode =
+                        parse_optional_nonneg_dto_u32(req.args.get(3), "invalid_refresh_mode")?
+                            .unwrap_or(1);
+                    let gold_limit =
+                        parse_optional_nonneg_dto_u64(req.args.get(4), "invalid_gold_limit")?
+                            .unwrap_or(500);
+                    let max_refresh =
+                        parse_optional_nonneg_dto_u32(req.args.get(5), "invalid_max_refresh")?
+                            .unwrap_or(5);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.shop
                         .quick_buy(
@@ -789,20 +878,32 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SHOP_AUTO_BUY => (|| -> Result<DtoValue, &'static str> {
-                    let shop_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let shop_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_shop_type")?
+                            .unwrap_or(1);
                     let mut quick_tb = Vec::new();
                     if let Some(DtoValue::Array(arr)) = req.args.get(1) {
                         for entry in arr {
                             if let Some(sub) = entry.as_array() {
-                                let g = sub.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                                let d = sub.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                                let g = parse_optional_positive_dto_u32(
+                                    sub.first(),
+                                    "invalid_offer_idx",
+                                )?
+                                .unwrap_or(1);
+                                let d = parse_optional_nonneg_dto_u32(
+                                    sub.get(1),
+                                    "invalid_offer_id",
+                                )?
+                                .unwrap_or(0);
                                 let n = parse_optional_positive_dto_u32(sub.get(2), "invalid_buy_num")?
                                     .unwrap_or(1);
                                 quick_tb.push((g, d, n));
                             }
                         }
                     }
-                    let gold_limit = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1_000);
+                    let gold_limit =
+                        parse_optional_nonneg_dto_u32(req.args.get(2), "invalid_gold_limit")?
+                            .unwrap_or(1_000);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.shop
                         .normal_shop_auto_buy(player, shop_type, &quick_tb, gold_limit, now_ts)
@@ -817,7 +918,9 @@ impl GameplayEngine {
                 "timeMachineTrader.buyFreeGift"
                 | "traderShop.buyFreeGift"
                 | "traderShop.buy" => {
-                    let gift_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let gift_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_trader_gift")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.trader_shop
                         .buy_free_gift(player, gift_id, now_ts)
@@ -827,7 +930,9 @@ impl GameplayEngine {
                         })
                 }
                 "timeMachineTrader.recvFundReward" | "traderShop.recvFundReward" => {
-                    let fund_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let fund_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_fund_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.trader_shop
                         .recv_fund_reward(player, fund_id, now_ts)
@@ -843,13 +948,15 @@ impl GameplayEngine {
                     // `babeltowerShop.buy` passes `[layer, floorIndex, goodsId, num]` or `[goodsId, num]`
                     let (goods_id, num) = if req.args.len() >= 4 {
                         (
-                            req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1001),
+                            parse_optional_positive_dto_u32(req.args.get(2), "invalid_goods_id")?
+                                .unwrap_or(1001),
                             parse_optional_positive_dto_u32(req.args.get(3), "invalid_buy_num")?
                                 .unwrap_or(1),
                         )
                     } else {
                         (
-                            req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001),
+                            parse_optional_positive_dto_u32(req.args.first(), "invalid_goods_id")?
+                                .unwrap_or(1001),
                             parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
                                 .unwrap_or(1),
                         )
@@ -869,14 +976,24 @@ impl GameplayEngine {
                             let Ok(gid) = k.parse::<u32>() else {
                                 return Err("invalid_buy_num");
                             };
+                            if gid == 0 {
+                                return Err("invalid_goods_id");
+                            }
                             let qty = parse_optional_positive_dto_u32(Some(v), "invalid_buy_num")?
                                 .ok_or("invalid_buy_num")?;
                             buy_tb.push((gid, qty));
                         }
-                    } else if let Some(gid) = req.args.first().and_then(DtoValue::as_u32) {
-                        let qty = parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
+                    } else if let Some(gid_val) = req.args.first() {
+                        if let Some(gid) =
+                            parse_optional_positive_dto_u32(Some(gid_val), "invalid_goods_id")?
+                        {
+                            let qty = parse_optional_positive_dto_u32(
+                                req.args.get(1),
+                                "invalid_buy_num",
+                            )?
                             .unwrap_or(1);
-                        buy_tb.push((gid, qty));
+                            buy_tb.push((gid, qty));
+                        }
                     }
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_shop
@@ -902,7 +1019,9 @@ impl GameplayEngine {
                 | "mergeDiscount.buy"
                 | "dailyDiscount.buy"
                 | "activityBusinessman.buy" => {
-                    let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let pack_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_pack_id")?
+                            .unwrap_or(1);
                     match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
                         Err(code) => Err(code),
                         Ok(qty_opt) => {
@@ -918,7 +1037,9 @@ impl GameplayEngine {
                     }
                 }
                 "weekendShop.buy" | "weekGift.buy" | "activityWeekGift.buy" => {
-                    let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let pack_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_pack_id")?
+                            .unwrap_or(1);
                     match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
                         Err(code) => Err(code),
                         Ok(qty_opt) => {
@@ -944,7 +1065,9 @@ impl GameplayEngine {
                 | "activitySaveGoldExchange.exchangeReward"
                 | "activityRareTreasure.exchangeByDailyScore"
                 | "activityDoubleGift.exchange" => {
-                    let pack_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let pack_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_pack_id")?
+                            .unwrap_or(1);
                     match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
                         Err(code) => Err(code),
                         Ok(qty_opt) => {
@@ -963,8 +1086,10 @@ impl GameplayEngine {
                 // --- Tavern Raffle & Recruitment ---
                 rpc::RAFFLE_GET_INFO => Ok(self.raffle.get_info(uid, now_ts)),
                 rpc::RAFFLE_SINGLE | "raffle.raffle" => {
-                    let pool_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2);
-                    let pool = RafflePool::from_u32(pool_id).unwrap_or(RafflePool::Divine);
+                    let pool_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_raffle_pool")?
+                            .unwrap_or(2);
+                    let pool = RafflePool::from_u32(pool_id).ok_or("invalid_raffle_pool")?;
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.raffle.draw_standard(player, pool, 1, true, now_ts);
                     if out.is_ok() {
@@ -987,8 +1112,10 @@ impl GameplayEngine {
                     })
                 }
                 rpc::RAFFLE_MULTI => {
-                    let pool_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2);
-                    let pool = RafflePool::from_u32(pool_id).unwrap_or(RafflePool::Divine);
+                    let pool_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_raffle_pool")?
+                            .unwrap_or(2);
+                    let pool = RafflePool::from_u32(pool_id).ok_or("invalid_raffle_pool")?;
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.raffle.draw_standard(player, pool, 10, false, now_ts);
                     if out.is_ok() {
@@ -1000,7 +1127,7 @@ impl GameplayEngine {
                     })
                 }
                 rpc::RAFFLE_HOT => {
-                    let (pos, count) = parse_pos_and_count(req, 1);
+                    let (pos, count) = parse_pos_and_count(req, 1)?;
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .draw_hot_or_red(player, RafflePool::HotLimit, pos, count, now_ts)
@@ -1010,7 +1137,7 @@ impl GameplayEngine {
                         })
                 }
                 rpc::RAFFLE_MULTI_HOT => {
-                    let (pos, _) = parse_pos_and_count(req, 10);
+                    let (pos, _) = parse_pos_and_count(req, 10)?;
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .draw_hot_or_red(player, RafflePool::HotLimit, pos, 10, now_ts)
@@ -1020,7 +1147,7 @@ impl GameplayEngine {
                         })
                 }
                 rpc::RAFFLE_RED => {
-                    let (pos, count) = parse_pos_and_count(req, 1);
+                    let (pos, count) = parse_pos_and_count(req, 1)?;
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .draw_hot_or_red(player, RafflePool::RedHero, pos, count, now_ts)
@@ -1030,7 +1157,9 @@ impl GameplayEngine {
                         })
                 }
                 rpc::RAFFLE_BUY_TOKEN | "raffle.buyRaffleToken" => (|| -> Result<DtoValue, &'static str> {
-                    let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let a0 =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_buy_num")?
+                            .unwrap_or(1);
                     let qty_opt = if req.args.len() >= 2 && a0 >= 10_000 {
                         Some(
                             parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num")?
@@ -1051,8 +1180,14 @@ impl GameplayEngine {
                     })
                 })(),
                 rpc::RAFFLE_RECEIVE_LUCK => {
-                    let luck_or_idx = req.args.first().and_then(DtoValue::as_u32).unwrap_or(500);
-                    let choice_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let luck_or_idx =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_index")?
+                            .unwrap_or(500);
+                    let choice_idx = parse_optional_nonneg_dto_u32(
+                        req.args.get(1),
+                        "invalid_hero_choice_index",
+                    )?
+                    .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .receive_luck_box(player, RafflePool::Divine, luck_or_idx, choice_idx, now_ts)
@@ -1062,8 +1197,12 @@ impl GameplayEngine {
                         })
                 }
                 rpc::RAFFLE_RECEIVE_LUCK_HOT => {
-                    let luck_or_idx = req.args.first().and_then(DtoValue::as_u32).unwrap_or(250);
-                    let hot_pos = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let luck_or_idx =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_index")?
+                            .unwrap_or(250);
+                    let hot_pos =
+                        parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_raffle_pos")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .receive_luck_box(player, RafflePool::HotLimit, luck_or_idx, hot_pos, now_ts)
@@ -1073,8 +1212,12 @@ impl GameplayEngine {
                         })
                 }
                 rpc::RAFFLE_RECEIVE_LUCK_RED => {
-                    let luck_or_idx = req.args.first().and_then(DtoValue::as_u32).unwrap_or(250);
-                    let red_pos = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let luck_or_idx =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_index")?
+                            .unwrap_or(250);
+                    let red_pos =
+                        parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_raffle_pos")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .receive_luck_box(player, RafflePool::RedHero, luck_or_idx, red_pos, now_ts)
@@ -1094,7 +1237,11 @@ impl GameplayEngine {
                 }
                 rpc::RECRUITMENT_GET_INFO => Ok(self.raffle.get_recruitment_info(uid)),
                 rpc::RECRUITMENT_RECEIVE_REWARD | "recruitment.receiveReward" => {
-                    let tier_idx = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let tier_idx = parse_optional_positive_dto_u32(
+                        req.args.first(),
+                        "invalid_recruitment_tier",
+                    )?
+                    .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.raffle
                         .receive_recruitment_reward(player, tier_idx, now_ts)
@@ -1106,11 +1253,15 @@ impl GameplayEngine {
 
                 // --- PvE Campaign Copy, TimeMachineCopy & Battle Record ---
                 rpc::COPY_GET_LIST => {
-                    let copy_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let copy_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_type")?
+                            .unwrap_or(1);
                     Ok(self.copy.get_list_ext(uid, copy_type, false))
                 }
                 "timeMachineCopy.getList" => {
-                    let copy_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let copy_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_type")?
+                            .unwrap_or(1);
                     Ok(self.copy.get_list_ext(uid, copy_type, true))
                 }
                 rpc::COPY_GET_COPY => {
@@ -1194,11 +1345,8 @@ impl GameplayEngine {
                 | "timeMachineCopy.battleFail" => {
                     let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
                     let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
-                    if chapter_id == 0 || copy_id == 0 {
-                        Err("invalid_copy_stage")
-                    } else {
-                        Ok(self.copy.battle_fail_ext(uid, chapter_id, copy_id, is_tm))
-                    }
+                    self.copy
+                        .battle_fail_ext(uid, chapter_id, copy_id, is_tm)
                 }
                 rpc::COPY_SWEEP | "timeMachineCopy.sweep" => {
                     let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
@@ -1295,7 +1443,9 @@ impl GameplayEngine {
                 rpc::COPY_GET_FAMOUS_PASS_TIMES => Ok(self.copy.get_famous_pass_times(uid)),
                 rpc::COPY_GET_STRONGH_RECORD => Ok(DtoValue::Array(Vec::new())),
                 rpc::BATTLE_GET_RECORD => {
-                    let brid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let brid =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "battle_record_not_found")?
+                            .unwrap_or(0);
                     self.copy
                         .get_record_blob(brid)
                         .map(DtoValue::Bytes)
@@ -1368,18 +1518,22 @@ impl GameplayEngine {
                 | "copyDaily.getInfo"
                 | "acopy.getCopyList"
                 | "acopy.getInfo" => {
-                    let cid = req.args.first().and_then(DtoValue::as_u32);
+                    let cid = parse_optional_positive_dto_u32(req.args.first(), "invalid_daily_copy")?;
                     Ok(self.daily_copy.get_info(uid, cid))
                 }
                 "copy_daily.attack" | "copyDaily.attack" | "acopy.attack" => {
-                    let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let pid = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(101);
+                    let cid = parse_optional_positive_dto_u32(req.args.first(), "invalid_daily_copy")?
+                        .unwrap_or(1);
+                    let pid = parse_optional_positive_dto_u32(req.args.get(1), "invalid_daily_point")?
+                        .unwrap_or(101);
                     self.daily_copy
                         .attack(&self.players[&uid], cid, pid, &mut self.copy)
                 }
                 "copy_daily.pass" | "copyDaily.pass" | "acopy.pass" => {
-                    let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let pid = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(101);
+                    let cid = parse_optional_positive_dto_u32(req.args.first(), "invalid_daily_copy")?
+                        .unwrap_or(1);
+                    let pid = parse_optional_positive_dto_u32(req.args.get(1), "invalid_daily_point")?
+                        .unwrap_or(101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.daily_copy
                         .pass(player, cid, pid, now_ts)
@@ -1389,8 +1543,10 @@ impl GameplayEngine {
                         })
                 }
                 "copy_daily.sweep" | "copyDaily.sweep" | "acopy.sweep" => {
-                    let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let pid = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(101);
+                    let cid = parse_optional_positive_dto_u32(req.args.first(), "invalid_daily_copy")?
+                        .unwrap_or(1);
+                    let pid = parse_optional_positive_dto_u32(req.args.get(1), "invalid_daily_point")?
+                        .unwrap_or(101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.daily_copy
                         .sweep(player, cid, pid, now_ts)
@@ -1403,7 +1559,8 @@ impl GameplayEngine {
                 | "copy_daily.addNum"
                 | "copyDaily.buyAtkNum"
                 | "acopy.buyAtkNum" => {
-                    let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let cid = parse_optional_positive_dto_u32(req.args.first(), "invalid_daily_copy")?
+                        .unwrap_or(1);
                     match parse_optional_positive_dto_u32(req.args.get(1), "invalid_buy_num") {
                         Err(code) => Err(code),
                         Ok(count_opt) => {
@@ -1425,13 +1582,17 @@ impl GameplayEngine {
                 }
                 "babeltower.getBagInfo" => Ok(self.babel_tower.get_bag_info(uid)),
                 "babeltower.setIdx" => {
-                    let floor = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let floor = parse_optional_positive_dto_u32(req.args.first(), "invalid_floor")?
+                        .unwrap_or(1);
+                    let idx = parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_idx")?
+                        .unwrap_or(1);
                     self.babel_tower.set_idx(uid, floor, idx)
                 }
                 "babeltower.attack" | "babeltower.enterLevel" => {
-                    let floor = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let floor = parse_optional_positive_dto_u32(req.args.first(), "invalid_floor")?
+                        .unwrap_or(1);
+                    let idx = parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_idx")?
+                        .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_tower
                         .attack(player, floor, idx, &mut self.copy, now_ts)
@@ -1441,13 +1602,17 @@ impl GameplayEngine {
                         })
                 }
                 "babeltower.passFloor" | "babeltower.pass" => {
-                    let floor = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let floor = parse_optional_nonneg_dto_u32(req.args.first(), "invalid_floor")?
+                        .unwrap_or(0);
                     self.babel_tower.pass_floor(uid, floor)
                 }
                 "babeltower.answer" => {
-                    let floor = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
-                    let idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(2);
-                    let choice = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let floor = parse_optional_nonneg_dto_u32(req.args.first(), "invalid_floor")?
+                        .unwrap_or(0);
+                    let idx = parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_idx")?
+                        .unwrap_or(2);
+                    let choice = parse_optional_nonneg_dto_u32(req.args.get(2), "invalid_choice")?
+                        .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_tower
                         .answer(player, floor, idx, choice, now_ts)
@@ -1457,8 +1622,10 @@ impl GameplayEngine {
                         })
                 }
                 "babeltower.specialEvent" => {
-                    let floor = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
-                    let idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(4);
+                    let floor = parse_optional_nonneg_dto_u32(req.args.first(), "invalid_floor")?
+                        .unwrap_or(0);
+                    let idx = parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_idx")?
+                        .unwrap_or(4);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_tower
                         .special_event(player, floor, idx, now_ts)
@@ -1493,8 +1660,14 @@ impl GameplayEngine {
                     }
                 }
                 "babeltower.receiveReward" => {
-                    let reward_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let target_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let reward_type = parse_optional_positive_dto_u32(
+                        req.args.first(),
+                        "invalid_reward_type",
+                    )?
+                    .unwrap_or(1);
+                    let target_id =
+                        parse_optional_positive_dto_u32(req.args.get(1), "invalid_reward_target")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_tower
                         .receive_reward(player, reward_type, target_id, now_ts)
@@ -1504,7 +1677,11 @@ impl GameplayEngine {
                         })
                 }
                 "babeltower.autoReceiveReward" => {
-                    let reward_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let reward_type = parse_optional_positive_dto_u32(
+                        req.args.first(),
+                        "invalid_reward_type",
+                    )?
+                    .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.babel_tower
                         .auto_receive_reward(player, reward_type, now_ts)
@@ -1525,12 +1702,14 @@ impl GameplayEngine {
                 | "dota.attackEliteTower"
                 | "purgatory.attack"
                 | "purgatory.attackPurgatory" => {
-                    let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let layer = parse_optional_positive_dto_u32(req.args.first(), "invalid_layer")?
+                        .unwrap_or(1);
                     self.dota_tower
                         .attack_ext(&self.players[&uid], layer, is_tm, &mut self.copy)
                 }
                 "dota.pass" | "dota.battleResult" | "dota.resultNormalTower" => {
-                    let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let layer = parse_optional_positive_dto_u32(req.args.first(), "invalid_layer")?
+                        .unwrap_or(1);
                     let is_win = req
                         .args
                         .get(2)
@@ -1546,7 +1725,8 @@ impl GameplayEngine {
                         })
                 }
                 "dota.passElite" | "dota.passEliteTower" => {
-                    let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let layer = parse_optional_positive_dto_u32(req.args.first(), "invalid_layer")?
+                        .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
                         .pass(player, 1, layer, true, now_ts)
@@ -1556,7 +1736,8 @@ impl GameplayEngine {
                         })
                 }
                 "purgatory.pass" | "purgatory.passPurgatory" => {
-                    let layer = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let layer = parse_optional_positive_dto_u32(req.args.first(), "invalid_layer")?
+                        .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
                         .pass(player, 2, layer, true, now_ts)
@@ -1682,7 +1863,9 @@ impl GameplayEngine {
                         })
                 }
                 "timeMachineDotaTop.recRankReward" => {
-                    let activity_day = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let activity_day =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "invalid_activity_day")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.dota_tower
                         .top_rec_rank_reward(player, activity_day, now_ts)
@@ -1708,7 +1891,9 @@ impl GameplayEngine {
                     Ok(AwakeCopyEngine::get_room_list())
                 }
                 "awakeCopy.quickBattle" | "awakeCopy.attack" => {
-                    let copy_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let copy_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.awake_copy
                         .quick_battle(player, copy_id, &mut self.copy, now_ts)
@@ -1741,8 +1926,12 @@ impl GameplayEngine {
                     Ok(self.world_boss_rebel.enter_rebel(&self.players[&uid]))
                 }
                 "rebel.attackRebel" | "rebel.attack" => {
-                    let rebel_id = req.args.first().and_then(DtoValue::as_u64).unwrap_or(1);
-                    let mode = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let rebel_id =
+                        parse_optional_positive_dto_u64(req.args.first(), "invalid_rebel_id")?
+                            .unwrap_or(1);
+                    let mode =
+                        parse_optional_positive_dto_u32(req.args.get(1), "invalid_attack_mode")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.world_boss_rebel
                         .attack_rebel(player, rebel_id, mode, &mut self.copy, now_ts)
@@ -1787,16 +1976,22 @@ impl GameplayEngine {
                     Ok(self.discover.get_reward_city(uid))
                 }
                 "discover.getDiscover" => {
-                    let city_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let city_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_city_id")?
+                            .unwrap_or(1);
                     Ok(self.discover.get_discover(uid, city_id))
                 }
                 "discover.attack" => {
-                    let city_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let city_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_city_id")?
+                            .unwrap_or(1);
                     self.discover
                         .attack(&self.players[&uid], city_id, &mut self.copy)
                 }
                 "discover.pass" => {
-                    let city_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let city_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_city_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.discover
                         .pass(player, city_id, now_ts)
@@ -1806,11 +2001,15 @@ impl GameplayEngine {
                         })
                 }
                 "discover.patrol" => {
-                    let city_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let city_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_city_id")?
+                            .unwrap_or(1);
                     self.discover.patrol(uid, city_id, now_ts)
                 }
                 "discover.receivePatrolReward" => {
-                    let city_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let city_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_city_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.discover
                         .receive_patrol_reward(player, city_id, now_ts)
@@ -1824,16 +2023,22 @@ impl GameplayEngine {
                 "devilCopy.getLoginInfo" => Ok(self.devil_copy.get_login_info(uid)),
                 "devilCopy.getInfo" => Ok(self.devil_copy.get_info(uid)),
                 "devilCopy.getCopy" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     Ok(self.devil_copy.get_copy(sid))
                 }
                 "devilCopy.attack" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     self.devil_copy
                         .attack(&self.players[&uid], sid, &mut self.copy)
                 }
                 "devilCopy.pass" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.devil_copy
                         .pass(player, sid, &mut self.copy, now_ts)
@@ -1861,16 +2066,22 @@ impl GameplayEngine {
                 "soaringCopy.getLoginInfo" => Ok(self.soaring_copy.get_login_info(uid)),
                 "soaringCopy.getInfo" => Ok(self.soaring_copy.get_info(uid)),
                 "soaringCopy.getCopy" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     Ok(self.soaring_copy.get_copy(sid))
                 }
                 "soaringCopy.attack" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     self.soaring_copy
                         .attack(&self.players[&uid], sid, &mut self.copy)
                 }
                 "soaringCopy.pass" => {
-                    let sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let sid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_copy_stage")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.soaring_copy
                         .pass(player, sid, &mut self.copy, now_ts)
@@ -1904,12 +2115,10 @@ impl GameplayEngine {
                     Ok(DtoValue::map([("ret", DtoValue::from("ok"))]))
                 }
                 rpc::ARENA_CHALLENGE => {
-                    let target_pos = req
-                        .args
-                        .get(1)
-                        .or_else(|| req.args.first())
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(1);
+                    let target_pos = parse_positive_id_arg_or_default(
+                        req.args.get(1).or_else(|| req.args.first()),
+                        1,
+                    );
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self
                         .arena
@@ -2043,7 +2252,9 @@ impl GameplayEngine {
                     ("my_fightCD", DtoValue::from(0u32)),
                 ])),
                 rpc::ARENA_FETCH_NUM_REWARD | "tmArena.fetchChallengeNumReward" => {
-                    let reward_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let reward_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_reward_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.arena
                         .fetch_challenge_num_reward(player, reward_id, now_ts)
@@ -2120,7 +2331,9 @@ impl GameplayEngine {
                     Ok(self.arena.tm_get_rank_history(uid, now_ts))
                 }
                 "timeMachineArena.recRankReward" | "tmArena.recRankReward" => {
-                    let activity_day = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let activity_day =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "invalid_activity_day")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.arena
                         .tm_rec_rank_reward(player, activity_day, now_ts)
@@ -2168,7 +2381,8 @@ impl GameplayEngine {
                         .get_info(&self.players[&uid], max_copy, max_dota))
                 }
                 "progress.receiveReward" => {
-                    let id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let id = parse_optional_positive_dto_u32(req.args.first(), "invalid_reward_id")?
+                        .unwrap_or(0);
                     let max_copy = self.copy.max_tm_copy_stage_id(uid);
                     let max_dota = self.dota_tower.max_normal_layer(uid);
                     let player = self.players.get_mut(&uid).unwrap();
@@ -2181,8 +2395,11 @@ impl GameplayEngine {
                 }
                 "timeMachineTreasureBox.getInfo" => Ok(self.tm_treasure_box.get_info(uid)),
                 "timeMachineTreasureBox.openBox" => {
-                    let box_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let explicit_count = req.args.get(1).and_then(DtoValue::as_u32);
+                    let box_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_id")?
+                            .unwrap_or(1);
+                    let explicit_count =
+                        parse_optional_positive_dto_u32(req.args.get(1), "invalid_open_count")?;
                     let player = self.players.get_mut(&uid).unwrap();
                     self.tm_treasure_box
                         .open_box(player, box_id, explicit_count, now_ts)
@@ -2192,12 +2409,16 @@ impl GameplayEngine {
                         })
                 }
                 "timeMachineTreasureBox.boxLevelUp" => {
-                    let box_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let box_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_id")?
+                            .unwrap_or(1);
                     self.tm_treasure_box.box_level_up(uid, box_id)
                 }
                 "heroBook.getInfo" => Ok(self.hero_book.get_info(&self.players[&uid])),
                 "heroBook.activate" => {
-                    let htid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let htid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_hero_id")?
+                            .unwrap_or(0);
                     self.hero_book.activate(uid, htid)
                 }
                 "crossGuildWar.getTaskInfo" => Ok(self.super_map_tasks.get_task_info(uid)),
@@ -2225,11 +2446,15 @@ impl GameplayEngine {
                     Ok(ret)
                 }
                 "crossGuildWar.preMarch" => {
-                    let target = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_301);
+                    let target =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_target")?
+                            .unwrap_or(100_301);
                     Ok(self.super_map.pre_march(uid, target))
                 }
                 "crossGuildWar.march" => {
-                    let target = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_301);
+                    let target =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_target")?
+                            .unwrap_or(100_301);
                     let (ret, pushes) = self.super_map.march(uid, target, now_ts);
                     client_pushes.extend(pushes);
                     Ok(ret)
@@ -2250,7 +2475,9 @@ impl GameplayEngine {
                     Ok(ret)
                 }
                 "crossGuildWar.challenge" => {
-                    let target_uid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let target_uid =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "invalid_target_uid")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     let (ret, pushes) =
                         self.super_map
@@ -2281,12 +2508,11 @@ impl GameplayEngine {
                     .super_map
                     .get_promoted(&self.players[&uid], &self.players)),
                 "crossGuildWar.getJointMemberList" => {
-                    let gid = req
-                        .args
-                        .get(1)
-                        .or_else(|| req.args.first())
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(0);
+                    let gid = parse_optional_nonneg_dto_u64(
+                        req.args.get(1).or_else(|| req.args.first()),
+                        "invalid_guild_id",
+                    )?
+                    .unwrap_or(0);
                     Ok(self.super_map.get_joint_member_list(
                         gid,
                         &self.players[&uid],
@@ -2297,8 +2523,12 @@ impl GameplayEngine {
                     .super_map
                     .get_guild_battle_log(&self.players[&uid], &self.players)),
                 "crossGuildWar.receiveGuildGift" => {
-                    let prod_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let gift_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                    let prod_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_product_id")?
+                            .unwrap_or(1);
+                    let gift_idx =
+                        parse_optional_nonneg_dto_u32(req.args.get(1), "invalid_gift_idx")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.super_map
                         .receive_guild_gift(player, prod_id, gift_idx, now_ts)
@@ -2330,13 +2560,17 @@ impl GameplayEngine {
                     ))
                 }
                 "crossGuild.applyGuild" => {
-                    let gid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let gid =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "invalid_guild_id")?
+                            .unwrap_or(0);
                     Ok(self
                         .cross_guild
                         .apply_guild(&self.players[&uid], gid, now_ts))
                 }
                 "crossGuild.cancelApply" => {
-                    let gid = req.args.first().and_then(DtoValue::as_u64).unwrap_or(0);
+                    let gid =
+                        parse_optional_nonneg_dto_u64(req.args.first(), "invalid_guild_id")?
+                            .unwrap_or(0);
                     Ok(self.cross_guild.cancel_apply(uid, gid))
                 }
                 "crossGuild.createGuild" => {
@@ -2431,7 +2665,9 @@ impl GameplayEngine {
                 }
                 "crossGuild.refuseAllApply" => Ok(self.cross_guild.refuse_all_apply(uid)),
                 "crossGuild.kickMember" => {
-                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_sid =
+                        parse_optional_nonneg_dto_u32(req.args.first(), "invalid_server_id")?
+                            .unwrap_or(0);
                     let target_pid = dto_to_key_string(req.args.get(1));
                     let (ret, pushes) = self.cross_guild.kick_member(
                         uid,
@@ -2445,9 +2681,13 @@ impl GameplayEngine {
                     Ok(ret)
                 }
                 "crossGuild.setMemberType" => {
-                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_sid =
+                        parse_optional_nonneg_dto_u32(req.args.first(), "invalid_server_id")?
+                            .unwrap_or(0);
                     let target_pid = dto_to_key_string(req.args.get(1));
-                    let new_type = req.args.get(2).and_then(DtoValue::as_u32).unwrap_or(3);
+                    let new_type =
+                        parse_optional_positive_dto_u32(req.args.get(2), "invalid_member_type")?
+                            .unwrap_or(3);
                     Ok(self.cross_guild.set_member_type(
                         uid,
                         target_sid,
@@ -2457,7 +2697,9 @@ impl GameplayEngine {
                     ))
                 }
                 "crossGuild.transPresident" => {
-                    let target_sid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(0);
+                    let target_sid =
+                        parse_optional_nonneg_dto_u32(req.args.first(), "invalid_server_id")?
+                            .unwrap_or(0);
                     let target_pid = dto_to_key_string(req.args.get(1));
                     Ok(self.cross_guild.trans_president(
                         uid,
@@ -2497,13 +2739,17 @@ impl GameplayEngine {
                     Ok(self.cross_guild.modify_qq(uid, &qq))
                 }
                 "crossGuild.modifyIcon" => {
-                    let icon_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let icon_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_icon_id")?
+                            .unwrap_or(1);
                     let ret = self.cross_guild.modify_icon(uid, icon_id);
                     self.cross_guild.sync_players(&mut self.players);
                     Ok(ret)
                 }
                 "crossGuild.contribute" => {
-                    let build_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let build_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_build_type")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.cross_guild
                         .contribute(player, build_type, now_ts)
@@ -2513,7 +2759,9 @@ impl GameplayEngine {
                         })
                 }
                 "crossGuild.getReward" => {
-                    let box_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let box_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.cross_guild
                         .get_reward(player, box_type, now_ts)
@@ -2528,7 +2776,9 @@ impl GameplayEngine {
                 "crossGuildNameActivity.recReward" => Ok(DtoValue::from("close")),
                 "crossGuildTech.getInfo" => Ok(self.cross_guild.get_tech_info(uid)),
                 "crossGuildTech.levelUp" => {
-                    let tech_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let tech_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_tech_id")?
+                            .unwrap_or(1);
                     Ok(self.cross_guild.tech_level_up(uid, tech_id))
                 }
                 "cGCBBoss.getBaseInfo" | "CGCBBoss.getBaseInfo" => Ok(DtoValue::from("close")),
@@ -2553,7 +2803,9 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SIGN_GAIN_ACC => {
-                    let req_days = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let req_days =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_sign_days")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.sign_online
                         .gain_acc_sign_reward(player, req_days, now_ts)
@@ -2563,7 +2815,9 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SIGN_GAIN_VIP => {
-                    let req_vip = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let req_vip =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_vip_level")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.sign_online
                         .gain_vip_sign_reward(player, req_vip, now_ts)
@@ -2573,7 +2827,11 @@ impl GameplayEngine {
                         })
                 }
                 rpc::SIGN_GAIN_RECHARGE => {
-                    let tier = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let tier = parse_optional_positive_dto_u32(
+                        req.args.first(),
+                        "invalid_recharge_sign_tier",
+                    )?
+                    .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.sign_online
                         .gain_recharge_sign_reward(player, tier, now_ts)
@@ -2587,11 +2845,9 @@ impl GameplayEngine {
                 }
                 rpc::SUPER_CHECKIN_SIGN | "superSign.sign" => {
                     let default_day = (((now_ts / 86_400) % 30) + 1) as u32;
-                    let day = req
-                        .args
-                        .first()
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(default_day);
+                    let day =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_day")?
+                            .unwrap_or(default_day);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.sign_online
                         .super_checkin_sign(player, day, now_ts)
@@ -2613,7 +2869,9 @@ impl GameplayEngine {
                     Ok(self.sign_online.get_online_info(&self.players[&uid]))
                 }
                 rpc::ONLINE_FETCH | rpc::OPEN_ONLINE_RECEIVE | "online.fetchOnlineReward" | "online.recv" => {
-                    let tier_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let tier_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_online_tier")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.sign_online
                         .fetch_online_reward(player, tier_id, now_ts)
@@ -2626,7 +2884,9 @@ impl GameplayEngine {
                     Ok(self.daily_task.get_info(&self.players[&uid]))
                 }
                 "dailytask.receiveTask" | "dailytask.complete" | "dailytask.getTaskPrize" => {
-                    let task_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let task_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_task_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.daily_task
                         .receive_task(player, task_id, now_ts)
@@ -2636,7 +2896,9 @@ impl GameplayEngine {
                         })
                 }
                 "dailytask.receiveActivePoint" | "dailytask.fetchReward" | "dailytask.receiveActivePrize" => {
-                    let score = req.args.first().and_then(DtoValue::as_u32).unwrap_or(20);
+                    let score =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_active_score")?
+                            .unwrap_or(20);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.daily_task
                         .receive_active_point(player, score, now_ts)
@@ -2658,7 +2920,9 @@ impl GameplayEngine {
                     Ok(self.daily_task.get_all_main_tasks(uid))
                 }
                 "task.completeMainTask" | "task.complete" => {
-                    let tid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let tid =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_task_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.daily_task
                         .complete_main_task(player, tid, now_ts)
@@ -2674,7 +2938,11 @@ impl GameplayEngine {
                     Ok(self.achievements.get_point_reward_info(uid))
                 }
                 "achievements.receiveAchievementPrize" | "achievements.receivePrize" | "achievements.fetchPrize" => {
-                    let aid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let aid = parse_optional_positive_dto_u32(
+                        req.args.first(),
+                        "invalid_achievement_id",
+                    )?
+                    .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.achievements
                         .receive_achievement_prize(player, aid, now_ts)
@@ -2684,7 +2952,9 @@ impl GameplayEngine {
                         })
                 }
                 "achievements.receiveAchievementPointPrize" | "achievements.receivePointPrize" => {
-                    let box_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let box_id =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_box_id")?
+                            .unwrap_or(1);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.achievements
                         .receive_achievement_point_prize(player, box_id, now_ts)
@@ -2705,8 +2975,12 @@ impl GameplayEngine {
                 }
                 "recoverReward.getInfo" => Ok(self.find_back.get_info(&self.players[&uid], now_ts)),
                 "recoverReward.recover" => {
-                    let recover_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                    let id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let recover_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_recover_type")?
+                            .unwrap_or(1);
+                    let id =
+                        parse_optional_positive_dto_u32(req.args.get(1), "invalid_recover_id")?
+                            .unwrap_or(0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.find_back
                         .recover(player, recover_type, id, now_ts)
@@ -2716,7 +2990,9 @@ impl GameplayEngine {
                         })
                 }
                 "recoverReward.recoverAll" => {
-                    let recover_type = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let recover_type =
+                        parse_optional_positive_dto_u32(req.args.first(), "invalid_recover_type")?
+                            .unwrap_or(1);
                     let ids = dto_to_u32_vec(req.args.get(1));
                     let player = self.players.get_mut(&uid).unwrap();
                     self.find_back
@@ -2730,6 +3006,7 @@ impl GameplayEngine {
 
                 _ => Err("unsupported_method"),
             }
+            })()
         };
 
         if is_tm {
