@@ -1696,23 +1696,28 @@ impl CopyCampaignEngine {
     }
 
     fn add_player_exp_with_level_up(player: &mut PlayerState, exp_gain: u64) {
-        player.exp = player.exp.saturating_add(exp_gain);
-        while player.level < 200 {
-            let threshold = u64::from(player.level.max(1)) * 200;
-            if player.exp >= threshold {
-                player.exp = 0;
-                player.level = (player.level + 1).min(200);
-            } else {
-                break;
+        player.level = player.level.clamp(1, 200);
+        if let Some(curve) = gserver_data::exp_curve_by_id(1) {
+            let min_exp = curve.total_exp_for_level(player.level);
+            player.exp = player.exp.max(min_exp).saturating_add(exp_gain);
+            player.level = curve.level_from_total_exp(player.exp, player.level).min(200);
+        } else {
+            player.exp = player.exp.saturating_add(exp_gain);
+            while player.level < 200 {
+                let threshold = u64::from(player.level.max(1)) * 200;
+                if player.exp >= threshold {
+                    player.level = (player.level + 1).min(200);
+                } else {
+                    break;
+                }
             }
-        }
-        if player.level >= 200 {
-            player.exp = 0;
         }
         let main_hid = player.roster.formation[0];
         if let Some(mh) = player.roster.heroes.get_mut(&main_hid) {
-            if mh.level != player.level {
-                mh.level = player.level;
+            let level_changed = mh.level != player.level;
+            mh.level = player.level;
+            mh.exp = player.exp;
+            if level_changed {
                 mh.recalculate_stats();
             }
         }
@@ -10402,21 +10407,31 @@ mod unit_tests {
 
     #[test]
     fn test_copy_sweep_triggers_level_up_matching_copy_pass() {
+        let curve = gserver_data::exp_curve_by_id(1).expect("protagonist exp curve 1");
+        let base_exp_11 = curve.total_exp_for_level(11);
+
         let mut p = PlayerState::new(9202, "SweepHero", 1);
         p.level = 11;
-        p.exp = 660;
+        p.exp = base_exp_11;
         p.execution = 300;
         let main_hid = p.roster.formation[0];
-        p.roster.heroes.get_mut(&main_hid).unwrap().level = 11;
-        p.roster.heroes.get_mut(&main_hid).unwrap().recalculate_stats();
+        {
+            let mh = p.roster.heroes.get_mut(&main_hid).unwrap();
+            mh.level = 11;
+            mh.exp = base_exp_11;
+            mh.recalculate_stats();
+        }
         let ff_before = p.fight_force();
 
         let mut copy = CopyCampaignEngine::new();
         assert!(copy.attack_stage(&p, 1001, 100101, false).is_ok());
         assert!(copy.pass_stage(&mut p, 1001, 100101, TS).is_ok());
-        // After 1 pass at lv=11, exp = 660 + 660 = 1320 (< 2200)
-        assert_eq!(p.level, 11);
-        assert_eq!(p.exp, 1320);
+        // After 1 pass at lv=11, cumulative exp increases by 660.
+        let exp_after_one = base_exp_11 + 660;
+        let lv_after_one = curve.level_from_total_exp(exp_after_one, 11).min(200);
+        assert_eq!(p.level, lv_after_one);
+        assert_eq!(p.exp, exp_after_one);
+        assert_eq!(p.roster.heroes[&main_hid].exp, exp_after_one);
 
         // Build an identical shadow player and run 10 manual copy.pass calls to assert exact parity.
         let mut p_pass = p.clone();
@@ -10426,30 +10441,37 @@ mod unit_tests {
         p_pass.level = p.level;
         p_pass.exp = p.exp;
         p_pass.execution = p.execution;
-        p_pass.roster.heroes.get_mut(&main_hid).unwrap().level = p.roster.heroes[&main_hid].level;
-        p_pass.roster.heroes.get_mut(&main_hid).unwrap().recalculate_stats();
+        {
+            let mh = p_pass.roster.heroes.get_mut(&main_hid).unwrap();
+            mh.level = p.roster.heroes[&main_hid].level;
+            mh.exp = p.roster.heroes[&main_hid].exp;
+            mh.recalculate_stats();
+        }
         for i in 0..10 {
             assert!(copy_pass.attack_stage(&p_pass, 1001, 100101, false).is_ok());
             assert!(copy_pass.pass_stage(&mut p_pass, 1001, 100101, TS + 1 + i).is_ok());
         }
 
-        // 10 sweeps should cross lv=11 -> lv=12 -> lv=13 -> lv=14 matching 10 pass_stage calls.
+        // 10 sweeps should advance level & cumulative EXP matching 10 pass_stage calls.
         let (sweep_ret, pushes) = copy.sweep_stage_ext(&mut p, 1001, 100101, 10, TS + 1, false).unwrap();
         assert_eq!(sweep_ret.as_array().unwrap().len(), 10);
+        let expected_exp = p_pass.exp;
+        let expected_lv = curve.level_from_total_exp(expected_exp, lv_after_one).min(200);
         assert!(p.level > 11, "sweep must advance level past 11, got {}", p.level);
-        assert_eq!(p.level, 14);
-        assert_eq!(p.exp, 0);
+        assert_eq!(p.level, expected_lv);
+        assert_eq!(p.exp, expected_exp);
         assert_eq!(p.level, p_pass.level);
         assert_eq!(p.exp, p_pass.exp);
-        assert_eq!(p.roster.heroes[&main_hid].level, 14);
+        assert_eq!(p.roster.heroes[&main_hid].level, expected_lv);
+        assert_eq!(p.roster.heroes[&main_hid].exp, expected_exp);
         assert!(p.fight_force() > ff_before);
 
         let user_push = pushes
             .iter()
             .find(|pk| pk.callback_name == "user.updateUser")
             .expect("user.updateUser push");
-        assert_eq!(user_push.ret.get("level").and_then(DtoValue::as_u32), Some(14));
-        assert_eq!(user_push.ret.get("exp").and_then(DtoValue::as_u64), Some(0));
+        assert_eq!(user_push.ret.get("level").and_then(DtoValue::as_u32), Some(expected_lv));
+        assert_eq!(user_push.ret.get("exp").and_then(DtoValue::as_u64), Some(expected_exp));
         assert!(user_push.ret.get("fight_force").and_then(DtoValue::as_u64).unwrap() > ff_before);
     }
 

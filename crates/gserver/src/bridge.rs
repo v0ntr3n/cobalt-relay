@@ -262,7 +262,10 @@ pub fn profile_to_gameplay_state_with_store(
     let mut gp = GameplayPlayer::new(profile.uid, profile.uname.clone(), profile.utid);
     gp.pid = profile.pid.clone();
     gp.level = profile.level.max(1);
-    gp.exp = profile.exp;
+    let min_player_exp = gserver_data::exp_curve_by_id(1)
+        .map(|c| c.total_exp_for_level(gp.level))
+        .unwrap_or(0);
+    gp.exp = profile.exp.max(min_player_exp);
     gp.vip = profile.vip;
     gp.vip_exp = profile.vip_exp;
     gp.is_recharge = profile.is_recharge;
@@ -358,7 +361,17 @@ pub fn profile_to_gameplay_state_with_store(
         if let Some(tpl) = gserver_data::hero_by_htid(hero.htid) {
             gh.quality = u32::from(tpl.init_quality);
         }
-        gh.exp = hero.exp;
+        let hero_curve_id = if hero.htid <= 36 {
+            1
+        } else {
+            gserver_data::hero_by_htid(hero.htid)
+                .map(|h| h.exp_curve_id)
+                .unwrap_or(2)
+        };
+        let min_hero_exp = gserver_data::exp_curve_by_id(hero_curve_id)
+            .map(|c| c.total_exp_for_level(gh.level))
+            .unwrap_or(0);
+        gh.exp = hero.exp.max(min_hero_exp);
         gh.evolve_level = hero.evolve_level;
         gh.upgrade_level = hero.upgrade_level;
         gh.awake_rank = hero.awake_rank;

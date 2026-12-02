@@ -660,12 +660,23 @@ impl HeroInstance {
         let pdef = 110 * q_mult + lv * 28 * q_mult;
         let mdef = 110 * q_mult + lv * 28 * q_mult;
         let speed = 100 + q_mult * 15 + lv * 2;
+        let lv_clamped = level.max(1);
+        let curve_id = if htid <= 36 {
+            1
+        } else {
+            gserver_data::hero_by_htid(htid)
+                .map(|h| h.exp_curve_id)
+                .unwrap_or(2)
+        };
+        let init_exp = gserver_data::exp_curve_by_id(curve_id)
+            .map(|c| c.total_exp_for_level(lv_clamped))
+            .unwrap_or(0);
         let resolved_skills = gserver_data::resolve_hero_battle_skills_with_awake(htid, awake_rank);
         Self {
             hid,
             htid,
-            level: level.max(1),
-            exp: 0,
+            level: lv_clamped,
+            exp: init_exp,
             evolve_level: 0,
             upgrade_level: 0,
             awake_rank,

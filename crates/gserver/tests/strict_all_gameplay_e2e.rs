@@ -2023,10 +2023,24 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
         "prize_already_claimed"
     );
 
+    let exp_curve = gserver_data::exp_curve_by_id(1).expect("protagonist exp curve 1");
+    let mut expected_lv = 35u32;
+    let mut expected_exp = exp_curve.total_exp_for_level(expected_lv);
+    for _ in 0..5 {
+        expected_exp = expected_exp.saturating_add(u64::from(expected_lv) * 60);
+        expected_lv = exp_curve.level_from_total_exp(expected_exp, expected_lv).min(200);
+    }
+
     let mid_user = client_a.call_rpc("user.getUser", vec![], false).ret;
     assert_eq!(mid_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 30));
-    assert_eq!(mid_user.get_field("level").and_then(Value::as_i64), Some(36));
-    assert_eq!(mid_user.get_field("exp").and_then(Value::as_i64), Some(2160));
+    assert_eq!(
+        mid_user.get_field("level").and_then(Value::as_i64),
+        Some(i64::from(expected_lv))
+    );
+    assert_eq!(
+        mid_user.get_field("exp").and_then(Value::as_i64),
+        Some(expected_exp as i64)
+    );
     assert_eq!(
         parse_copper(&mid_user) as i64,
         pre_copper + 1750 + 2000 + 2250 + 2750 + 3000
@@ -2133,8 +2147,14 @@ fn issue_3_flow_a_copy_battle_and_flow_b_act_star_gift_claim_live_e2e() {
     );
     let cold_user = cold_client.call_rpc("user.getUser", vec![], false).ret;
     assert_eq!(cold_user.get_field("execution").and_then(Value::as_i64), Some(pre_exec - 30));
-    assert_eq!(cold_user.get_field("level").and_then(Value::as_i64), Some(36));
-    assert_eq!(cold_user.get_field("exp").and_then(Value::as_i64), Some(2160));
+    assert_eq!(
+        cold_user.get_field("level").and_then(Value::as_i64),
+        Some(i64::from(expected_lv))
+    );
+    assert_eq!(
+        cold_user.get_field("exp").and_then(Value::as_i64),
+        Some(expected_exp as i64)
+    );
     assert_eq!(cold_user.get_field("gold").and_then(Value::as_i64), Some(pre_star_gold + 188 + 588));
 
     let cold_copy_list = cold_client.call_rpc("copy.getList", vec![Value::Int(1)], false).ret;
@@ -9986,9 +10006,10 @@ fn m4_t3_challenger_3_cross_feature_defects_regression_strict_all() {
             "ok"
         );
     }
+    let exp_curve = gserver_data::exp_curve_by_id(1).expect("protagonist exp curve 1");
     let pre_sweep = b_client.call_rpc("user.getUser", vec![], false).ret;
     let lv_pre = pre_sweep.get_field("level").and_then(Value::as_i64).unwrap();
-    assert_eq!(lv_pre, 11);
+    assert!(lv_pre > 10, "5 copy.pass calls must level up past 10, got {lv_pre}");
     let sweep_res = b_client.call_rpc(
         "copy.sweep",
         vec![Value::Int(1001), Value::Int(100_101), Value::Int(10), Value::Int(1)],
@@ -10002,10 +10023,11 @@ fn m4_t3_challenger_3_cross_feature_defects_regression_strict_all() {
         lv_post > lv_pre,
         "copy.sweep must advance level past {lv_pre}, got lv={lv_post} exp={exp_post}"
     );
+    let min_exp_post = exp_curve.total_exp_for_level(lv_post as u32) as i64;
+    let next_exp_post = exp_curve.total_exp_for_level((lv_post + 1) as u32) as i64;
     assert!(
-        exp_post < lv_post * 200,
-        "exp={exp_post} must not overflow level={lv_post} threshold ({})",
-        lv_post * 200
+        exp_post >= min_exp_post && exp_post < next_exp_post,
+        "cumulative exp={exp_post} must lie in [{min_exp_post}, {next_exp_post}) for level={lv_post}"
     );
 
     drop(vic_client);

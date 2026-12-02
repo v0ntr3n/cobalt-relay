@@ -1436,7 +1436,7 @@ fn build_eight_years_info(profile: &PlayerProfile, now_ts: u64) -> Value {
     let lucky_num = obj_u64(&m, "lucky_num", 3) as i32;
     let lucky_daily_rw = obj_bool(&m, "lucky_daily_reward", false);
     let lucky_total = obj_u64(&m, "lucky_ticket_total", 5) as i32;
-    let lucky_rw_map = player_json_to_amf3(&PlayerJson::Object(obj_nested(&m, "lucky_reawrd")));
+    let lucky_rw_map = player_json_to_amf3(&PlayerJson::Object(obj_nested(&m, "lucky_reward")));
     let year_score = obj_u64(&m, "year_score", 100) as i32;
     let year_ex = player_json_to_amf3(&PlayerJson::Object(obj_nested(&m, "year_exchange_info")));
     let dinner_score = obj_u64(&m, "dinner_score", 50) as i32;
@@ -1469,10 +1469,10 @@ fn build_eight_years_info(profile: &PlayerProfile, now_ts: u64) -> Value {
     }
 
     Value::map([
-        ("act_day", Value::Int(7)),
+        ("act_day", Value::Int(1)),
         (
             "sign",
-            Value::map([("act_day", Value::Int(7)), ("sign_info", sign_info)]),
+            Value::map([("act_day", Value::Int(1)), ("sign_info", sign_info)]),
         ),
         (
             "edict",
@@ -1495,7 +1495,7 @@ fn build_eight_years_info(profile: &PlayerProfile, now_ts: u64) -> Value {
             "lucky_reward",
             Value::map([
                 ("lucky_ticket_total", Value::Int(lucky_total)),
-                ("lucky_reawrd", lucky_rw_map),
+                ("lucky_reward", lucky_rw_map),
             ]),
         ),
         (
@@ -5083,7 +5083,7 @@ pub fn try_handle_event_or_pay_rpc(
         }
 
         "activity8Years.getDinnerTotalScore" => Some(Ok(PlayerRpcSuccess {
-            ret: Value::Int(10_050),
+            ret: Value::map([("total_score", Value::Int(10_050))]),
             caller_pushes: Vec::new(),
             peer_pushes: Vec::new(),
             refresh_roles_pid: None,
@@ -5132,11 +5132,21 @@ pub fn try_handle_event_or_pay_rpc(
                 pushes.push(bp);
             }
             pushes.push(build_user_update_env(updated, is_tm, now_i64));
-            Some(Ok(PlayerRpcSuccess {
-                ret: Value::map([
+            let ret = if m == "activity8Years.luckyLottery" {
+                Value::dense_array(vec![Value::dense_array(vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Int(3),
+                ])])
+            } else {
+                Value::map([
                     ("ret", Value::String("ok".into())),
+                    ("pos_id", Value::map([("1", Value::Int(1))])),
                     ("reward", triplets_to_amf3(&[(4, 16_012, 1), (4, 22_102, 2)])),
-                ]),
+                ])
+            };
+            Some(Ok(PlayerRpcSuccess {
+                ret,
                 caller_pushes: pushes,
                 peer_pushes: Vec::new(),
                 refresh_roles_pid: None,

@@ -543,14 +543,29 @@ pub struct HeroInstance {
 }
 
 impl HeroInstance {
+    pub fn min_total_exp_for_level(htid: u32, level: u32) -> u64 {
+        let curve_id = if htid <= 36 {
+            1
+        } else {
+            gserver_data::hero_by_htid(htid)
+                .map(|h| h.exp_curve_id)
+                .unwrap_or(2)
+        };
+        gserver_data::exp_curve_by_id(curve_id)
+            .map(|c| c.total_exp_for_level(level.max(1)))
+            .unwrap_or(0)
+    }
+
     pub fn new(hid: u64, htid: u32, level: u32) -> Self {
+        let level = level.max(1);
+        let exp = Self::min_total_exp_for_level(htid, level);
         Self {
             hid,
             htid,
             dress_id: 0,
             skin_id: 0,
-            level: level.max(1),
-            exp: 0,
+            level,
+            exp,
             evolve_level: 0,
             upgrade_level: 0,
             destiny: 0,
@@ -613,9 +628,12 @@ impl HeroInstance {
         m.insert("htid".into(), JsonValue::from(self.htid));
         m.insert("dress_id".into(), JsonValue::from(self.dress_id));
         m.insert("skin_id".into(), JsonValue::from(self.skin_id));
+        let exp = self
+            .exp
+            .max(Self::min_total_exp_for_level(self.htid, self.level));
         m.insert("level".into(), JsonValue::from(self.level));
-        m.insert("exp".into(), JsonValue::from(self.exp));
-        m.insert("soul".into(), JsonValue::from(self.exp));
+        m.insert("exp".into(), JsonValue::from(exp));
+        m.insert("soul".into(), JsonValue::from(exp));
         m.insert("evolve_level".into(), JsonValue::from(self.evolve_level));
         m.insert("upgrade_level".into(), JsonValue::from(self.upgrade_level));
         m.insert("destiny".into(), JsonValue::from(self.destiny));
@@ -968,6 +986,10 @@ impl PlayerProfile {
         };
         let resolved_server_id = parse_server_id_from_group(&resolved_group, starter.server_id);
 
+        let init_lv = starter.initial_level.max(1);
+        let init_exp = gserver_data::exp_curve_by_id(1)
+            .map(|c| c.total_exp_for_level(init_lv))
+            .unwrap_or(0);
         let mut profile = Self {
             uid,
             pid: pid.into(),
@@ -976,8 +998,8 @@ impl PlayerProfile {
             uname: trimmed.to_string(),
             utid,
             protagonist_hid,
-            level: starter.initial_level.max(1),
-            exp: 0,
+            level: init_lv,
+            exp: init_exp,
             vip: starter.initial_vip,
             vip_exp: starter.initial_vip_exp,
             fc: 0,
@@ -1387,9 +1409,13 @@ impl PlayerProfile {
         m.insert("uname".into(), JsonValue::from(self.uname.clone()));
         m.insert("utid".into(), JsonValue::from(self.utid));
         m.insert("htid".into(), JsonValue::from(self.utid));
+        let min_exp = gserver_data::exp_curve_by_id(1)
+            .map(|c| c.total_exp_for_level(self.level.max(1)))
+            .unwrap_or(0);
+        let exp = self.exp.max(min_exp);
         m.insert("level".into(), JsonValue::from(self.level));
-        m.insert("exp".into(), JsonValue::from(self.exp));
-        m.insert("exp_num".into(), JsonValue::from(self.exp));
+        m.insert("exp".into(), JsonValue::from(exp));
+        m.insert("exp_num".into(), JsonValue::from(exp));
         m.insert("vip".into(), JsonValue::from(self.vip));
         m.insert("vip_exp".into(), JsonValue::from(self.vip_exp));
 
