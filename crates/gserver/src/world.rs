@@ -340,10 +340,12 @@ impl ServerWorld {
             }
         };
 
+        let (norm_world_method, req_is_tm) = normalize_player_method(&req.method);
+
         // ------------------------------------------------------------------
         // Stage A: Pre-Login & Character Creation Handshake
         // ------------------------------------------------------------------
-        match req.method.as_str() {
+        match norm_world_method.as_str() {
             "user.login" => {
                 let login_tbl = req.args.first();
                 let pid = login_tbl
@@ -403,6 +405,9 @@ impl ServerWorld {
                     group_id
                 };
                 session.session_token = tok.clone();
+                if req_is_tm {
+                    session.is_tm = true;
+                }
 
                 let env = S2cEnvelope::ok_response(&req.callback_name, Value::String("ok".into()))
                     .with_token(tok)
@@ -417,6 +422,9 @@ impl ServerWorld {
                 let Some(ref pid) = session.authenticated_pid else {
                     return Self::err_reply(req, "not_authenticated", now_i64);
                 };
+                if req_is_tm {
+                    session.is_tm = true;
+                }
                 let ret_val = match guard.store.get_player_for_account(pid, &session.group_id) {
                     Some(profile) => player_json_to_amf3(&profile.to_vnsg2_user_before_login()),
                     None => Value::empty_array(),
@@ -425,6 +433,9 @@ impl ServerWorld {
             }
 
             "user.getRandomName" => {
+                if req_is_tm {
+                    session.is_tm = true;
+                }
                 let count = req
                     .args
                     .first()
@@ -513,6 +524,9 @@ impl ServerWorld {
                             Ok(())
                         });
                         self.refresh_mapi_roles(&guard.store, &pid);
+                        if req_is_tm {
+                            session.is_tm = true;
+                        }
                         return Self::ok_reply(
                             req,
                             session,
@@ -545,6 +559,9 @@ impl ServerWorld {
                     Ok(status_str) => {
                         if status_str == "ok" {
                             session.logged_in_uid = Some(resolved_uid);
+                            if req_is_tm {
+                                session.is_tm = true;
+                            }
                             if !guard.gameplay.players.contains_key(&resolved_uid) {
                                 let prof_opt = guard.store.get_player(resolved_uid).cloned();
                                 if let Some(prof) = prof_opt {
@@ -585,12 +602,8 @@ impl ServerWorld {
                 }
             }
 
-            "imperialcity.login"
-            | "tmImperialcity.login"
-            | "crossGuildWar.login"
-            | "tmCrossGuildWar.login" => {
-                let is_super_map = req.method.ends_with("CrossGuildWar.login")
-                    || req.method == "crossGuildWar.login";
+            "imperialcity.login" | "crossGuildWar.login" => {
+                let is_super_map = norm_world_method == "crossGuildWar.login";
                 let server_id_str = req
                     .args
                     .first()
@@ -689,7 +702,7 @@ impl ServerWorld {
                     guard.token_seq += 1;
                     session.session_token = format!("tok_{}", guard.token_seq);
                 }
-                if req.method.starts_with("tm") {
+                if req_is_tm || req.method.starts_with("tm") {
                     session.is_tm = true;
                 }
                 let ret_val = if is_super_map {
@@ -708,6 +721,9 @@ impl ServerWorld {
             }
 
             "user.stat" | "user.guideEvent" => {
+                if req_is_tm {
+                    session.is_tm = true;
+                }
                 return Self::ok_reply(req, session, Value::String("ok".into()), now_i64);
             }
 
@@ -721,7 +737,6 @@ impl ServerWorld {
             return Self::err_reply(req, "user_not_logged_in", now_i64);
         };
 
-        let (norm_world_method, req_is_tm) = normalize_player_method(&req.method);
         if req_is_tm || req.method.starts_with("timeMachine") {
             session.is_tm = true;
         } else if req.method == "user.getUser" {

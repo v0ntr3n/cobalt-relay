@@ -8410,3 +8410,345 @@ fn strict_e2e_iter6_ranklist_formation_s162_and_cross_guild_wal() {
     drop(mem_m2);
     server2.shutdown();
 }
+
+#[test]
+fn strict_e2e_iter9_tm_reconnect_mixed_pure_and_ping_liveness() {
+    let dir = TempDirGuard::new("iter9_tm_reconnect");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start iter9 TM reconnect server");
+
+    // 0. Unauthenticated pre-auth guards for tmUser.* Stage A & Stage B methods
+    {
+        let mut unauth = StrictWireClient::connect(server.tcp_addr);
+        let pre_ubl = unauth.call_rpc("tmUser.getUserBeforLogin", vec![], false);
+        assert_eq!(pre_ubl.err, "not_authenticated");
+        let pre_ulog = unauth.call_rpc("tmUser.userLogin", vec![Value::Int(1)], false);
+        assert_eq!(pre_ulog.err, "not_authenticated");
+        let pre_get = unauth.call_rpc("tmUser.getUser", vec![], false);
+        assert_eq!(pre_get.err, "user_not_logged_in");
+        let pre_enter = unauth.call_rpc("tmUser.enter", vec![], false);
+        assert_eq!(pre_enter.err, "user_not_logged_in");
+    }
+
+    // 1. Socket A: create character, enter TM mode via `tmUser.enter`, then disconnect
+    let (mut client_a, uid, pid) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter9_tm_reconn_user",
+        "game2900161",
+        "TmReconnHero",
+    );
+    let tm_enter_a = client_a.call_rpc("tmUser.enter", vec![], false);
+    assert_eq!(tm_enter_a.err, "ok");
+    assert_eq!(
+        tm_enter_a.ret.get_field("ret").and_then(Value::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        tm_enter_a.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+    drop(client_a);
+
+    // Keep an online peer observer to verify Socket B re-binds its peer stream on `tmUser.userLogin`
+    let (mut peer_obs, _, _) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter9_tm_reconn_peer",
+        "game2900161",
+        "TmPeerObs",
+    );
+
+    // 2. Socket B: Mixed TM reconnect handshake (`user.login` -> `tmUser.getUserBeforLogin` -> `tmUser.userLogin`)
+    let (pid_b, hash_b, _) =
+        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    assert_eq!(pid_b, pid);
+    let mut client_b = StrictWireClient::connect(server.tcp_addr);
+    let login_b = client_b.call_rpc(
+        "user.login",
+        vec![Value::map([
+            ("pid", Value::String(pid_b.clone())),
+            ("qid", Value::String(pid_b.clone())),
+            ("hash", Value::String(hash_b)),
+            ("serverID", Value::String("game2900161".into())),
+        ])],
+        false,
+    );
+    assert_eq!(login_b.err, "ok");
+    assert_eq!(login_b.ret.as_str(), Some("ok"));
+
+    let ubl_b = client_b.call_rpc("tmUser.getUserBeforLogin", vec![], false);
+    assert_eq!(ubl_b.err, "ok");
+    assert_eq!(
+        ubl_b.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+
+    let ulogin_b = client_b.call_rpc("tmUser.userLogin", vec![Value::Int(uid as i32)], false);
+    assert_eq!(ulogin_b.err, "ok");
+    assert_eq!(ulogin_b.ret.as_str(), Some("ok"));
+
+    // Verify `world.bind_peer_stream` was triggered for Socket B on `tmUser.userLogin`
+    assert_eq!(
+        peer_obs
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::Int(1), Value::String("iter9_peer_bind_ping".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let peer_pushes_b = client_b.drain_pushes();
+    assert!(
+        peer_pushes_b
+            .iter()
+            .any(|p| p.callback_name.as_deref() == Some("re.chat.getMsg")),
+        "Socket B must receive peer push after tmUser.userLogin binds peer stream, got {:?}",
+        peer_pushes_b
+            .iter()
+            .map(|p| p.callback_name.as_deref())
+            .collect::<Vec<_>>()
+    );
+
+    // Verify `tmUser.enter` is safe & idempotent immediately after TM reconnect
+    for _ in 0..2 {
+        let ent = client_b.call_rpc("tmUser.enter", vec![], false);
+        assert_eq!(ent.err, "ok");
+        assert_eq!(ent.ret.get_field("ret").and_then(Value::as_str), Some("ok"));
+        assert_eq!(
+            ent.ret.get_field("uid").and_then(Value::as_i64),
+            Some(uid as i64)
+        );
+    }
+
+    let get_user_b = client_b.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(get_user_b.err, "ok");
+    assert_eq!(
+        get_user_b.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+    assert_eq!(
+        client_b
+            .call_rpc("timeMachineCopy.getCopy", vec![Value::Int(1001)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client_b.call_rpc("tmCopyDaily.getInfo", vec![], false).err,
+        "ok"
+    );
+
+    // Verify TM push behavior (`tmUser.updateUser` delivered AFTER main response)
+    let (bc_envs, bc_midx, bc_main) = client_b.call_rpc_with_raw_ordered(
+        "tmUser.buyCopper",
+        vec![Value::Int(1)],
+        None,
+        Some("tmUser.updateUser"),
+    );
+    assert_eq!(bc_main.err, "ok");
+    let tm_push_idx = bc_envs
+        .iter()
+        .position(|e| e.callback_name.as_deref() == Some("tmUser.updateUser"))
+        .expect("tmUser.updateUser push after TM reconnect");
+    assert!(tm_push_idx > bc_midx);
+    assert!(
+        !bc_envs
+            .iter()
+            .any(|e| e.callback_name.as_deref() == Some("user.updateUser")),
+        "TM reconnect session must emit tmUser.updateUser, not user.updateUser"
+    );
+    drop(client_b);
+    drop(peer_obs);
+
+    // 3. Socket C: Pure TM reconnect handshake (`tmUser.login` -> `tmUser.getUserBeforLogin` -> `tmUser.userLogin` -> `tmUser.getUser`)
+    //    plus `user.ping` & `tmUser.ping` liveness on authenticated TM socket
+    let (pid_c, hash_c, _) =
+        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    let mut client_c = StrictWireClient::connect(server.tcp_addr);
+    let login_c = client_c.call_rpc(
+        "tmUser.login",
+        vec![Value::map([
+            ("pid", Value::String(pid_c.clone())),
+            ("qid", Value::String(pid_c)),
+            ("hash", Value::String(hash_c)),
+            ("serverID", Value::String("game2900161".into())),
+        ])],
+        false,
+    );
+    assert_eq!(login_c.err, "ok");
+    assert_eq!(login_c.ret.as_str(), Some("ok"));
+
+    let ubl_c = client_c.call_rpc("tmUser.getUserBeforLogin", vec![], false);
+    assert_eq!(ubl_c.err, "ok");
+    assert_eq!(
+        ubl_c.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+
+    let ulogin_c = client_c.call_rpc("tmUser.userLogin", vec![Value::Int(uid as i32)], false);
+    assert_eq!(ulogin_c.err, "ok");
+    assert_eq!(ulogin_c.ret.as_str(), Some("ok"));
+
+    let get_user_c = client_c.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(get_user_c.err, "ok");
+    assert_eq!(
+        get_user_c.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+
+    // `user.ping` and `tmUser.ping` liveness on authenticated TM socket
+    let ping_main = client_c.call_ping("user.ping");
+    assert_eq!(ping_main.err, "ping");
+    assert!(ping_main.time.is_some());
+
+    let ping_tm = client_c.call_ping("tmUser.ping");
+    assert_eq!(ping_tm.err, "ping");
+    assert!(ping_tm.time.is_some());
+
+    let after_ping = client_c.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(after_ping.err, "ok");
+    assert_eq!(
+        after_ping.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+    drop(client_c);
+
+    // 4. Socket D: Main handshake (`user.login` -> `user.getUserBeforLogin` -> `user.userLogin`)
+    //    immediately followed by `tmUser.enter` (idempotent TM entry on reconnect socket)
+    let (pid_d, hash_d, _) =
+        strict_auth_account(server.http_addr, "iter9_tm_reconn_user", "TamQuoc@2026");
+    let mut client_d = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client_d
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid_d.clone())),
+                    ("qid", Value::String(pid_d)),
+                    ("hash", Value::String(hash_d)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let ubl_d = client_d.call_rpc("user.getUserBeforLogin", vec![], false);
+    assert_eq!(ubl_d.err, "ok");
+    assert_eq!(
+        ubl_d.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+    assert_eq!(
+        client_d
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let enter_d = client_d.call_rpc("tmUser.enter", vec![], false);
+    assert_eq!(enter_d.err, "ok");
+    assert_eq!(
+        enter_d.ret.get_field("ret").and_then(Value::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        enter_d.ret.get_field("uid").and_then(Value::as_i64),
+        Some(uid as i64)
+    );
+    assert_eq!(
+        client_d
+            .call_rpc("timeMachineCopy.getCopy", vec![Value::Int(1001)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client_d.call_rpc("tmCopyDaily.getInfo", vec![], false).err,
+        "ok"
+    );
+    let (st_envs, st_midx, st_main) = client_d.call_rpc_with_raw_ordered(
+        "tmUser.buyStamina",
+        vec![Value::Int(1)],
+        None,
+        Some("tmUser.updateUser"),
+    );
+    assert_eq!(st_main.err, "ok");
+    assert!(
+        st_envs
+            .iter()
+            .position(|e| e.callback_name.as_deref() == Some("tmUser.updateUser"))
+            .expect("tmUser.updateUser push")
+            > st_midx
+    );
+    drop(client_d);
+
+    // 5. Socket E: Pure TM Stage A creation & telemetry (`tmUser.getRandomName`, `tmUser.createUser`, `tmUser.stat`, `tmUser.guideEvent`)
+    let (pid_e, hash_e, _) =
+        strict_auth_account(server.http_addr, "iter9_tm_new_char", "TamQuoc@2026");
+    let mut client_e = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client_e
+            .call_rpc(
+                "tmUser.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid_e.clone())),
+                    ("qid", Value::String(pid_e)),
+                    ("hash", Value::String(hash_e)),
+                    ("serverID", Value::String("game2900161".into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client_e
+            .call_rpc("tmUser.getRandomName", vec![Value::Int(3), Value::Int(1)], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client_e
+            .call_rpc(
+                "tmUser.createUser",
+                vec![Value::Int(1), Value::String("TmFreshHero".into())],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        client_e
+            .call_rpc("tmUser.stat", vec![Value::String("enter_tm".into())], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client_e
+            .call_rpc("tmUser.guideEvent", vec![Value::Int(10)], false)
+            .err,
+        "ok"
+    );
+    let ubl_e = client_e.call_rpc("tmUser.getUserBeforLogin", vec![], false);
+    assert_eq!(ubl_e.err, "ok");
+    let uid_e = ubl_e
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .expect("uid_e");
+    assert_eq!(
+        client_e
+            .call_rpc("tmUser.userLogin", vec![Value::Int(uid_e as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let gu_e = client_e.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(gu_e.err, "ok");
+    assert_eq!(gu_e.ret.get_field("uid").and_then(Value::as_i64), Some(uid_e));
+    drop(client_e);
+
+    server.shutdown();
+}
