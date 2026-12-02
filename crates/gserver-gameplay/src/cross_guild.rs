@@ -802,12 +802,21 @@ impl CrossGuildEngine {
             return Ok((DtoValue::from("not_In_Guild"), Vec::new()));
         };
         let day = Self::day_bucket(now_ts);
-        let Some(member) = guild.members.get_mut(&player.uid) else {
+        let Some(member) = guild.members.get(&player.uid) else {
             return Ok((DtoValue::from("not_In_Guild"), Vec::new()));
         };
         if member.last_sign_day == day {
             return Ok((DtoValue::from("signed"), Vec::new()));
         }
+
+        let rewards: Vec<RewardEntry> = Self::SIGN_REWARD
+            .iter()
+            .map(|&(tid, qty)| RewardEntry::Item { tid, qty })
+            .collect();
+        let mut staged_player = player.clone();
+        let mut pushes = grant_rewards_to_player(&mut staged_player, &rewards, now_ts)?;
+
+        let member = guild.members.get_mut(&staged_player.uid).expect("checked above");
         member.last_sign_day = day;
         member.sign_num += 1;
         guild.curr_exp = guild.curr_exp.saturating_add(Self::SIGN_EXP);
@@ -824,20 +833,16 @@ impl CrossGuildEngine {
             }
         }
         let new_lv = guild.guild_level;
-        player.cross_guild_level = new_lv;
+        staged_player.cross_guild_level = new_lv;
         guild.dynamics.push(CrossGuildDynamicEntry {
             time: now_ts,
             trend_type: 3,
-            uname: player.uname.clone(),
+            uname: staged_player.uname.clone(),
             new_member_type: None,
         });
         guild.state_seq = guild.state_seq.saturating_add(1);
+        *player = staged_player;
 
-        let rewards: Vec<RewardEntry> = Self::SIGN_REWARD
-            .iter()
-            .map(|&(tid, qty)| RewardEntry::Item { tid, qty })
-            .collect();
-        let mut pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
         pushes.push(PushPacket::new(
             "re.crossGuild.sign",
             DtoValue::map([("newLv", DtoValue::from(new_lv))]),
@@ -1530,13 +1535,13 @@ impl CrossGuildEngine {
         let Some(guild) = self.guilds.get_mut(&gid) else {
             return Ok((DtoValue::from("not_In_Guild"), Vec::new()));
         };
-        let Some(member) = guild.members.get_mut(&player.uid) else {
+        let box_clamped = box_type.clamp(1, 4);
+        let Some(member) = guild.members.get(&player.uid) else {
             return Ok((DtoValue::from("not_In_Guild"), Vec::new()));
         };
-        if !member.va_reward_type.insert(box_type.clamp(1, 4)) {
+        if member.va_reward_type.contains(&box_clamped) {
             return Ok((DtoValue::from("processed"), Vec::new()));
         }
-        guild.state_seq = guild.state_seq.saturating_add(1);
         let pushes = grant_rewards_to_player(
             player,
             &[
@@ -1545,6 +1550,9 @@ impl CrossGuildEngine {
             ],
             now_ts,
         )?;
+        let member = guild.members.get_mut(&player.uid).expect("checked above");
+        member.va_reward_type.insert(box_clamped);
+        guild.state_seq = guild.state_seq.saturating_add(1);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -2200,5 +2208,59 @@ impl CrossGuildEngine {
                 self.next_guild_id = gid + 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::BagCategory;
+
+    #[test]
+    fn rem5_cross_guild_sign_and_get_reward_are_atomic_on_bag_full() {
+        const TS: u64 = 1_700_000_000;
+        let mut cg = CrossGuildEngine::new();
+        let mut p = PlayerState::new(901, "GuildAtomicTester", 1);
+        p.level = 50;
+        p.gold = 10_000;
+        p.copper = 1_000_000_000;
+
+        let (create_ret, _) = cg.create_guild(&mut p, "Atomic", TS).unwrap();
+        assert_eq!(create_ret.get("ret").and_then(DtoValue::as_str), Some("ok"));
+        let gid = cg.player_guild[&p.uid];
+        let seq_before = cg.guilds[&gid].state_seq;
+        let dyn_len_before = cg.guilds[&gid].dynamics.len();
+
+        // Force Item bag capacity to 0 so `SIGN_REWARD` / `get_reward` fail with `bag_full`
+        for cat in BagCategory::ALL {
+            p.bag.grid_max.insert(cat, 0);
+        }
+
+        assert_eq!(cg.sign(&mut p, TS).unwrap_err(), "bag_full");
+        let g = &cg.guilds[&gid];
+        let m = &g.members[&p.uid];
+        assert_eq!(m.last_sign_day, 0);
+        assert_eq!(m.sign_num, 0);
+        assert_eq!(g.curr_exp, 0);
+        assert_eq!(g.guild_level, 1);
+        assert_eq!(g.dynamics.len(), dyn_len_before);
+        assert_eq!(g.state_seq, seq_before);
+        assert_eq!(p.cross_guild_level, 1);
+
+        assert_eq!(cg.get_reward(&mut p, 1, TS).unwrap_err(), "bag_full");
+        let g2 = &cg.guilds[&gid];
+        assert!(g2.members[&p.uid].va_reward_type.is_empty());
+        assert_eq!(g2.state_seq, seq_before);
+
+        // Restore capacity -> both sign and get_reward now succeed cleanly
+        for cat in BagCategory::ALL {
+            p.bag.grid_max.insert(cat, 300);
+        }
+        let (sign_ok, _) = cg.sign(&mut p, TS).expect("sign after freeing bag");
+        assert_eq!(sign_ok.as_str(), Some("ok"));
+        assert_eq!(cg.guilds[&gid].members[&p.uid].sign_num, 1);
+        let (rw_ok, _) = cg.get_reward(&mut p, 1, TS).expect("get_reward after freeing bag");
+        assert_eq!(rw_ok.as_str(), Some("ok"));
+        assert!(cg.guilds[&gid].members[&p.uid].va_reward_type.contains(&1));
     }
 }

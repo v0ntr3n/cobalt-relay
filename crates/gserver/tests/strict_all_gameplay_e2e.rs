@@ -11207,3 +11207,246 @@ fn m4_t5_tier5_iter3_rem1_to_rem4_strict_all() {
     drop(client);
     server.shutdown();
 }
+
+#[test]
+fn m4_t5_tier5_iter4_rem5_copy_daily_bag_full_atomicity_strict_all() {
+    let dir = TempDirGuard::new("m4_t5_iter4_rem5_copy_daily");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg).expect("start strict_all server");
+
+    let dev = "m4t5_iter4_rem5_dev";
+    let ticket = strict_auth_guest(server.http_addr, dev);
+    let mut client = StrictWireClient::connect(server.tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc("user.login", vec![ticket.login_map()], false)
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.createUser",
+                vec![Value::Int(1), Value::String("Iter4Rem5Tester".into())],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let uid = client
+        .call_rpc("user.getUserBeforLogin", vec![], false)
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    for gm in ["/level 100", "/gold 50000000", "/vip 10"] {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "chat.sendWorld",
+                    vec![Value::Int(1), Value::String(gm.into())],
+                    false
+                )
+                .err,
+            "ok"
+        );
+    }
+
+    // Fill Treasure sub-bag (`treas`) to 200/200 via `shop.buy([8, "", 10, 10, needed])`
+    assert_eq!(
+        client
+            .call_rpc("shop.getInfo", vec![Value::Int(8)], false)
+            .err,
+        "ok"
+    );
+    let bag0 = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let cur_treas = match bag0.get_field("treas") {
+        Some(Value::Object(m)) => m.dynamic_members.len() as i32,
+        _ => 0,
+    };
+    let treas_cap = bag0
+        .get_field("gridMaxNum")
+        .and_then(|gm| gm.get_field("treas"))
+        .and_then(Value::as_i64)
+        .unwrap_or(200) as i32;
+    let needed = (treas_cap - cur_treas).max(1);
+    assert_eq!(
+        client
+            .call_rpc(
+                "shop.buy",
+                vec![
+                    Value::Int(8),
+                    Value::String(String::new()),
+                    Value::Int(10),
+                    Value::Int(10),
+                    Value::Int(needed),
+                ],
+                false
+            )
+            .err,
+        "ok"
+    );
+
+    // Confirm `copy_daily.getInfo([3])` starts at last_num == 2, pass == []
+    let info0 = client
+        .call_rpc("copy_daily.getInfo", vec![Value::Int(3)], false)
+        .ret;
+    assert_eq!(info0.get_field("last_num").and_then(Value::as_i64), Some(2));
+    assert_eq!(
+        match info0.get_field("pass") {
+            Some(Value::Array { dense, .. }) => Some(dense.len()),
+            _ => None,
+        },
+        Some(0)
+    );
+
+    // Path A1: first-clear `copy_daily.pass([3, 301, []])` on full treas -> `bag_full` without mutating pass/last_num
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy_daily.attack",
+                vec![Value::Int(3), Value::Int(301)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    for attempt in 0..3 {
+        let resp = client.call_rpc(
+            "copy_daily.pass",
+            vec![Value::Int(3), Value::Int(301), Value::empty_array()],
+            false,
+        );
+        assert_eq!(resp.err, "bag_full", "pass attempt {attempt} must fail bag_full");
+        let info_after = client
+            .call_rpc("copy_daily.getInfo", vec![Value::Int(3)], false)
+            .ret;
+        assert_eq!(
+            info_after.get_field("last_num").and_then(Value::as_i64),
+            Some(2),
+            "last_num must remain 2 after bag_full"
+        );
+        assert_eq!(
+            match info_after.get_field("pass") {
+                Some(Value::Array { dense, .. }) => Some(dense.len()),
+                _ => None,
+            },
+            Some(0),
+            "pass must remain empty after bag_full"
+        );
+    }
+
+    // Free 1 treasure slot -> first-clear `pass` succeeds cleanly
+    let bag_full = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let sell_gid1 = match bag_full.get_field("treas") {
+        Some(Value::Object(m)) => m
+            .iter()
+            .next()
+            .and_then(|(k, _)| k.parse::<i32>().ok())
+            .expect("treas gid"),
+        other => panic!("expected treas map, got {other:?}"),
+    };
+    assert_eq!(
+        client
+            .call_rpc(
+                "bag.sellItems",
+                vec![Value::dense_array(vec![Value::dense_array(vec![
+                    Value::Int(sell_gid1),
+                    Value::Int(1),
+                ])])],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let pass_ok = client.call_rpc(
+        "copy_daily.pass",
+        vec![Value::Int(3), Value::Int(301), Value::empty_array()],
+        false,
+    );
+    assert_eq!(pass_ok.err, "ok");
+    assert_eq!(pass_ok.ret.get_field("last_num").and_then(Value::as_i64), Some(2));
+
+    // `copy_daily.pass([3, 301])` granted 1x 181_001 treasure, so `treas` is back at 200/200;
+    // verify replay `pass` and `sweep` preserve `last_num == 2` on `bag_full`
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy_daily.attack",
+                vec![Value::Int(3), Value::Int(301)],
+                false
+            )
+            .err,
+        "ok"
+    );
+    assert_eq!(
+        client
+            .call_rpc(
+                "copy_daily.pass",
+                vec![Value::Int(3), Value::Int(301), Value::empty_array()],
+                false,
+            )
+            .err,
+        "bag_full"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "copy_daily.sweep",
+                    vec![Value::Int(3), Value::Int(301)],
+                    false
+                )
+                .err,
+            "bag_full"
+        );
+    }
+    let info_mid = client
+        .call_rpc("copy_daily.getInfo", vec![Value::Int(3)], false)
+        .ret;
+    assert_eq!(info_mid.get_field("last_num").and_then(Value::as_i64), Some(2));
+
+    // Free 1 slot -> `copy_daily.sweep([3, 301])` succeeds with `last_num == 1`
+    let bag_full2 = client.call_rpc("bag.bagInfo", vec![], false).ret;
+    let sell_gid2 = match bag_full2.get_field("treas") {
+        Some(Value::Object(m)) => m
+            .iter()
+            .next()
+            .and_then(|(k, _)| k.parse::<i32>().ok())
+            .expect("treas gid"),
+        other => panic!("expected treas map, got {other:?}"),
+    };
+    assert_eq!(
+        client
+            .call_rpc(
+                "bag.sellItems",
+                vec![Value::dense_array(vec![Value::dense_array(vec![
+                    Value::Int(sell_gid2),
+                    Value::Int(1),
+                ])])],
+                false
+            )
+            .err,
+        "ok"
+    );
+    let sweep_ok = client.call_rpc(
+        "copy_daily.sweep",
+        vec![Value::Int(3), Value::Int(301)],
+        false,
+    );
+    assert_eq!(sweep_ok.err, "ok");
+    assert_eq!(
+        sweep_ok.ret.get_field("last_num").and_then(Value::as_i64),
+        Some(1)
+    );
+
+    drop(client);
+    server.shutdown();
+}

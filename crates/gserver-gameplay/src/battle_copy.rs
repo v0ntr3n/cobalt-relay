@@ -2048,12 +2048,12 @@ impl CopyCampaignEngine {
             return Err("already_claimed");
         }
         let next = cur + 1;
-        self.fresher_reward_index.insert(player.uid, next);
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(100), RewardEntry::Item { tid: 22102, qty: 1 }],
             now_ts,
         )?;
+        self.fresher_reward_index.insert(player.uid, next);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -2646,23 +2646,29 @@ impl DailyCopyEngine {
         if !Self::is_valid_point(copy_type_id, point_id) {
             return Err("invalid_daily_copy_point");
         }
-        self.pending.remove(&player.uid);
-        let slot = self.slots.entry((player.uid, copy_type_id)).or_default();
-        let was_already_passed = !slot.passed_points.insert(point_id);
+        let mut staged_slot = self
+            .slots
+            .get(&(player.uid, copy_type_id))
+            .cloned()
+            .unwrap_or_default();
+        let was_already_passed = !staged_slot.passed_points.insert(point_id);
         if was_already_passed {
-            if slot.last_num == 0 {
+            if staged_slot.last_num == 0 {
                 return Err("daily_copy_no_attempts");
             }
-            slot.last_num -= 1;
+            staged_slot.last_num -= 1;
         }
         let rewards = Self::point_rewards(copy_type_id, point_id);
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.pending.remove(&player.uid);
+        let last_num = staged_slot.last_num;
+        self.slots.insert((player.uid, copy_type_id), staged_slot);
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
             ("is_pass", DtoValue::from(1u32)),
             // Bit 0 set (`1` = reward1 tier unlocked; client BitArray reads bits 1..N)
             ("reward", DtoValue::from(1u32)),
-            ("last_num", DtoValue::from(slot.last_num)),
+            ("last_num", DtoValue::from(last_num)),
             ("drop", build_copy_drop_dto(&rewards)),
         ]);
         Ok((ret, pushes))
@@ -2679,19 +2685,25 @@ impl DailyCopyEngine {
         if !Self::is_valid_point(copy_type_id, point_id) {
             return Err("invalid_daily_copy_point");
         }
-        let slot = self.slots.entry((player.uid, copy_type_id)).or_default();
-        if !slot.passed_points.contains(&point_id) {
+        let mut staged_slot = self
+            .slots
+            .get(&(player.uid, copy_type_id))
+            .cloned()
+            .unwrap_or_default();
+        if !staged_slot.passed_points.contains(&point_id) {
             return Err("point_not_passed");
         }
-        if slot.last_num == 0 {
+        if staged_slot.last_num == 0 {
             return Err("daily_copy_no_attempts");
         }
-        slot.last_num -= 1;
+        staged_slot.last_num -= 1;
         let rewards = Self::point_rewards(copy_type_id, point_id);
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        let last_num = staged_slot.last_num;
+        self.slots.insert((player.uid, copy_type_id), staged_slot);
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
-            ("last_num", DtoValue::from(slot.last_num)),
+            ("last_num", DtoValue::from(last_num)),
             ("drop", build_copy_drop_dto(&rewards)),
         ]);
         Ok((ret, pushes))
@@ -3530,28 +3542,29 @@ impl DotaTowerEngine {
         if layer_id == 0 {
             return Err("invalid_tower_layer");
         }
-        let st = self.players.entry(player.uid).or_default();
         if !is_win {
+            let st = self.players.entry(player.uid).or_default();
             if mode == 0 {
                 st.defeat_num += 1;
             }
             return Ok((DtoValue::from("fail"), Vec::new()));
         }
+        let mut staged_st = self.players.get(&player.uid).cloned().unwrap_or_default();
         match mode {
             0 => {
-                st.normal_layer = st.normal_layer.max(layer_id);
-                st.normal_max_layer = st.normal_max_layer.max(layer_id);
-                st.is_open = 0;
+                staged_st.normal_layer = staged_st.normal_layer.max(layer_id);
+                staged_st.normal_max_layer = staged_st.normal_max_layer.max(layer_id);
+                staged_st.is_open = 0;
             }
             1 => {
-                st.elite_attack_num += 1;
-                st.elite_cur_layer = layer_id;
-                st.elite_max_layer = st.elite_max_layer.max(layer_id);
+                staged_st.elite_attack_num += 1;
+                staged_st.elite_cur_layer = layer_id;
+                staged_st.elite_max_layer = staged_st.elite_max_layer.max(layer_id);
             }
             _ => {
-                st.purgatory_attack_time += 1;
-                st.purgatory_last_layer = layer_id;
-                st.purgatory_max_layer = st.purgatory_max_layer.max(layer_id);
+                staged_st.purgatory_attack_time += 1;
+                staged_st.purgatory_last_layer = layer_id;
+                staged_st.purgatory_max_layer = staged_st.purgatory_max_layer.max(layer_id);
             }
         }
         let mut pushes = grant_rewards_to_player(
@@ -3562,6 +3575,7 @@ impl DotaTowerEngine {
             ],
             now_ts,
         )?;
+        self.players.insert(player.uid, staged_st);
         if let Some(field) = player.add_currency_by_price_type(10, 500 + u64::from(layer_id) * 50) {
             pushes.push(PlayerState::build_user_update_push([field], now_ts));
         }
@@ -3588,15 +3602,16 @@ impl DotaTowerEngine {
         } else {
             Self::MAX_NORMAL_LAYER
         };
-        let st = self.players.entry(player.uid).or_default();
-        st.is_open = 1;
-        st.normal_layer = (st.normal_layer + 1).min(max_layer);
-        st.normal_max_layer = st.normal_max_layer.max(st.normal_layer);
+        let mut staged_st = self.players.get(&player.uid).cloned().unwrap_or_default();
+        staged_st.is_open = 1;
+        staged_st.normal_layer = (staged_st.normal_layer + 1).min(max_layer);
+        staged_st.normal_max_layer = staged_st.normal_max_layer.max(staged_st.normal_layer);
         let mut pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(30), RewardEntry::Item { tid: 30002, qty: 1 }],
             now_ts,
         )?;
+        self.players.insert(player.uid, staged_st);
         if let Some(field) = player.add_currency_by_price_type(10, 1_000) {
             pushes.push(PlayerState::build_user_update_push([field], now_ts));
         }
@@ -3610,28 +3625,29 @@ impl DotaTowerEngine {
         mode: u32,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        let st = self.players.entry(player.uid).or_default();
+        let mut staged_st = self.players.get(&player.uid).cloned().unwrap_or_default();
         match mode {
             0 => {
-                if st.normal_layer >= st.normal_max_layer {
+                if staged_st.normal_layer >= staged_st.normal_max_layer {
                     return Err("nothing_to_sweep");
                 }
-                st.normal_layer += 1;
+                staged_st.normal_layer += 1;
             }
             1 => {
-                if st.elite_max_layer == 0 {
+                if staged_st.elite_max_layer == 0 {
                     return Err("nothing_to_sweep");
                 }
-                st.elite_attack_num += 1;
+                staged_st.elite_attack_num += 1;
             }
             _ => {
-                if st.purgatory_max_layer == 0 {
+                if staged_st.purgatory_max_layer == 0 {
                     return Err("nothing_to_sweep");
                 }
-                st.purgatory_attack_time += 1;
+                staged_st.purgatory_attack_time += 1;
             }
         }
         let mut pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(60_000)], now_ts)?;
+        self.players.insert(player.uid, staged_st);
         if let Some(field) = player.add_currency_by_price_type(10, 500) {
             pushes.push(PlayerState::build_user_update_push([field], now_ts));
         }
@@ -3720,23 +3736,23 @@ impl DotaTowerEngine {
         } else {
             Self::MAX_NORMAL_LAYER
         };
-        let st = self.players.entry(player.uid).or_default();
-        if st.normal_layer >= st.normal_max_layer {
+        let mut staged_st = self.players.get(&player.uid).cloned().unwrap_or_default();
+        if staged_st.normal_layer >= staged_st.normal_max_layer {
             return Err("nothing_to_sweep");
         }
-        let target = st.normal_max_layer.min(max_cap);
+        let target = staged_st.normal_max_layer.min(max_cap);
         let mut total_copper: i64 = 0;
         let mut total_tower_coin: u64 = 0;
         let mut box_count: u32 = 0;
-        for floor in (st.normal_layer + 1)..=target {
+        for floor in (staged_st.normal_layer + 1)..=target {
             total_copper += 50_000 + i64::from(floor) * 5_000;
             total_tower_coin += 500 + u64::from(floor) * 50;
             if floor % 5 == 0 {
                 box_count += 1;
             }
         }
-        st.normal_layer = target;
-        st.is_open = 0;
+        staged_st.normal_layer = target;
+        staged_st.is_open = 0;
 
         let mut rewards = vec![RewardEntry::Copper(total_copper)];
         if box_count > 0 {
@@ -3746,6 +3762,7 @@ impl DotaTowerEngine {
             });
         }
         let mut pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.players.insert(player.uid, staged_st);
         if let Some(field) = player.add_currency_by_price_type(10, total_tower_coin) {
             pushes.push(PlayerState::build_user_update_push([field], now_ts));
         }
@@ -3765,12 +3782,12 @@ impl DotaTowerEngine {
         } else {
             Self::MAX_NORMAL_LAYER
         };
-        let st = self.players.entry(player.uid).or_default();
-        let start_layer = st.normal_layer;
-        let end_layer = if st.normal_layer < st.normal_max_layer {
-            st.normal_max_layer.min(max_cap)
-        } else if st.normal_layer < max_cap {
-            (st.normal_layer + 5).min(max_cap)
+        let mut staged_st = self.players.get(&player.uid).cloned().unwrap_or_default();
+        let start_layer = staged_st.normal_layer;
+        let end_layer = if staged_st.normal_layer < staged_st.normal_max_layer {
+            staged_st.normal_max_layer.min(max_cap)
+        } else if staged_st.normal_layer < max_cap {
+            (staged_st.normal_layer + 5).min(max_cap)
         } else {
             return Err("nothing_to_sweep");
         };
@@ -3785,10 +3802,10 @@ impl DotaTowerEngine {
                 box_key_qty += 20;
             }
         }
-        st.normal_layer = end_layer;
-        st.normal_max_layer = st.normal_max_layer.max(end_layer);
-        st.normal_max_attack_layer = st.normal_max_attack_layer.max(end_layer);
-        st.is_open = 0;
+        staged_st.normal_layer = end_layer;
+        staged_st.normal_max_layer = staged_st.normal_max_layer.max(end_layer);
+        staged_st.normal_max_attack_layer = staged_st.normal_max_attack_layer.max(end_layer);
+        staged_st.is_open = 0;
 
         let dota_entries = vec![
             RewardEntry::TowerCoin(total_tower_coin),
@@ -3805,6 +3822,7 @@ impl DotaTowerEngine {
         let mut all_grants = dota_entries.clone();
         all_grants.extend(box_entries.iter().copied());
         let pushes = grant_rewards_to_player(player, &all_grants, now_ts)?;
+        self.players.insert(player.uid, staged_st);
 
         let dota_reward_dto: Vec<DtoValue> = dota_entries
             .into_iter()
@@ -3942,12 +3960,11 @@ impl DotaTowerEngine {
         player: &mut PlayerState,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        let st = self.players.entry(player.uid).or_default();
-        if st.top_is_rec_day == 1 {
+        if self.players.get(&player.uid).is_some_and(|st| st.top_is_rec_day == 1) {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
-        st.top_is_rec_day = 1;
         let pushes = grant_rewards_to_player(player, &[RewardEntry::TowerCoin(10_000)], now_ts)?;
+        self.players.entry(player.uid).or_default().top_is_rec_day = 1;
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -3963,12 +3980,20 @@ impl DotaTowerEngine {
         } else {
             activity_day
         };
-        let st = self.players.entry(player.uid).or_default();
-        if !st.top_claimed_rank_days.insert(day) {
+        if self
+            .players
+            .get(&player.uid)
+            .is_some_and(|st| st.top_claimed_rank_days.contains(&day))
+        {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
         let rewards = dota_rank_rewards_for(1, 1);
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.players
+            .entry(player.uid)
+            .or_default()
+            .top_claimed_rank_days
+            .insert(day);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -4143,15 +4168,10 @@ impl AwakeCopyEngine {
         copy_engine: &mut CopyCampaignEngine,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        let atk = self.left_attack_num.entry(player.uid).or_insert(3);
-        if *atk == 0 {
+        let cur_atk = self.left_attack_num.get(&player.uid).copied().unwrap_or(3);
+        if cur_atk == 0 {
             return Err("awake_copy_no_attempts");
         }
-        *atk -= 1;
-        self.passed
-            .entry(player.uid)
-            .or_default()
-            .insert(copy_id.max(1));
 
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
@@ -4168,10 +4188,15 @@ impl AwakeCopyEngine {
         let u2 = build_user_battle_dto(0, "Giác Tỉnh Thủ Lĩnh", player.level.max(1), 0, 10_000, 0);
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
         let report_blob = sim.to_amf3_report_bytes();
-        copy_engine.record_battle(sim);
 
         let rewards = [RewardEntry::Copper(25_000), RewardEntry::Item { tid: 17002, qty: 2 }];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        copy_engine.record_battle(sim);
+        *self.left_attack_num.entry(player.uid).or_insert(3) = cur_atk - 1;
+        self.passed
+            .entry(player.uid)
+            .or_default()
+            .insert(copy_id.max(1));
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -4384,15 +4409,13 @@ impl WorldBossAndRebelEngine {
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
         let cost_count = if attack_mode == 2 { 2u32 } else { 1u32 };
-        {
-            let st = self.rebel_players.entry(player.uid).or_default();
-            Self::normalize_rebel_recovery(st, player.level, now_ts);
-            if st.atk_count < cost_count {
-                return Err("not_enough_rebel_atk");
-            }
-            st.atk_count -= cost_count;
-            st.last_recovery_time = now_ts;
+        let mut staged_st = self.rebel_players.get(&player.uid).cloned().unwrap_or_default();
+        Self::normalize_rebel_recovery(&mut staged_st, player.level, now_ts);
+        if staged_st.atk_count < cost_count {
+            return Err("not_enough_rebel_atk");
         }
+        staged_st.atk_count -= cost_count;
+        staged_st.last_recovery_time = now_ts;
 
         let brid = copy_engine.alloc_brid();
         let t1 = extract_player_combat_units(player);
@@ -4415,13 +4438,12 @@ impl WorldBossAndRebelEngine {
             .sum::<u64>()
             .max(1_000);
         let report_blob = sim.to_amf3_report_bytes();
-        copy_engine.record_battle(sim);
-
-        let st = self.rebel_players.entry(player.uid).or_default();
-        st.damage = st.damage.saturating_add(dmg);
-        st.max_damage = st.max_damage.max(dmg);
 
         let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(15_000)], now_ts)?;
+        copy_engine.record_battle(sim);
+        staged_st.damage = staged_st.damage.saturating_add(dmg);
+        staged_st.max_damage = staged_st.max_damage.max(dmg);
+        self.rebel_players.insert(player.uid, staged_st);
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
             ("brid", DtoValue::from(brid)),
@@ -4546,11 +4568,11 @@ impl WorldBossAndRebelEngine {
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
         let dmg = (player.fight_force() / 2).max(5_000);
         let report_blob = sim.to_amf3_report_bytes();
-        copy_engine.record_battle(sim);
 
+        let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(25_000)], now_ts)?;
+        copy_engine.record_battle(sim);
         self.boss_cur_hp = (self.boss_cur_hp - dmg as i64).max(0);
         *self.boss_damage.entry(player.uid).or_insert(0) += dmg;
-        let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(25_000)], now_ts)?;
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -4685,8 +4707,8 @@ impl DiscoverEngine {
         if city_id == 0 {
             return Err("invalid_city");
         }
-        self.passed_cities.entry(player.uid).or_default().insert(city_id);
         let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(20_000)], now_ts)?;
+        self.passed_cities.entry(player.uid).or_default().insert(city_id);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -4720,7 +4742,7 @@ impl DiscoverEngine {
         city_id: u32,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        if self.patrolling_cities.remove(&(player.uid, city_id)).is_none() {
+        if !self.patrolling_cities.contains_key(&(player.uid, city_id)) {
             return Err("not_patrolling");
         }
         let rewards = [
@@ -4728,6 +4750,7 @@ impl DiscoverEngine {
             RewardEntry::Item { tid: 17002, qty: 2 },
         ];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.patrolling_cities.remove(&(player.uid, city_id));
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -4871,10 +4894,10 @@ impl DevilCopyEngine {
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
         let won = sim.is_win;
         let report_blob = sim.to_amf3_report_bytes();
-        copy_engine.record_battle(sim);
 
-        let st = self.states.entry(player.uid).or_default();
         if !won {
+            copy_engine.record_battle(sim);
+            let st = self.states.entry(player.uid).or_default();
             st.defeat_num = st.defeat_num.saturating_add(1);
             return Ok((
                 DtoValue::map([
@@ -4885,13 +4908,6 @@ impl DevilCopyEngine {
                 Vec::new(),
             ));
         }
-        st.cleared_ids.insert(stage_id);
-        if stage_id == 10 && st.win_chapter < 4 {
-            st.win_chapter += 1;
-            if st.win_chapter < 4 {
-                st.cleared_ids.clear();
-            }
-        }
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Item {
@@ -4900,6 +4916,15 @@ impl DevilCopyEngine {
             }],
             now_ts,
         )?;
+        copy_engine.record_battle(sim);
+        let st = self.states.entry(player.uid).or_default();
+        st.cleared_ids.insert(stage_id);
+        if stage_id == 10 && st.win_chapter < 4 {
+            st.win_chapter += 1;
+            if st.win_chapter < 4 {
+                st.cleared_ids.clear();
+            }
+        }
         let pass_copy_reward = DtoValue::array([
             DtoValue::array([
                 DtoValue::from(64u32),
@@ -5050,10 +5075,10 @@ impl SoaringCopyEngine {
         let sim = simulate_battle(brid, false, &t1, &t2, u1, u2, &[]);
         let won = sim.is_win;
         let report_blob = sim.to_amf3_report_bytes();
-        copy_engine.record_battle(sim);
 
-        let st = self.states.entry(player.uid).or_default();
         if !won {
+            copy_engine.record_battle(sim);
+            let st = self.states.entry(player.uid).or_default();
             st.defeat_num = st.defeat_num.saturating_add(1);
             return Ok((
                 DtoValue::map([
@@ -5064,6 +5089,9 @@ impl SoaringCopyEngine {
                 Vec::new(),
             ));
         }
+        let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(30_000)], now_ts)?;
+        copy_engine.record_battle(sim);
+        let st = self.states.entry(player.uid).or_default();
         st.cleared_ids.insert(stage_id);
         if stage_id == 10 && st.win_chapter < 4 {
             st.win_chapter += 1;
@@ -5071,7 +5099,6 @@ impl SoaringCopyEngine {
                 st.cleared_ids.clear();
             }
         }
-        let pushes = grant_rewards_to_player(player, &[RewardEntry::Copper(30_000)], now_ts)?;
         let pass_copy_reward = DtoValue::array([
             DtoValue::array([
                 DtoValue::from(78u32),
@@ -5468,6 +5495,10 @@ impl ArenaEngine {
         let report_blob = sim.to_amf3_report_bytes();
         let server_data_dto = sim.server_attack_dto.clone();
         let won = sim.is_win;
+
+        let coin_gain = if won { 50u64 } else { 25u64 };
+        let rewards = [RewardEntry::ArenaCoin(coin_gain), RewardEntry::Copper(5_000)];
+        let self_pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
         copy_engine.record_battle(sim);
 
         *self.attacks_used.entry(player.uid).or_insert(0) += 1;
@@ -5511,9 +5542,6 @@ impl ArenaEngine {
             }
         }
 
-        let coin_gain = if won { 50u64 } else { 25u64 };
-        let rewards = [RewardEntry::ArenaCoin(coin_gain), RewardEntry::Copper(5_000)];
-        let self_pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
         let (top10, opponents) = self.top10_and_opponents(new_pos);
         let draw = Self::build_flop_draw_dto();
 
@@ -5563,10 +5591,6 @@ impl ArenaEngine {
         if used.saturating_add(n) > max_today {
             return Err("attack_limit_reached");
         }
-        *self.attacks_used.entry(player.uid).or_insert(0) = used + n;
-        *self.wins_today.entry(player.uid).or_insert(0) =
-            self.wins_today.get(&player.uid).copied().unwrap_or(0).saturating_add(n);
-
         let draw = Self::build_flop_draw_dto();
         let mut rounds = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -5580,6 +5604,9 @@ impl ArenaEngine {
             RewardEntry::Copper(5_000 * i64::from(n)),
         ];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        *self.attacks_used.entry(player.uid).or_insert(0) = used + n;
+        *self.wins_today.entry(player.uid).or_insert(0) =
+            self.wins_today.get(&player.uid).copied().unwrap_or(0).saturating_add(n);
         let ret = DtoValue::map([
             ("ret", DtoValue::from("ok")),
             (
@@ -5635,13 +5662,13 @@ impl ArenaEngine {
         let my_pos = self.ensure_registered(player);
         let coin_amt = (300u64).saturating_sub(u64::from(my_pos) * 5).max(50);
         let gold_amt = if my_pos <= 10 { 100i64 } else { 30i64 };
-        self.last_reward_time.insert(player.uid, now_ts);
         let rewards = [
             RewardEntry::ArenaCoin(coin_amt),
             RewardEntry::Gold(gold_amt),
             RewardEntry::Copper(50_000),
         ];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.last_reward_time.insert(player.uid, now_ts);
         let reward_triplets = DtoValue::Array(
             rewards
                 .iter()
@@ -5669,11 +5696,10 @@ impl ArenaEngine {
         if reward_id == 0 {
             return Err("invalid_reward_id");
         }
-        if !self
+        if self
             .claimed_num_rewards
-            .entry(player.uid)
-            .or_default()
-            .insert(reward_id)
+            .get(&player.uid)
+            .is_some_and(|s| s.contains(&reward_id))
         {
             return Err("already_claimed");
         }
@@ -5682,6 +5708,10 @@ impl ArenaEngine {
             &[RewardEntry::ArenaCoin(100), RewardEntry::Copper(20_000)],
             now_ts,
         )?;
+        self.claimed_num_rewards
+            .entry(player.uid)
+            .or_default()
+            .insert(reward_id);
         Ok((DtoValue::map([("ret", DtoValue::from("ok"))]), pushes))
     }
 
@@ -5929,46 +5959,42 @@ impl ArenaEngine {
         copy_engine: &mut CopyCampaignEngine,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        let mut staged_player = player.clone();
         let mut pushes = Vec::new();
-        let used = self.tm_atk_num.get(&player.uid).copied().unwrap_or(0);
+        let used = self.tm_atk_num.get(&staged_player.uid).copied().unwrap_or(0);
         if used >= 2 {
-            if player.bag.count_by_tid(19_186) == 0 {
+            if staged_player.bag.count_by_tid(19_186) == 0 {
                 return Ok((
                     DtoValue::map([("err", DtoValue::from("no item"))]),
                     Vec::new(),
                 ));
             }
-            let deltas = player.bag.consume_item(19_186, 1)?;
+            let deltas = staged_player.bag.consume_item(19_186, 1)?;
             if let Some(bp) = BagState::build_update_push(&deltas, now_ts) {
                 pushes.push(bp);
             }
         }
 
         let brid = copy_engine.alloc_brid();
-        let t1 = extract_player_combat_units(player);
+        let t1 = extract_player_combat_units(&staged_player);
         let (t_uid, t_name, t_level, t_fc, _t_htid, t2) =
-            self.resolve_tm_target(target_pid, player.level, all_players);
+            self.resolve_tm_target(target_pid, staged_player.level, all_players);
         let u1 = build_user_battle_dto(
-            player.uid,
-            &player.uname,
-            player.level,
-            player.vip,
-            player.fight_force(),
-            player.dress_id,
+            staged_player.uid,
+            &staged_player.uname,
+            staged_player.level,
+            staged_player.vip,
+            staged_player.fight_force(),
+            staged_player.dress_id,
         );
         let u2 = build_user_battle_dto(t_uid, &t_name, t_level, 0, t_fc, 0);
         let sim = simulate_battle(brid, true, &t1, &t2, u1, u2, &[]);
         let report_blob = sim.to_amf3_report_bytes();
         let is_win = sim.is_win;
-        copy_engine.record_battle(sim);
 
-        *self.tm_atk_num.entry(player.uid).or_insert(0) += 1;
-        if is_win {
-            *self.tm_defend_num.entry(player.uid).or_insert(0) += 1;
-        }
         let drop_qty = if is_win { 2_000 } else { 1_000 };
         pushes.extend(grant_rewards_to_player(
-            player,
+            &mut staged_player,
             &[
                 RewardEntry::Item {
                     tid: 10_015,
@@ -5978,6 +6004,12 @@ impl ArenaEngine {
             ],
             now_ts,
         )?);
+        *player = staged_player;
+        copy_engine.record_battle(sim);
+        *self.tm_atk_num.entry(player.uid).or_insert(0) += 1;
+        if is_win {
+            *self.tm_defend_num.entry(player.uid).or_insert(0) += 1;
+        }
         Ok((
             DtoValue::map([
                 ("err", DtoValue::from("ok")),
@@ -6010,14 +6042,14 @@ impl ArenaEngine {
         let sim = simulate_battle(brid, true, &t1, &t2, u1, u2, &[]);
         let report_blob = sim.to_amf3_report_bytes();
         let is_win = sim.is_win;
-        copy_engine.record_battle(sim);
 
-        *self.tm_atk_num.entry(player.uid).or_insert(0) += 1;
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::ArenaCoin(60), RewardEntry::Copper(10_000)],
             now_ts,
         )?;
+        copy_engine.record_battle(sim);
+        *self.tm_atk_num.entry(player.uid).or_insert(0) += 1;
         Ok((
             DtoValue::map([
                 ("err", DtoValue::from("ok")),
@@ -6139,11 +6171,10 @@ impl ArenaEngine {
         } else {
             activity_day
         };
-        if !self
+        if self
             .tm_claimed_rank_days
-            .entry(player.uid)
-            .or_default()
-            .insert(day)
+            .get(&player.uid)
+            .is_some_and(|s| s.contains(&day))
         {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
@@ -6163,6 +6194,10 @@ impl ArenaEngine {
             RewardEntry::TmTreasureCoin(800),
         ];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.tm_claimed_rank_days
+            .entry(player.uid)
+            .or_default()
+            .insert(day);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -6174,8 +6209,8 @@ impl ArenaEngine {
         if self.tm_rec_day.get(&player.uid).copied() == Some(1) {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
-        self.tm_rec_day.insert(player.uid, 1);
         let pushes = grant_rewards_to_player(player, &[RewardEntry::Gold(50)], now_ts)?;
+        self.tm_rec_day.insert(player.uid, 1);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -6187,12 +6222,12 @@ impl ArenaEngine {
         if self.tm_rec_challenge.get(&player.uid).copied() == Some(1) {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
-        self.tm_rec_challenge.insert(player.uid, 1);
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::TmTreasureCoin(300), RewardEntry::ArenaCoin(100)],
             now_ts,
         )?;
+        self.tm_rec_challenge.insert(player.uid, 1);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -6737,10 +6772,11 @@ impl TmProgressEngine {
         if cur < goal {
             return Err("goal_not_reached");
         }
-        if !self.claimed.entry(player.uid).or_default().insert(id) {
+        if self.claimed.get(&player.uid).is_some_and(|s| s.contains(&id)) {
             return Ok((DtoValue::from("received"), Vec::new()));
         }
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.claimed.entry(player.uid).or_default().insert(id);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -7597,12 +7633,9 @@ impl SuperMapEngine {
         player: &mut PlayerState,
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
-        {
-            let st = self.players.entry(player.uid).or_default();
-            st.proceed_start_time = now_ts;
-        }
         let rewards = [RewardEntry::Copper(50_000)];
         let pushes = grant_rewards_to_player(player, &rewards, now_ts)?;
+        self.players.entry(player.uid).or_default().proceed_start_time = now_ts;
         let reward_arr = DtoValue::Array(rewards.iter().copied().map(RewardEntry::to_triplet_dto).collect());
         let mut build_info = BTreeMap::new();
         build_info.insert("1001".to_owned(), DtoValue::from(1u32));
@@ -8351,12 +8384,18 @@ impl SignAndOnlineService {
         if player.online_accum_secs < req_secs {
             return Err("online_time_not_enough");
         }
-        let claimed = self.claimed_online_tiers.entry(player.uid).or_default();
-        if claimed.contains(&tier_id) {
+        if self
+            .claimed_online_tiers
+            .get(&player.uid)
+            .is_some_and(|claimed| claimed.contains(&tier_id))
+        {
             return Err("online_tier_already_claimed");
         }
-        claimed.insert(tier_id);
         let pushes = grant_rewards_to_player(player, &[entry], now_ts)?;
+        self.claimed_online_tiers
+            .entry(player.uid)
+            .or_default()
+            .insert(tier_id);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -8605,29 +8644,37 @@ impl DailyTaskEngine {
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
         self.ensure_seeded(player.uid);
-        let prog = self
-            .tasks
-            .get_mut(&player.uid)
-            .and_then(|m| m.get_mut(&task_id))
-            .ok_or("task_not_found")?;
-        if prog.status == 2 {
-            return Err("task_already_claimed");
-        }
-        if prog.num < prog.target {
-            return Err("task_not_finished");
-        }
-        prog.status = 2;
-        let gained_score = prog.score.max(20);
-        let new_pts = {
-            let p = self.active_points.entry(player.uid).or_insert(0);
-            *p += gained_score;
-            *p
+        let gained_score = {
+            let prog = self
+                .tasks
+                .get(&player.uid)
+                .and_then(|m| m.get(&task_id))
+                .ok_or("task_not_found")?;
+            if prog.status == 2 {
+                return Err("task_already_claimed");
+            }
+            if prog.num < prog.target {
+                return Err("task_not_finished");
+            }
+            prog.score.max(20)
         };
         let pushes = grant_rewards_to_player(
             player,
             &[RewardEntry::Gold(20), RewardEntry::Copper(20_000)],
             now_ts,
         )?;
+        if let Some(prog) = self
+            .tasks
+            .get_mut(&player.uid)
+            .and_then(|m| m.get_mut(&task_id))
+        {
+            prog.status = 2;
+        }
+        let new_pts = {
+            let p = self.active_points.entry(player.uid).or_insert(0);
+            *p += gained_score;
+            *p
+        };
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -8648,11 +8695,10 @@ impl DailyTaskEngine {
         if score_threshold == 0 || cur_pts < score_threshold {
             return Err("active_point_not_enough");
         }
-        if !self
+        if self
             .claimed_score_boxes
-            .entry(player.uid)
-            .or_default()
-            .insert(score_threshold)
+            .get(&player.uid)
+            .is_some_and(|s| s.contains(&score_threshold))
         {
             return Err("box_already_claimed");
         }
@@ -8661,6 +8707,10 @@ impl DailyTaskEngine {
             &[RewardEntry::Gold(50), RewardEntry::Item { tid: 22102, qty: 1 }],
             now_ts,
         )?;
+        self.claimed_score_boxes
+            .entry(player.uid)
+            .or_default()
+            .insert(score_threshold);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -8671,26 +8721,30 @@ impl DailyTaskEngine {
         now_ts: u64,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
         self.ensure_seeded(player.uid);
+        let mut staged_tasks = self.tasks.get(&player.uid).cloned().unwrap_or_default();
         let mut claimed_tasks = 0u32;
         let mut added_score = 0u32;
-        if let Some(map) = self.tasks.get_mut(&player.uid) {
-            for prog in map.values_mut() {
-                if prog.status < 2 && prog.num >= prog.target {
-                    prog.status = 2;
-                    claimed_tasks += 1;
-                    added_score += prog.score.max(20);
-                }
+        for prog in staged_tasks.values_mut() {
+            if prog.status < 2 && prog.num >= prog.target {
+                prog.status = 2;
+                claimed_tasks += 1;
+                added_score += prog.score.max(20);
             }
         }
-        let total_pts = {
-            let p = self.active_points.entry(player.uid).or_insert(0);
-            *p += added_score;
-            *p
-        };
+        let total_pts = self
+            .active_points
+            .get(&player.uid)
+            .copied()
+            .unwrap_or(0)
+            + added_score;
         let mut claimed_boxes = 0u32;
-        let boxes = self.claimed_score_boxes.entry(player.uid).or_default();
+        let mut staged_boxes = self
+            .claimed_score_boxes
+            .get(&player.uid)
+            .cloned()
+            .unwrap_or_default();
         for step in [20u32, 40, 60, 80, 100, 120] {
-            if total_pts >= step && boxes.insert(step) {
+            if total_pts >= step && staged_boxes.insert(step) {
                 claimed_boxes += 1;
             }
         }
@@ -8707,6 +8761,9 @@ impl DailyTaskEngine {
         } else {
             Vec::new()
         };
+        self.tasks.insert(player.uid, staged_tasks);
+        self.active_points.insert(player.uid, total_pts);
+        self.claimed_score_boxes.insert(player.uid, staged_boxes);
         Ok((
             DtoValue::map([
                 ("ret", DtoValue::from("ok")),
@@ -8736,11 +8793,10 @@ impl DailyTaskEngine {
         if task_id == 0 {
             return Err("invalid_task_id");
         }
-        if !self
+        if self
             .completed_main_tasks
-            .entry(player.uid)
-            .or_default()
-            .insert(task_id)
+            .get(&player.uid)
+            .is_some_and(|s| s.contains(&task_id))
         {
             return Err("task_already_completed");
         }
@@ -8749,6 +8805,10 @@ impl DailyTaskEngine {
             &[RewardEntry::Gold(50), RewardEntry::Copper(25_000)],
             now_ts,
         )?;
+        self.completed_main_tasks
+            .entry(player.uid)
+            .or_default()
+            .insert(task_id);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -8908,22 +8968,27 @@ impl AchievementEngine {
         if achieve_id == 0 {
             return Err("invalid_achieve_id");
         }
+        if self
+            .progress
+            .get(&player.uid)
+            .and_then(|m| m.get(&achieve_id))
+            .is_some_and(|e| e.1 == 1)
+        {
+            return Err("achievement_already_claimed");
+        }
+        let pushes = grant_rewards_to_player(
+            player,
+            &[RewardEntry::Gold(100), RewardEntry::Copper(50_000)],
+            now_ts,
+        )?;
         let entry = self
             .progress
             .entry(player.uid)
             .or_default()
             .entry(achieve_id)
             .or_insert((1, 0));
-        if entry.1 == 1 {
-            return Err("achievement_already_claimed");
-        }
         entry.1 = 1;
         *self.points.entry(player.uid).or_insert(0) += 10;
-        let pushes = grant_rewards_to_player(
-            player,
-            &[RewardEntry::Gold(100), RewardEntry::Copper(50_000)],
-            now_ts,
-        )?;
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -8936,11 +9001,10 @@ impl AchievementEngine {
         if box_id == 0 {
             return Err("invalid_box_id");
         }
-        if !self
+        if self
             .claimed_boxes
-            .entry(player.uid)
-            .or_default()
-            .insert(box_id)
+            .get(&player.uid)
+            .is_some_and(|s| s.contains(&box_id))
         {
             return Err("box_already_claimed");
         }
@@ -8949,6 +9013,10 @@ impl AchievementEngine {
             &[RewardEntry::Gold(150), RewardEntry::Item { tid: 16012, qty: 2 }],
             now_ts,
         )?;
+        self.claimed_boxes
+            .entry(player.uid)
+            .or_default()
+            .insert(box_id);
         Ok((DtoValue::from("ok"), pushes))
     }
 
@@ -10682,5 +10750,229 @@ mod unit_tests {
         assert_eq!(sign.super_checkin_fetch_reward(&mut p, TS).unwrap_err(), "bag_full");
         assert_eq!(sign.super_checkin_acc.get(&p.uid).copied().unwrap_or(0), 0);
         assert_eq!(p.gold, gold_after_sign);
+    }
+
+    #[test]
+    fn rem5_daily_copy_pass_and_sweep_are_atomic_on_bag_full() {
+        let mut copy = CopyCampaignEngine::default();
+        let mut daily = DailyCopyEngine::default();
+        let mut p = PlayerState::new(888, "DailyCopyAtomicTester", 1);
+        p.level = 50;
+        p.gold = 50_000;
+
+        // Fill Treasure sub-bag to 200/200 (matching live `bridge.rs` `Treasure` capacity = 200)
+        p.bag
+            .grid_max
+            .insert(crate::player::BagCategory::Treasure, 200);
+        assert!(p.bag.add_item(181_002, 200, TS).is_ok());
+        assert!(p.bag.is_category_full(crate::player::BagCategory::Treasure));
+
+        // Path A1: `copy_daily.pass` on first clear (`copy_type=3, point=301`) -> `bag_full`
+        assert!(daily.attack(&p, 3, 301, &mut copy).is_ok());
+        assert!(daily.pending.contains_key(&p.uid));
+        let info_before = daily.get_info(p.uid, Some(3));
+        assert_eq!(info_before.get("last_num").and_then(DtoValue::as_u32), Some(2));
+        assert_eq!(
+            info_before.get("pass").and_then(DtoValue::as_array).map(<[_]>::len),
+            Some(0)
+        );
+
+        assert_eq!(daily.pass(&mut p, 3, 301, TS).unwrap_err(), "bag_full");
+        assert!(
+            daily.pending.contains_key(&p.uid),
+            "pending must remain intact after bag_full"
+        );
+        let info_after_fail = daily.get_info(p.uid, Some(3));
+        assert_eq!(
+            info_after_fail.get("last_num").and_then(DtoValue::as_u32),
+            Some(2),
+            "last_num must not drop on bag_full"
+        );
+        assert_eq!(
+            info_after_fail.get("pass").and_then(DtoValue::as_array).map(<[_]>::len),
+            Some(0),
+            "passed_points must not be marked on bag_full"
+        );
+
+        // Free 1 treasure slot -> first clear succeeds cleanly
+        let (t_start, t_end) = crate::player::BagCategory::Treasure.gid_range();
+        let freed_gid = *p
+            .bag
+            .slots
+            .range(t_start..=t_end)
+            .next()
+            .expect("has treasure")
+            .0;
+        p.bag.slots.remove(&freed_gid);
+        let (pass_ok, _) = daily.pass(&mut p, 3, 301, TS).expect("pass after freeing 1 slot");
+        assert_eq!(pass_ok.get("last_num").and_then(DtoValue::as_u32), Some(2));
+        assert!(!daily.pending.contains_key(&p.uid));
+
+        // `pass` added 1x 181_001 into the freed slot, so `Treasure` is back at 200/200;
+        // test replay `pass` + `sweep`
+        assert!(daily.attack(&p, 3, 301, &mut copy).is_ok());
+        assert_eq!(daily.pass(&mut p, 3, 301, TS).unwrap_err(), "bag_full");
+        assert!(daily.pending.contains_key(&p.uid));
+        assert_eq!(
+            daily.get_info(p.uid, Some(3)).get("last_num").and_then(DtoValue::as_u32),
+            Some(2)
+        );
+
+        // Path B: `sweep` on 200/200 full treasure bag preserves `last_num == 2`
+        assert_eq!(daily.sweep(&mut p, 3, 301, TS).unwrap_err(), "bag_full");
+        assert_eq!(
+            daily.get_info(p.uid, Some(3)).get("last_num").and_then(DtoValue::as_u32),
+            Some(2)
+        );
+
+        // Free 1 slot -> sweep succeeds and decrements `last_num` 2 -> 1
+        let freed_gid2 = *p
+            .bag
+            .slots
+            .range(t_start..=t_end)
+            .next()
+            .expect("has treasure")
+            .0;
+        p.bag.slots.remove(&freed_gid2);
+        let (sweep_ok, _) = daily.sweep(&mut p, 3, 301, TS).expect("sweep after freeing 1 slot");
+        assert_eq!(sweep_ok.get("last_num").and_then(DtoValue::as_u32), Some(1));
+    }
+
+    #[test]
+    fn rem5_all_battle_copy_siblings_are_atomic_on_bag_full() {
+        let mut copy = CopyCampaignEngine::default();
+        let mut p = PlayerState::new(889, "SiblingAtomicTester", 1);
+        p.level = 60;
+        p.gold = 50_000;
+        p.online_accum_secs = 20_000;
+
+        // Seed 2x 19_186 in Item bag and lock Item grid_max = 1 so consuming 1x still leaves the slot occupied
+        // and adding 10_015 fails with `bag_full`
+        assert!(p.bag.add_item(19_186, 2, TS).is_ok());
+        for cat in crate::player::BagCategory::ALL {
+            p.bag
+                .grid_max
+                .insert(cat, if cat == crate::player::BagCategory::Item { 1 } else { 0 });
+        }
+
+        // 1. CopyCampaignEngine::fetch_fresher_reward
+        assert_eq!(copy.fetch_fresher_reward(&mut p, TS).unwrap_err(), "bag_full");
+        assert_eq!(copy.fresher_reward_index.get(&p.uid).copied().unwrap_or(0), 0);
+
+        // 2. DotaTowerEngine::{pass, open_box_ext, quick_sweep, one_key_sweep_normal_tower}
+        let mut dota = DotaTowerEngine::default();
+        assert_eq!(dota.pass(&mut p, 0, 5, true, TS).unwrap_err(), "bag_full");
+        assert!(!dota.players.contains_key(&p.uid));
+        assert_eq!(dota.open_box_ext(&mut p, false, TS).unwrap_err(), "bag_full");
+        assert!(!dota.players.contains_key(&p.uid));
+        dota.players.entry(p.uid).or_default().normal_max_layer = 5;
+        assert_eq!(dota.quick_sweep(&mut p, false, TS).unwrap_err(), "bag_full");
+        assert_eq!(dota.players[&p.uid].normal_layer, 0);
+        assert_eq!(
+            dota.one_key_sweep_normal_tower(&mut p, true, TS).unwrap_err(),
+            "bag_full"
+        );
+        assert_eq!(dota.players[&p.uid].normal_layer, 0);
+
+        // 3. AwakeCopyEngine::quick_battle
+        let mut awake = AwakeCopyEngine::default();
+        assert_eq!(awake.quick_battle(&mut p, 1, &mut copy, TS).unwrap_err(), "bag_full");
+        assert_eq!(awake.left_attack_num.get(&p.uid).copied().unwrap_or(3), 3);
+        assert!(awake.passed.get(&p.uid).is_none_or(|s| s.is_empty()));
+
+        // 4. DiscoverEngine::receive_patrol_reward
+        let mut discover = DiscoverEngine::default();
+        assert!(discover.patrol(p.uid, 1, TS).is_ok());
+        assert_eq!(discover.receive_patrol_reward(&mut p, 1, TS).unwrap_err(), "bag_full");
+        assert!(discover.patrolling_cities.contains_key(&(p.uid, 1)));
+
+        // 5. DevilCopyEngine::pass
+        let mut devil = DevilCopyEngine::default();
+        assert_eq!(devil.pass(&mut p, 1, &mut copy, TS).unwrap_err(), "bag_full");
+        assert!(devil
+            .states
+            .get(&p.uid)
+            .is_none_or(|s| s.cleared_ids.is_empty()));
+
+        // 6. ArenaEngine::{tm_rec_rank_reward, tm_challenge_winner}
+        let mut arena = ArenaEngine::default();
+        assert_eq!(arena.tm_rec_rank_reward(&mut p, 0, TS).unwrap_err(), "bag_full");
+        assert!(arena
+            .tm_claimed_rank_days
+            .get(&p.uid)
+            .is_none_or(|s| s.is_empty()));
+        let empty_players = BTreeMap::new();
+        arena.tm_atk_num.insert(p.uid, 2);
+        assert_eq!(
+            arena
+                .tm_challenge_winner(&mut p, "pid_1", &empty_players, &mut copy, TS)
+                .unwrap_err(),
+            "bag_full"
+        );
+        assert_eq!(
+            p.bag.count_by_tid(19_186),
+            2,
+            "19_186 ticket must not be consumed on bag_full"
+        );
+        assert_eq!(arena.tm_atk_num.get(&p.uid).copied(), Some(2));
+        assert_eq!(arena.tm_defend_num.get(&p.uid).copied().unwrap_or(0), 0);
+
+        // 7. TmProgressEngine::receive_reward
+        let mut tm_prog = TmProgressEngine::default();
+        assert_eq!(
+            tm_prog
+                .receive_reward(&mut p, 100_110, 20, 301, TS)
+                .unwrap_err(),
+            "bag_full"
+        );
+        assert!(tm_prog
+            .claimed
+            .get(&p.uid)
+            .is_none_or(|s| s.is_empty()));
+
+        // 8. SignAndOnlineService::fetch_online_reward (tier 1 grants Item 22102)
+        let mut sign = SignAndOnlineService::default();
+        assert_eq!(sign.fetch_online_reward(&mut p, 1, TS).unwrap_err(), "bag_full");
+        assert!(sign
+            .claimed_online_tiers
+            .get(&p.uid)
+            .is_none_or(|s| s.is_empty()));
+
+        // 9. DailyTaskEngine::receive_active_point
+        let mut daily_task = DailyTaskEngine::default();
+        daily_task.active_points.insert(p.uid, 100);
+        assert_eq!(
+            daily_task.receive_active_point(&mut p, 20, TS).unwrap_err(),
+            "bag_full"
+        );
+        assert!(daily_task
+            .claimed_score_boxes
+            .get(&p.uid)
+            .is_none_or(|s| s.is_empty()));
+
+        // 10. AchievementEngine::receive_achievement_point_prize
+        let mut ach = AchievementEngine::default();
+        assert_eq!(
+            ach.receive_achievement_point_prize(&mut p, 1, TS).unwrap_err(),
+            "bag_full"
+        );
+        assert!(ach.claimed_boxes.get(&p.uid).is_none_or(|s| s.is_empty()));
+
+        // Restore bag capacity and verify previously-failed calls now succeed!
+        for cat in crate::player::BagCategory::ALL {
+            p.bag.grid_max.insert(cat, 300);
+        }
+        assert!(copy.fetch_fresher_reward(&mut p, TS).is_ok());
+        assert_eq!(copy.fresher_reward_index.get(&p.uid).copied(), Some(1));
+        assert!(discover.receive_patrol_reward(&mut p, 1, TS).is_ok());
+        assert!(!discover.patrolling_cities.contains_key(&(p.uid, 1)));
+        assert!(arena
+            .tm_challenge_winner(&mut p, "pid_1", &empty_players, &mut copy, TS)
+            .is_ok());
+        assert_eq!(p.bag.count_by_tid(19_186), 1);
+        assert_eq!(arena.tm_atk_num.get(&p.uid).copied(), Some(3));
+        assert!(sign.fetch_online_reward(&mut p, 1, TS).is_ok());
+        assert!(daily_task.receive_active_point(&mut p, 20, TS).is_ok());
+        assert!(ach.receive_achievement_point_prize(&mut p, 1, TS).is_ok());
     }
 }
