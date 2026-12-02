@@ -440,11 +440,20 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                             .ok_or_else(|| "invalid_sell_entry".to_string())?;
                         entries.push(single);
                         return Ok(entries);
-                    } else {
-                        let e0 = parse_single_sell_entry(v0)?
-                            .ok_or_else(|| "invalid_sell_entry".to_string())?;
-                        entries.push(e0);
                     }
+                }
+                let mut assoc_keyed: Vec<(usize, &Value)> = Vec::with_capacity(assoc.len());
+                for (k, v) in assoc {
+                    let Ok(idx) = k.parse::<usize>() else {
+                        return Err("invalid_sell_entry".to_string());
+                    };
+                    assoc_keyed.push((idx, v));
+                }
+                assoc_keyed.sort_by_key(|(idx, _)| *idx);
+                for (_, v) in assoc_keyed {
+                    let e = parse_single_sell_entry(v)?
+                        .ok_or_else(|| "invalid_sell_entry".to_string())?;
+                    entries.push(e);
                 }
                 for item in dense {
                     let e = parse_single_sell_entry(item)?
@@ -462,10 +471,13 @@ fn parse_sell_bag_entries(req: &RpcRequest) -> Result<Vec<SellBagEntry>, String>
                         return Ok(entries);
                     }
                 }
-                let mut keyed: Vec<(usize, &Value)> = obj
-                    .iter()
-                    .filter_map(|(k, v)| k.parse::<usize>().ok().map(|idx| (idx, v)))
-                    .collect();
+                let mut keyed: Vec<(usize, &Value)> = Vec::new();
+                for (k, v) in obj.iter() {
+                    let Ok(idx) = k.parse::<usize>() else {
+                        return Err("invalid_sell_entry".to_string());
+                    };
+                    keyed.push((idx, v));
+                }
                 keyed.sort_by_key(|(idx, _)| *idx);
                 for (_, item) in keyed {
                     let e = parse_single_sell_entry(item)?
@@ -4758,6 +4770,35 @@ mod tests {
         });
         assert_eq!(
             parse_sell_bag_entries(&zero_req).unwrap_err(),
+            "invalid_sell_entry"
+        );
+
+        // Invalid assoc["1"] ([0, 1]) alongside valid dense ([30005, 1]) must ALSO error!
+        let mixed_assoc1_req = RpcRequest::with_seq_id(
+            "bag.sellItems",
+            4,
+            vec![Value::Array {
+                dense: vec![Value::dense_array(vec![Value::Int(30005), Value::Int(1)])],
+                assoc: vec![("1".to_string(), Value::dense_array(vec![Value::Int(0), Value::Int(1)]))],
+            }],
+            "tok",
+        );
+        assert_eq!(
+            parse_sell_bag_entries(&mixed_assoc1_req).unwrap_err(),
+            "invalid_sell_entry"
+        );
+
+        let stray_key_req = RpcRequest::with_seq_id(
+            "bag.sellItems",
+            5,
+            vec![Value::Array {
+                dense: vec![Value::dense_array(vec![Value::Int(30005), Value::Int(1)])],
+                assoc: vec![("stray".to_string(), Value::dense_array(vec![Value::Int(30005), Value::Int(1)]))],
+            }],
+            "tok",
+        );
+        assert_eq!(
+            parse_sell_bag_entries(&stray_key_req).unwrap_err(),
             "invalid_sell_entry"
         );
 

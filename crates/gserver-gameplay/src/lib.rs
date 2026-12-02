@@ -1529,4 +1529,133 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn new2_daily_task_records_actual_clamped_sweep_count() {
+        let mut eng = GameplayEngine::new(1234);
+        eng.register_player(PlayerState::new(2001, "DailySweeper", 1));
+        if let Some(p) = eng.players.get_mut(&2001) {
+            p.execution = 5_000;
+        }
+        assert_eq!(
+            eng.dispatch(2001, &RpcRequest::new("arena.enterArena", vec![], 1), NOW)
+                .response
+                .err,
+            "ok"
+        );
+        // arena.sweep([2, 100]) clamps to 5 actual sweeps; dailytask["3"]["num"] must be 5, NOT 100!
+        let sweep_out = eng.dispatch(
+            2001,
+            &RpcRequest::new(
+                "arena.sweep",
+                vec![DtoValue::from(2i32), DtoValue::from(100i32)],
+                2,
+            ),
+            NOW,
+        );
+        assert_eq!(sweep_out.response.err, "ok");
+        let rounds_len = sweep_out
+            .response
+            .ret
+            .get("rounds")
+            .and_then(DtoValue::as_array)
+            .map_or(0, |a| a.len());
+        assert_eq!(rounds_len, 5);
+        let dt_info = eng
+            .dispatch(2001, &RpcRequest::new("dailytask.getInfo", vec![], 3), NOW)
+            .response
+            .ret;
+        let dt3_num = dt_info
+            .get("dailytask")
+            .and_then(|d| d.get("3"))
+            .and_then(|t| t.get("num"))
+            .and_then(DtoValue::as_u32);
+        assert_eq!(dt3_num, Some(5));
+
+        // copy.sweep([1001, 100101, 200]) clamps to daily_cap; after resetAtkNum, dailytask["1"]["num"]
+        // starts at 1, +1 from copy.pass, +actual_copy_rounds (daily_cap < 200), NOT +200!
+        if let Some(p) = eng.players.get_mut(&2001) {
+            p.gold = 1_000;
+        }
+        assert_eq!(
+            eng.dispatch(
+                2001,
+                &RpcRequest::new("copy.pass", vec![DtoValue::from(1001), DtoValue::from(100101)], 4),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        assert_eq!(
+            eng.dispatch(
+                2001,
+                &RpcRequest::new("copy.resetAtkNum", vec![DtoValue::from(1001), DtoValue::from(100101)], 5),
+                NOW
+            )
+            .response
+            .err,
+            "ok"
+        );
+        let copy_sweep = eng.dispatch(
+            2001,
+            &RpcRequest::new(
+                "copy.sweep",
+                vec![DtoValue::from(1001), DtoValue::from(100101), DtoValue::from(200)],
+                6,
+            ),
+            NOW,
+        );
+        assert_eq!(copy_sweep.response.err, "ok");
+        let actual_copy_rounds = copy_sweep
+            .response
+            .ret
+            .as_array()
+            .map_or(0, |a| a.len()) as u32;
+        assert!(actual_copy_rounds < 200);
+        let dt_info2 = eng
+            .dispatch(2001, &RpcRequest::new("dailytask.getInfo", vec![], 6), NOW)
+            .response
+            .ret;
+        let dt1_num = dt_info2
+            .get("dailytask")
+            .and_then(|d| d.get("1"))
+            .and_then(|t| t.get("num"))
+            .and_then(DtoValue::as_u32);
+        assert_eq!(dt1_num, Some(1 + 1 + actual_copy_rounds));
+    }
+
+    #[test]
+    fn new3_tm_and_elite_copy_reject_overflow_and_negative_ids() {
+        let mut eng = GameplayEngine::new(5678);
+        eng.register_player(PlayerState::new(2002, "IdOverflow", 1));
+        let bad_norm = DtoValue::from((1i64 << 32) + 1001);
+        let bad_norm_stage = DtoValue::from((1i64 << 32) + 100_101);
+        let bad_elite = DtoValue::from((1i64 << 32) + 2001);
+        let bad_elite_stage = DtoValue::from((1i64 << 32) + 200_101);
+        let neg = DtoValue::from(-1001i32);
+
+        for (method, args, expected_err) in [
+            ("copy.getCopy", vec![bad_norm.clone()], "invalid_copy_stage"),
+            ("timeMachineCopy.getCopy", vec![bad_norm.clone()], "invalid_copy_stage"),
+            ("timeMachineCopy.attack", vec![bad_norm.clone(), DtoValue::from(100_101)], "invalid_copy_stage"),
+            ("timeMachineCopy.attack", vec![DtoValue::from(1001), bad_norm_stage.clone()], "invalid_copy_stage"),
+            ("timeMachineCopy.attack", vec![bad_norm_stage.clone()], "invalid_copy_stage"),
+            ("timeMachineCopy.pass", vec![bad_norm.clone(), DtoValue::from(100_101)], "invalid_copy_stage"),
+            ("timeMachineCopy.pass", vec![DtoValue::from(1001), bad_norm_stage.clone()], "invalid_copy_stage"),
+            ("timeMachineCopy.pass", vec![neg.clone()], "invalid_copy_stage"),
+            ("copy.sweep", vec![bad_norm.clone(), DtoValue::from(100_101), DtoValue::from(1)], "invalid_copy_stage"),
+            ("timeMachineCopy.sweep", vec![bad_norm.clone(), DtoValue::from(100_101), DtoValue::from(1)], "invalid_copy_stage"),
+            ("ecopy.getCopy", vec![bad_elite.clone()], "invalid_elite_chapter"),
+            ("ecopy.attack", vec![bad_elite.clone(), DtoValue::from(200_101)], "invalid_elite_chapter"),
+            ("ecopy.attack", vec![DtoValue::from(2001), bad_elite_stage.clone()], "invalid_copy_stage"),
+            ("ecopy.pass", vec![bad_elite.clone(), DtoValue::from(200_101)], "invalid_elite_chapter"),
+            ("ecopy.pass", vec![DtoValue::from(2001), bad_elite_stage.clone()], "invalid_copy_stage"),
+            ("ecopy.sweep", vec![bad_elite, DtoValue::from(200_101), DtoValue::from(1)], "invalid_elite_chapter"),
+            ("ecopy.sweep", vec![DtoValue::from(2001), bad_elite_stage, DtoValue::from(1)], "invalid_copy_stage"),
+        ] {
+            let out = eng.dispatch(2002, &RpcRequest::new(method, args, 10), NOW);
+            assert_eq!(out.response.err, expected_err, "{method} failed");
+        }
+    }
 }

@@ -161,7 +161,7 @@ fn dto_to_u32_vec(val: Option<&DtoValue>) -> Vec<u32> {
     }
 }
 
-fn parse_optional_positive_dto_u32(
+pub(crate) fn parse_optional_positive_dto_u32(
     val: Option<&DtoValue>,
     err_code: &'static str,
 ) -> Result<Option<u32>, &'static str> {
@@ -182,6 +182,36 @@ fn parse_optional_positive_dto_u32(
     match parsed {
         Some(n) if n > 0 => u32::try_from(n).map(Some).map_err(|_| err_code),
         _ => Err(err_code),
+    }
+}
+
+fn parse_positive_id_arg_or_default(val: Option<&DtoValue>, default: u32) -> u32 {
+    match val {
+        None => default,
+        Some(v) => parse_optional_positive_dto_u32(Some(v), "")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+    }
+}
+
+fn parse_nonneg_u32_or_default(val: Option<&DtoValue>, default: u32) -> u32 {
+    match val {
+        None => default,
+        Some(DtoValue::Int(n)) if *n >= 0 => u32::try_from(*n).unwrap_or(u32::MAX),
+        Some(DtoValue::Float(d))
+            if d.is_finite() && d.fract() == 0.0 && *d >= 0.0 && (*d as i64 as f64) == *d =>
+        {
+            u32::try_from(*d as i64).unwrap_or(u32::MAX)
+        }
+        Some(DtoValue::Str(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n >= 0)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            .unwrap_or(u32::MAX),
+        _ => u32::MAX,
     }
 }
 
@@ -1084,67 +1114,48 @@ impl GameplayEngine {
                     Ok(self.copy.get_list_ext(uid, copy_type, true))
                 }
                 rpc::COPY_GET_COPY => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    Ok(self.copy.get_chapter_ext(uid, chapter_id, false))
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    if chapter_id == 0 {
+                        Err("invalid_copy_stage")
+                    } else {
+                        Ok(self.copy.get_chapter_ext(uid, chapter_id, false))
+                    }
                 }
                 "timeMachineCopy.getCopy" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    Ok(self.copy.get_chapter_ext(uid, chapter_id, true))
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    if chapter_id == 0 {
+                        Err("invalid_copy_stage")
+                    } else {
+                        Ok(self.copy.get_chapter_ext(uid, chapter_id, true))
+                    }
                 }
                 rpc::USER_BEFORE_LOGIN_BATTLE => {
                     self.copy
                         .attack_stage(&self.players[&uid], 1001, 100101, true)
                 }
                 rpc::COPY_ATTACK => {
-                    let chapter_id = match req.args.first() {
-                        Some(v) => v
-                            .as_i64()
-                            .filter(|&n| n > 0)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(0),
-                        None => 1001,
-                    };
-                    let copy_id = match req.args.get(1) {
-                        Some(v) => v
-                            .as_i64()
-                            .filter(|&n| n > 0)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(0),
-                        None => 100101,
-                    };
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
                     self.copy
                         .attack_stage(&self.players[&uid], chapter_id, copy_id, false)
                 }
                 "timeMachineCopy.attack" => {
                     let (chapter_id, copy_id) = if req.args.len() >= 2 {
                         (
-                            req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001),
-                            req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100_101),
+                            parse_positive_id_arg_or_default(req.args.first(), 1001),
+                            parse_positive_id_arg_or_default(req.args.get(1), 100_101),
                         )
                     } else {
-                        let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_101);
-                        ((cid / 100).max(1001), cid)
+                        let cid = parse_positive_id_arg_or_default(req.args.first(), 100_101);
+                        let ch = if cid == 0 { 0 } else { (cid / 100).max(1001) };
+                        (ch, cid)
                     };
                     self.copy
                         .attack_tm_stage(&self.players[&uid], chapter_id, copy_id)
                 }
                 rpc::COPY_PASS => {
-                    let chapter_id = match req.args.first() {
-                        Some(v) => v
-                            .as_i64()
-                            .filter(|&n| n > 0)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(0),
-                        None => 1001,
-                    };
-                    let copy_id = match req.args.get(1) {
-                        Some(v) => v
-                            .as_i64()
-                            .filter(|&n| n > 0)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(0),
-                        None => 100101,
-                    };
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.copy.pass_stage(player, chapter_id, copy_id, now_ts);
                     if out.is_ok() {
@@ -1159,12 +1170,13 @@ impl GameplayEngine {
                 "timeMachineCopy.pass" => {
                     let (chapter_id, copy_id) = if req.args.len() >= 2 {
                         (
-                            req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001),
-                            req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100_101),
+                            parse_positive_id_arg_or_default(req.args.first(), 1001),
+                            parse_positive_id_arg_or_default(req.args.get(1), 100_101),
                         )
                     } else {
-                        let cid = req.args.first().and_then(DtoValue::as_u32).unwrap_or(100_101);
-                        ((cid / 100).max(1001), cid)
+                        let cid = parse_positive_id_arg_or_default(req.args.first(), 100_101);
+                        let ch = if cid == 0 { 0 } else { (cid / 100).max(1001) };
+                        (ch, cid)
                     };
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.copy.pass_tm_stage(player, chapter_id, copy_id, now_ts);
@@ -1180,13 +1192,17 @@ impl GameplayEngine {
                 | "copy.fail"
                 | "timeMachineCopy.fail"
                 | "timeMachineCopy.battleFail" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
-                    Ok(self.copy.battle_fail_ext(uid, chapter_id, copy_id, is_tm))
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
+                    if chapter_id == 0 || copy_id == 0 {
+                        Err("invalid_copy_stage")
+                    } else {
+                        Ok(self.copy.battle_fail_ext(uid, chapter_id, copy_id, is_tm))
+                    }
                 }
                 rpc::COPY_SWEEP | "timeMachineCopy.sweep" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
                     match parse_optional_positive_dto_u32(req.args.get(2), "invalid_sweep_count") {
                         Err(code) => Err(code),
                         Ok(num_opt) => {
@@ -1195,8 +1211,13 @@ impl GameplayEngine {
                             let out = self
                                 .copy
                                 .sweep_stage_ext(player, chapter_id, copy_id, num, now_ts, is_tm);
-                            if out.is_ok() {
-                                self.daily_task.record_progress(uid, 1, num, 1);
+                            if let Ok((ref ret, _)) = out {
+                                let actual = ret
+                                    .as_array()
+                                    .and_then(|arr| u32::try_from(arr.len()).ok())
+                                    .unwrap_or(1)
+                                    .max(1);
+                                self.daily_task.record_progress(uid, 1, actual, 1);
                             }
                             out.map(|(ret, pushes)| {
                                 client_pushes.extend(pushes);
@@ -1208,8 +1229,13 @@ impl GameplayEngine {
                 "timeMachineCopy.oneKeySweepCopy" => {
                     let player = self.players.get_mut(&uid).unwrap();
                     let out = self.copy.one_key_sweep_tm_copy(player, now_ts);
-                    if out.is_ok() {
-                        self.daily_task.record_progress(uid, 1, 1, 1);
+                    if let Ok((ref ret, _)) = out {
+                        let actual = ret
+                            .get("strongh_num")
+                            .and_then(DtoValue::as_u32)
+                            .unwrap_or(1)
+                            .max(1);
+                        self.daily_task.record_progress(uid, 1, actual, 1);
                     }
                     out.map(|(ret, pushes)| {
                         client_pushes.extend(pushes);
@@ -1222,8 +1248,8 @@ impl GameplayEngine {
                 | "timeMachineCopy.resetAtk"
                 | "timeMachineCopy.resetAtkNum"
                 | "timeMachineCopy.oneKeyResetAtk" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
                         .reset_attack_count_ext(player, chapter_id, copy_id, now_ts, is_tm)
@@ -1236,8 +1262,8 @@ impl GameplayEngine {
                 | rpc::COPY_GET_PRIZE
                 | "timeMachineCopy.fetchPrize"
                 | "timeMachineCopy.getPrize" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    let box_idx = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(0);
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let box_idx = parse_nonneg_u32_or_default(req.args.get(1), 0);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
                         .fetch_chapter_prize_ext(player, chapter_id, box_idx, now_ts, is_tm)
@@ -1247,8 +1273,8 @@ impl GameplayEngine {
                         })
                 }
                 rpc::COPY_FETCH_BOX_REWARD | "timeMachineCopy.fetchBoxReward" => {
-                    let chapter_id = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1001);
-                    let copy_id = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(100101);
+                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
                     let player = self.players.get_mut(&uid).unwrap();
                     self.copy
                         .fetch_stage_box_reward_ext(player, chapter_id, copy_id, now_ts, is_tm)
@@ -1282,17 +1308,21 @@ impl GameplayEngine {
                 | "copy_elite.getEliteCopyInfo"
                 | "copy_elite.getInfo" => Ok(EliteCopyEngine::get_elite_copy_info(&mut self.copy, uid)),
                 "ecopy.getCopy" | "copy_elite.getCopy" => {
-                    let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
-                    Ok(EliteCopyEngine::get_chapter(&mut self.copy, uid, ch))
+                    let ch = parse_positive_id_arg_or_default(req.args.first(), 2001);
+                    if !(2001..=2170).contains(&ch) {
+                        Err("invalid_elite_chapter")
+                    } else {
+                        Ok(EliteCopyEngine::get_chapter(&mut self.copy, uid, ch))
+                    }
                 }
                 "ecopy.attack" | "copy_elite.attack" => {
-                    let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
-                    let stage = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(200_101);
+                    let ch = parse_positive_id_arg_or_default(req.args.first(), 2001);
+                    let stage = parse_positive_id_arg_or_default(req.args.get(1), 200_101);
                     EliteCopyEngine::attack(&mut self.copy, &self.players[&uid], ch, stage)
                 }
                 "ecopy.pass" | "copy_elite.pass" => {
-                    let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
-                    let stage = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(200_101);
+                    let ch = parse_positive_id_arg_or_default(req.args.first(), 2001);
+                    let stage = parse_positive_id_arg_or_default(req.args.get(1), 200_101);
                     let player = self.players.get_mut(&uid).unwrap();
                     EliteCopyEngine::pass(&mut self.copy, player, ch, stage, now_ts).map(
                         |(ret, pushes)| {
@@ -1302,8 +1332,8 @@ impl GameplayEngine {
                     )
                 }
                 "ecopy.sweep" | "copy_elite.sweep" => {
-                    let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
-                    let stage = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(200_101);
+                    let ch = parse_positive_id_arg_or_default(req.args.first(), 2001);
+                    let stage = parse_positive_id_arg_or_default(req.args.get(1), 200_101);
                     match parse_optional_positive_dto_u32(req.args.get(2), "invalid_sweep_count") {
                         Err(code) => Err(code),
                         Ok(num_opt) => {
@@ -1321,8 +1351,8 @@ impl GameplayEngine {
                 | "ecopy.resetAtkNum"
                 | "copy_elite.reset"
                 | "copy_elite.resetAtkNum" => {
-                    let ch = req.args.first().and_then(DtoValue::as_u32).unwrap_or(2001);
-                    let stage = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(200_101);
+                    let ch = parse_positive_id_arg_or_default(req.args.first(), 2001);
+                    let stage = parse_positive_id_arg_or_default(req.args.get(1), 200_101);
                     let player = self.players.get_mut(&uid).unwrap();
                     EliteCopyEngine::reset(&mut self.copy, player, ch, stage, now_ts).map(
                         |(ret, pushes)| {
@@ -1895,12 +1925,12 @@ impl GameplayEngine {
                 }
                 rpc::ARENA_QUICK_CHALLENGE | "tmArena.quickChallenge" => {
                     let my_pos = self.arena.ensure_registered(&self.players[&uid]);
-                    let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let a0 = parse_positive_id_arg_or_default(req.args.first(), 1);
                     // `ArenaProxy.lua:198` passes `[my_pos, target_pos, target_uid, bPassFight]`
                     // (a single quick challenge, NEVER a multi-sweep using `target_uid` as count!).
                     let target_res: Result<(u32, u32), &'static str> =
                         if req.args.len() >= 3 || (a0 == my_pos && req.args.len() == 2) {
-                            let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                            let tp = parse_positive_id_arg_or_default(req.args.get(1), 1);
                             Ok((tp, 1u32))
                         } else if req.args.len() == 2 {
                             parse_optional_positive_dto_u32(
@@ -1916,8 +1946,14 @@ impl GameplayEngine {
                         Ok((target_pos, count)) => {
                             let player = self.players.get_mut(&uid).unwrap();
                             let out = self.arena.sweep(player, target_pos, count, now_ts);
-                            if out.is_ok() {
-                                self.daily_task.record_progress(uid, 3, count, 1);
+                            if let Ok((ref ret, _)) = out {
+                                let actual = ret
+                                    .get("rounds")
+                                    .and_then(DtoValue::as_array)
+                                    .and_then(|arr| u32::try_from(arr.len()).ok())
+                                    .unwrap_or(1)
+                                    .max(1);
+                                self.daily_task.record_progress(uid, 3, actual, 1);
                             }
                             out.map(|(ret, pushes)| {
                                 client_pushes.extend(pushes);
@@ -1928,10 +1964,10 @@ impl GameplayEngine {
                 }
                 rpc::ARENA_SWEEP | "tmArena.sweep" => {
                     let my_pos = self.arena.ensure_registered(&self.players[&uid]);
-                    let a0 = req.args.first().and_then(DtoValue::as_u32).unwrap_or(1);
+                    let a0 = parse_positive_id_arg_or_default(req.args.first(), 1);
                     let target_res: Result<(u32, u32), &'static str> =
                         if a0 == my_pos && req.args.len() >= 2 {
-                            let tp = req.args.get(1).and_then(DtoValue::as_u32).unwrap_or(1);
+                            let tp = parse_positive_id_arg_or_default(req.args.get(1), 1);
                             parse_optional_positive_dto_u32(
                                 req.args.get(2),
                                 "invalid_sweep_count",
@@ -1949,8 +1985,14 @@ impl GameplayEngine {
                         Ok((target_pos, count)) => {
                             let player = self.players.get_mut(&uid).unwrap();
                             let out = self.arena.sweep(player, target_pos, count, now_ts);
-                            if out.is_ok() {
-                                self.daily_task.record_progress(uid, 3, count, 1);
+                            if let Ok((ref ret, _)) = out {
+                                let actual = ret
+                                    .get("rounds")
+                                    .and_then(DtoValue::as_array)
+                                    .and_then(|arr| u32::try_from(arr.len()).ok())
+                                    .unwrap_or(1)
+                                    .max(1);
+                                self.daily_task.record_progress(uid, 3, actual, 1);
                             }
                             out.map(|(ret, pushes)| {
                                 client_pushes.extend(pushes);

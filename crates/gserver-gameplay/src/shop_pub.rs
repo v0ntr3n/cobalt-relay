@@ -2395,12 +2395,26 @@ impl SecondaryRaffleHub {
                 Vec::new(),
             ))),
             "heroLegendRaffle.buyToken" | "tmHeroLegendRaffle.buyToken" => {
-                let num = args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                Some(self.hero_legend.buy_token(player, num, now_ts))
+                match crate::engine::parse_optional_positive_dto_u32(
+                    args.first(),
+                    "invalid_buy_num",
+                ) {
+                    Err(code) => Some(Err(code)),
+                    Ok(num_opt) => {
+                        Some(self.hero_legend.buy_token(player, num_opt.unwrap_or(1), now_ts))
+                    }
+                }
             }
             "heroLegendRaffle.raffle" | "tmHeroLegendRaffle.raffle" => {
-                let times = args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                Some(self.hero_legend.raffle(player, times, now_ts))
+                match crate::engine::parse_optional_positive_dto_u32(
+                    args.first(),
+                    "invalid_raffle_num",
+                ) {
+                    Err(code) => Some(Err(code)),
+                    Ok(times_opt) => {
+                        Some(self.hero_legend.raffle(player, times_opt.unwrap_or(1), now_ts))
+                    }
+                }
             }
             "heroLegendRaffle.receiveReward" | "tmHeroLegendRaffle.receiveReward" => {
                 let rid = args.first().and_then(DtoValue::as_u32).unwrap_or(1);
@@ -2481,8 +2495,15 @@ impl SecondaryRaffleHub {
 
             "raffleArm.getInfo" | "tmRaffleArm.getInfo" => Some(Ok((self.limit_arm.get_info(player.uid), Vec::new()))),
             "raffleArm.raffle" | "tmRaffleArm.raffle" => {
-                let num = args.first().and_then(DtoValue::as_u32).unwrap_or(1);
-                Some(self.limit_arm.raffle(player, num, now_ts))
+                match crate::engine::parse_optional_positive_dto_u32(
+                    args.first(),
+                    "invalid_arm_raffle_num",
+                ) {
+                    Err(code) => Some(Err(code)),
+                    Ok(num_opt) => {
+                        Some(self.limit_arm.raffle(player, num_opt.unwrap_or(1), now_ts))
+                    }
+                }
             }
             "raffleArm.getBoxReward" | "tmRaffleArm.getBoxReward" => {
                 let idx = args.first().and_then(DtoValue::as_u32).unwrap_or(0);
@@ -2596,24 +2617,42 @@ impl ShopOffer {
     }
 
     /// Computes exact total currency cost for buying `buy_num` more units starting from `self.bought`,
-    /// applying `GoldShop` stepped `increase_array` (`ShopItem:getCostMoney`).
-    pub fn total_cost_for(&self, buy_num: u32) -> u64 {
-        if self.increase_steps.is_empty() {
-            return self.unit_price.saturating_mul(u64::from(buy_num));
+    /// applying `GoldShop` stepped `increase_array` (`ShopItem:getCostMoney`) in O(`increase_steps.len()`).
+    /// Returns `None` if the total cost overflows `u64`.
+    pub fn total_cost_for(&self, buy_num: u32) -> Option<u64> {
+        if buy_num == 0 {
+            return Some(0);
         }
-        let mut sum = 0u64;
-        for k in 1..=buy_num {
-            let nth = self.bought.saturating_add(k);
-            let mut add = self.increase_steps.last().map_or(0, |s| s.1);
-            for &(up_to, step_add) in self.increase_steps {
-                if nth <= up_to {
-                    add = step_add;
+        if self.increase_steps.is_empty() {
+            let total = u128::from(self.unit_price).checked_mul(u128::from(buy_num))?;
+            return u64::try_from(total).ok();
+        }
+        let mut cursor = u64::from(self.bought);
+        let end = cursor + u64::from(buy_num);
+        let mut total = 0u128;
+        for &(up_to, step_add) in self.increase_steps {
+            let step_end = if up_to == u32::MAX {
+                end
+            } else {
+                end.min(u64::from(up_to))
+            };
+            if cursor < step_end {
+                let count = u128::from(step_end - cursor);
+                let unit = u128::from(self.unit_price).checked_add(u128::from(step_add))?;
+                total = total.checked_add(count.checked_mul(unit)?)?;
+                cursor = step_end;
+                if cursor >= end {
                     break;
                 }
             }
-            sum = sum.saturating_add(self.unit_price.saturating_add(add));
         }
-        sum
+        if cursor < end {
+            let tail_add = self.increase_steps.last().map_or(0, |s| s.1);
+            let count = u128::from(end - cursor);
+            let unit = u128::from(self.unit_price).checked_add(u128::from(tail_add))?;
+            total = total.checked_add(count.checked_mul(unit)?)?;
+        }
+        u64::try_from(total).ok()
     }
 
     /// Emits exact `ShopItem:initShopData` wire fields (`idx`, `id`, and **`num`** — NOT only `buy_num`!).
@@ -3567,7 +3606,16 @@ impl ShopEngine {
             (found.idx, found.clone())
         };
 
-        let total_cost = offer_snapshot.total_cost_for(buy_num);
+        let total_qty = offer_snapshot
+            .item_qty
+            .checked_mul(buy_num)
+            .ok_or("exceed_buy_limit")?;
+        if offer_snapshot.reward_type == 5 && total_qty > 1_000 {
+            return Err("exceed_buy_limit");
+        }
+        let total_cost = offer_snapshot
+            .total_cost_for(buy_num)
+            .ok_or("price_overflow")?;
         let price_type = offer_snapshot.currency.price_type_id();
 
         // Pre-flight check currency AND `need_item` BEFORE mutating anything!
@@ -3580,8 +3628,12 @@ impl ShopEngine {
                 _ => "not_enough_currency",
             });
         }
-        if let Some(need) = offer_snapshot.need_item {
-            let req_qty = need.qty.saturating_mul(buy_num);
+        let need_req_qty = if let Some(need) = offer_snapshot.need_item {
+            let req_qty = need.qty.checked_mul(buy_num).ok_or(if need.kind == 4 {
+                "not_enough_need_items"
+            } else {
+                "not_enough_sacrifice_heroes"
+            })?;
             if need.kind == 4 && player.bag.count_by_tid(need.tid) < req_qty {
                 return Err("not_enough_need_items");
             }
@@ -3596,7 +3648,10 @@ impl ShopEngine {
                     return Err("not_enough_sacrifice_heroes");
                 }
             }
-        }
+            Some((need, req_qty))
+        } else {
+            None
+        };
 
         let mut user_delta = Vec::new();
         let mut bag_deltas = Vec::new();
@@ -3607,8 +3662,7 @@ impl ShopEngine {
             user_delta.push(field);
         }
 
-        if let Some(need) = offer_snapshot.need_item {
-            let req_qty = need.qty.saturating_mul(buy_num);
+        if let Some((need, req_qty)) = need_req_qty {
             if need.kind == 4 {
                 bag_deltas.extend(player.bag.consume_item(need.tid, req_qty)?);
             } else if need.kind == 5 {
@@ -3616,7 +3670,6 @@ impl ShopEngine {
             }
         }
 
-        let total_qty = offer_snapshot.item_qty.saturating_mul(buy_num);
         match offer_snapshot.reward_type {
             4 => {
                 bag_deltas.extend(player.bag.add_item(offer_snapshot.item_tid, total_qty, now_ts)?);
@@ -4018,18 +4071,37 @@ impl ShopEngine {
                     .saturating_sub(offer.bought);
                 let capped = want_num.min(rem_limit);
                 let mut allowed = 0u32;
-                for k in 1..=capped {
-                    let c = offer.total_cost_for(k);
-                    if offer.currency == ShopCurrency::Gold
-                        && gold_limit > 0
-                        && gold_spent + c > u64::from(gold_limit)
-                    {
-                        break;
+                let mut lo = 1u32;
+                let mut hi = capped;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let fits = match offer.total_cost_for(mid) {
+                        Some(c) => {
+                            let within_gold = !(offer.currency == ShopCurrency::Gold
+                                && gold_limit > 0
+                                && gold_spent.saturating_add(c) > u64::from(gold_limit));
+                            let within_bal =
+                                player.currency_by_price_type(offer.currency.price_type_id()) >= c;
+                            let qty_fits = offer
+                                .item_qty
+                                .checked_mul(mid)
+                                .is_some_and(|tq| offer.reward_type != 5 || tq <= 1_000)
+                                && offer
+                                    .need_item
+                                    .is_none_or(|n| n.qty.checked_mul(mid).is_some());
+                            within_gold && within_bal && qty_fits
+                        }
+                        None => false,
+                    };
+                    if fits {
+                        allowed = mid;
+                        if mid == u32::MAX {
+                            break;
+                        }
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
                     }
-                    if player.currency_by_price_type(offer.currency.price_type_id()) < c {
-                        break;
-                    }
-                    allowed = k;
                 }
                 (offer.idx, offer.id, offer.currency == ShopCurrency::Gold, allowed)
             };
@@ -5082,5 +5154,151 @@ mod tests {
             "buy_limit_reached"
         );
         assert_eq!(p.gold, gold_after_babel);
+    }
+
+    #[test]
+    fn new1_total_cost_for_closed_form_matches_stepped_and_handles_u32_max() {
+        fn brute_force_cost(offer: &ShopOffer, buy_num: u32) -> u64 {
+            let mut sum = 0u64;
+            for k in 1..=buy_num {
+                let nth = offer.bought.saturating_add(k);
+                let mut add = offer.increase_steps.last().map_or(0, |s| s.1);
+                for &(up_to, step_add) in offer.increase_steps {
+                    if nth <= up_to {
+                        add = step_add;
+                        break;
+                    }
+                }
+                sum += offer.unit_price + add;
+            }
+            sum
+        }
+
+        let shadowed: &[(u32, u64)] = &[(5, 10), (3, 99), (10, 30)];
+        for steps in [
+            &[][..],
+            INC_STAMINA_PILL,
+            INC_EXP_BOOK,
+            INC_REVIVE,
+            INC_REBEL_TOKEN,
+            INC_PET_BOX,
+            shadowed,
+        ] {
+            for bought in 0..=15u32 {
+                let offer = ShopOffer {
+                    idx: 1,
+                    id: 1,
+                    reward_type: 4,
+                    item_tid: 22102,
+                    item_qty: 1,
+                    currency: ShopCurrency::Gold,
+                    unit_price: 20,
+                    max_buy: u32::MAX,
+                    bought,
+                    need_item: None,
+                    increase_steps: steps,
+                    vip_lv_inc: 0,
+                    vip_buy_table: &[],
+                };
+                for buy_num in 0..=25u32 {
+                    assert_eq!(
+                        offer.total_cost_for(buy_num),
+                        Some(brute_force_cost(&offer, buy_num)),
+                        "mismatch for bought={bought} buy_num={buy_num}"
+                    );
+                }
+            }
+        }
+
+        // Exact GoldShop offer 18 (unit_price=10, INC_REVIVE, max_buy=u32::MAX) with u32::MAX
+        let mut shop = ShopEngine::new();
+        let mut p = PlayerState::new(101, "DosTester", 1);
+        p.gold = 100_000;
+        let _ = shop.get_info(101, 8, NOW);
+        let t0 = std::time::Instant::now();
+        let res = shop.buy(&mut p, 8, "", 18, 18, u32::MAX, NOW);
+        assert_eq!(res.unwrap_err(), "not_enough_gold");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "u32::MAX shop.buy took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(p.gold, 100_000);
+
+        // u64 overflow returns None from total_cost_for and price_overflow from buy_ext
+        let overflow_offer = ShopOffer {
+            idx: 1,
+            id: 1,
+            reward_type: 4,
+            item_tid: 22102,
+            item_qty: 1,
+            currency: ShopCurrency::Gold,
+            unit_price: u64::MAX / 2,
+            max_buy: u32::MAX,
+            bought: 0,
+            need_item: None,
+            increase_steps: INC_REVIVE,
+            vip_lv_inc: 0,
+            vip_buy_table: &[],
+        };
+        assert_eq!(overflow_offer.total_cost_for(10), None);
+
+        // ExchangeShop offer 9 has item_qty=80, max_buy=u32::MAX -> checked_mul rejects u32::MAX
+        let _ = shop.get_info(101, 27, NOW);
+        assert_eq!(
+            shop.buy(&mut p, 27, "", 9, 9, u32::MAX, NOW).unwrap_err(),
+            "exceed_buy_limit"
+        );
+
+        // normal_shop_auto_buy with want_num=u32::MAX completes in <50ms via binary search
+        let t1 = std::time::Instant::now();
+        let _ = shop.normal_shop_auto_buy(&mut p, 8, &[(18, 18, u32::MAX)], 500, NOW);
+        assert!(t1.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn new4_secondary_raffle_hub_rejects_invalid_and_negative_quantities() {
+        let mut hub = SecondaryRaffleHub::new(999);
+        let mut p = PlayerState::new(102, "RaffleTester", 1);
+        p.gold = 50_000;
+        let gold_before = p.gold;
+
+        let bad_vals = [
+            DtoValue::from(0i32),
+            DtoValue::from(-5i32),
+            DtoValue::from("abc"),
+            DtoValue::from(1i64 << 32),
+            DtoValue::from((1i64 << 32) + 1),
+        ];
+        for bad in &bad_vals {
+            for m in ["heroLegendRaffle.buyToken", "tmHeroLegendRaffle.buyToken"] {
+                assert_eq!(
+                    hub.dispatch_rpc(m, std::slice::from_ref(bad), &mut p, NOW)
+                        .unwrap()
+                        .unwrap_err(),
+                    "invalid_buy_num",
+                    "{m} failed on {bad:?}"
+                );
+            }
+            for m in ["heroLegendRaffle.raffle", "tmHeroLegendRaffle.raffle"] {
+                assert_eq!(
+                    hub.dispatch_rpc(m, std::slice::from_ref(bad), &mut p, NOW)
+                        .unwrap()
+                        .unwrap_err(),
+                    "invalid_raffle_num",
+                    "{m} failed on {bad:?}"
+                );
+            }
+            for m in ["raffleArm.raffle", "tmRaffleArm.raffle"] {
+                assert_eq!(
+                    hub.dispatch_rpc(m, std::slice::from_ref(bad), &mut p, NOW)
+                        .unwrap()
+                        .unwrap_err(),
+                    "invalid_arm_raffle_num",
+                    "{m} failed on {bad:?}"
+                );
+            }
+        }
+        assert_eq!(p.gold, gold_before);
     }
 }

@@ -1256,12 +1256,13 @@ impl ServerWorld {
                 let copy_is_tm = req_is_tm
                     || req.method.starts_with("timeMachineCopy.")
                     || norm_world_method.starts_with("timeMachineCopy.");
-                let chap_id = req
-                    .args
-                    .first()
-                    .and_then(Value::as_i64)
-                    .unwrap_or(1001)
-                    .max(1) as u32;
+                let chap_id = match crate::player_rpcs::parse_optional_positive_u32(
+                    req.args.first(),
+                    "invalid_copy_stage",
+                ) {
+                    Ok(opt) => opt.unwrap_or(1001),
+                    Err(code) => return Self::err_reply(req, &code, now_i64),
+                };
                 let gp_dto = guard.gameplay.copy.get_chapter_ext(uid, chap_id, copy_is_tm);
                 let mut ret_val = dto_to_amf3(&gp_dto, true);
                 // Populate `va_copy` required by `CopyInfoDataController` & `MainScene:isGuideFirstFight`!

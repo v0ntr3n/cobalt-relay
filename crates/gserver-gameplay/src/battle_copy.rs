@@ -1699,6 +1699,9 @@ impl CopyCampaignEngine {
         now_ts: u64,
         is_tm: bool,
     ) -> Result<(DtoValue, Vec<PushPacket>), &'static str> {
+        if !Self::validate_stage_in_chapter(chapter_id, copy_id, is_tm) {
+            return Err("invalid_copy_stage");
+        }
         let copy_type = Self::copy_type_for_chapter(chapter_id);
         let exec_cost = Self::exec_cost_for_chapter(chapter_id);
         let daily_cap = Self::max_daily_attacks_for_stage(chapter_id, copy_id, is_tm);

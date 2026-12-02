@@ -10410,6 +10410,26 @@ fn m4_t5_tier5_adversarial_hardening_regression_strict_all() {
         Some("ok")
     );
 
+    // NEW-1: shop.buy([8, "", 18, 18, u32::MAX]) on normal gold must reject cleanly in < 50ms (no DoS hang)
+    let t_new1 = std::time::Instant::now();
+    let new1_resp = client.call_rpc(
+        "shop.buy",
+        vec![
+            Value::Int(8),
+            Value::String(String::new()),
+            Value::Int(18),
+            Value::Int(18),
+            Value::Double(f64::from(u32::MAX)),
+        ],
+        false,
+    );
+    assert_eq!(new1_resp.err, "not_enough_gold");
+    assert!(
+        t_new1.elapsed() < std::time::Duration::from_millis(50),
+        "NEW-1 shop.buy u32::MAX took {:?}",
+        t_new1.elapsed()
+    );
+
     // Level up & fund player for all subsystem checks
     for gm in ["/level 110", "/gold 500000000000", "/item 14374 20", "/heal"] {
         assert_eq!(
@@ -10856,6 +10876,154 @@ fn m4_t5_tier5_adversarial_hardening_regression_strict_all() {
             .err,
         "not_enough_execution"
     );
+
+    // =========================================================================
+    // Iteration 2 Adversarial Hardening (`NEW-1`..`NEW-4` + `CB-8` assoc["1"])
+    // =========================================================================
+    assert_eq!(
+        client
+            .call_rpc("chat.sendWorld", vec![Value::Int(1), Value::String("/heal".into())], false)
+            .err,
+        "ok"
+    );
+
+    // NEW-1 (overflow guard): ExchangeShop offer 9 (item_qty=80, max_buy=u32::MAX) rejects u32::MAX
+    let t_new1_ex = std::time::Instant::now();
+    let new1_ex_resp = client.call_rpc(
+        "shop.buy",
+        vec![
+            Value::Int(27),
+            Value::String(String::new()),
+            Value::Int(9),
+            Value::Int(9),
+            Value::Double(f64::from(u32::MAX)),
+        ],
+        false,
+    );
+    assert_eq!(new1_ex_resp.err, "exceed_buy_limit");
+    assert!(
+        t_new1_ex.elapsed() < std::time::Duration::from_millis(50),
+        "NEW-1 exchange shop.buy u32::MAX took {:?}",
+        t_new1_ex.elapsed()
+    );
+
+    // NEW-2: arena.sweep([target, 100]) records actual executed sweeps (5), NOT 100!
+    assert_eq!(
+        client.call_rpc("arena.buyChallengeTimes", vec![Value::Int(10)], false).err,
+        "ok"
+    );
+    let dt_before = client
+        .call_rpc("dailytask.getInfo", vec![], false)
+        .ret
+        .get_field("dailytask")
+        .and_then(|d| d.get_field("3"))
+        .and_then(|t| t.get_field("num"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let arena_sweep_target = if my_pos == 1 { 2 } else { 1 };
+    let new2_sweep = client.call_rpc(
+        "arena.sweep",
+        vec![Value::Int(arena_sweep_target), Value::Int(100)],
+        false,
+    );
+    assert_eq!(new2_sweep.err, "ok");
+    let dt_after = client
+        .call_rpc("dailytask.getInfo", vec![], false)
+        .ret
+        .get_field("dailytask")
+        .and_then(|d| d.get_field("3"))
+        .and_then(|t| t.get_field("num"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    assert_eq!(
+        dt_after - dt_before,
+        5,
+        "NEW-2 arena.sweep([target, 100]) must advance dailytask['3']['num'] by 5, not 100"
+    );
+
+    // NEW-3: timeMachineCopy / ecopy / copy.sweep reject >= 2^32 and negative IDs cleanly
+    let ov_1001 = Value::Double(((1u64 << 32) + 1001) as f64);
+    let ov_100101 = Value::Double(((1u64 << 32) + 100_101) as f64);
+    let ov_2001 = Value::Double(((1u64 << 32) + 2001) as f64);
+    let ov_200101 = Value::Double(((1u64 << 32) + 200_101) as f64);
+    for (m, args, expected) in [
+        ("copy.getCopy", vec![ov_1001.clone()], "invalid_copy_stage"),
+        ("timeMachineCopy.getCopy", vec![ov_1001.clone()], "invalid_copy_stage"),
+        ("timeMachineCopy.attack", vec![ov_1001.clone(), Value::Int(100_101)], "invalid_copy_stage"),
+        ("timeMachineCopy.attack", vec![Value::Int(1001), ov_100101.clone()], "invalid_copy_stage"),
+        ("timeMachineCopy.pass", vec![ov_1001.clone(), Value::Int(100_101)], "invalid_copy_stage"),
+        ("timeMachineCopy.pass", vec![Value::Int(1001), ov_100101.clone()], "invalid_copy_stage"),
+        ("copy.sweep", vec![ov_1001.clone(), Value::Int(100_101), Value::Int(1)], "invalid_copy_stage"),
+        ("timeMachineCopy.sweep", vec![ov_1001, Value::Int(100_101), Value::Int(1)], "invalid_copy_stage"),
+        ("ecopy.attack", vec![ov_2001.clone(), Value::Int(200_101)], "invalid_elite_chapter"),
+        ("ecopy.attack", vec![Value::Int(2001), ov_200101.clone()], "invalid_copy_stage"),
+        ("ecopy.pass", vec![ov_2001.clone(), Value::Int(200_101)], "invalid_elite_chapter"),
+        ("ecopy.pass", vec![Value::Int(2001), ov_200101.clone()], "invalid_copy_stage"),
+        ("ecopy.sweep", vec![ov_2001, Value::Int(200_101), Value::Int(1)], "invalid_elite_chapter"),
+        ("ecopy.sweep", vec![Value::Int(2001), ov_200101, Value::Int(1)], "invalid_copy_stage"),
+    ] {
+        assert_eq!(
+            client.call_rpc(m, args, false).err,
+            expected,
+            "NEW-3 {m} failed to reject >= 2^32 ID"
+        );
+    }
+
+    // NEW-4: SecondaryRaffleHub & event_pay_rpcs reject negative/0/invalid/>=2^32 quantities
+    let gold_before_new4 = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    for bad in &bad_inputs {
+        for (m, expected) in [
+            ("heroLegendRaffle.buyToken", "invalid_buy_num"),
+            ("tmHeroLegendRaffle.buyToken", "invalid_buy_num"),
+            ("heroLegendRaffle.raffle", "invalid_raffle_num"),
+            ("tmHeroLegendRaffle.raffle", "invalid_raffle_num"),
+            ("raffleArm.raffle", "invalid_arm_raffle_num"),
+            ("tmRaffleArm.raffle", "invalid_arm_raffle_num"),
+            ("activity8Years.luckyBuyTicket", "invalid_buy_num"),
+        ] {
+            assert_eq!(
+                client.call_rpc(m, vec![bad.clone()], false).err,
+                expected,
+                "NEW-4 {m} failed on {bad:?}"
+            );
+        }
+        assert_eq!(
+            client
+                .call_rpc("activityActiveTaskShop.exchange", vec![Value::Int(1), bad.clone()], false)
+                .err,
+            "invalid_buy_num",
+            "NEW-4 activityActiveTaskShop.exchange failed on {bad:?}"
+        );
+    }
+    let gold_after_new4 = client
+        .call_rpc("user.getUser", vec![], false)
+        .ret
+        .get_field("gold")
+        .and_then(Value::as_i64)
+        .unwrap();
+    assert_eq!(gold_after_new4, gold_before_new4);
+
+    // CB-8 note: bag.sellItems with Amf3Array(dense=[[gid, 1]], assoc={"1": [0, 1]}) must reject!
+    let mixed_assoc1 = client.call_rpc(
+        "bag.sellItems",
+        vec![Value::Array {
+            dense: vec![Value::dense_array(vec![
+                Value::Int(gid_16012),
+                Value::Int(1),
+            ])],
+            assoc: vec![(
+                "1".to_string(),
+                Value::dense_array(vec![Value::Int(0), Value::Int(1)]),
+            )],
+        }],
+        false,
+    );
+    assert_eq!(mixed_assoc1.err, "invalid_sell_entry");
 
     drop(client);
     server.shutdown();

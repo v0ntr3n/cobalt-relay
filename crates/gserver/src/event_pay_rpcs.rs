@@ -4553,7 +4553,13 @@ pub fn try_handle_event_or_pay_rpc(
 
         "activityActiveTaskShop.exchange" => {
             let ware_id = arg_i64(req, 0).unwrap_or(1).max(1) as u32;
-            let num = arg_i64(req, 1).unwrap_or(1).clamp(1, 50) as u32;
+            let num = match parse_optional_positive_u32(arg_val(req, 1), "invalid_buy_num") {
+                Ok(opt) => opt.unwrap_or(1),
+                Err(code) => return Some(Err(code)),
+            };
+            if num > 50 {
+                return Some(Err("ware_limit_exceeded".into()));
+            }
             let Some(&(_, out_tid, out_qty, ticket_cost, limit)) =
                 ACTIVE_TASK_SHOP_WARES.iter().find(|&&(id, _, _, _, _)| id == ware_id)
             else {
@@ -4900,7 +4906,13 @@ pub fn try_handle_event_or_pay_rpc(
         })),
 
         "activity8Years.luckyBuyTicket" => {
-            let num = arg_i64(req, 0).unwrap_or(1).clamp(1, 10) as u64;
+            let num = match parse_optional_positive_u32(arg_val(req, 0), "invalid_buy_num") {
+                Ok(opt) => u64::from(opt.unwrap_or(1)),
+                Err(code) => return Some(Err(code)),
+            };
+            if num > 10 {
+                return Some(Err("invalid_buy_num".into()));
+            }
             let res = store.mutate_player(uid, now_ts, |p| {
                 p.consume_currency(CurrencyType::Gold, 100 * num, now_ts)?;
                 add_eight_years_currency(p, "lucky_ticket", num);
