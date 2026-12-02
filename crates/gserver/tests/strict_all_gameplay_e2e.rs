@@ -7883,3 +7883,530 @@ fn e2e_m3_iter5_cross_guild_and_copy_isolation() {
     drop(client2);
     server2.shutdown();
 }
+
+fn strict_login_or_create_on_server(
+    http_addr: std::net::SocketAddr,
+    tcp_addr: std::net::SocketAddr,
+    acct_name: &str,
+    server_id_str: &str,
+    char_name: &str,
+) -> (StrictWireClient, u64, String) {
+    let (pid, hash, _) = strict_auth_account(http_addr, acct_name, "TamQuoc@2026");
+    let mut client = StrictWireClient::connect(tcp_addr);
+    assert_eq!(
+        client
+            .call_rpc(
+                "user.login",
+                vec![Value::map([
+                    ("pid", Value::String(pid.clone())),
+                    ("qid", Value::String(pid.clone())),
+                    ("hash", Value::String(hash)),
+                    ("serverID", Value::String(server_id_str.into())),
+                ])],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let before = client.call_rpc("user.getUserBeforLogin", vec![], false);
+    assert_eq!(before.err, "ok");
+    if before.ret.get_field("uid").and_then(Value::as_i64).is_none() {
+        assert_eq!(
+            client
+                .call_rpc(
+                    "user.createUser",
+                    vec![Value::Int(1), Value::String(char_name.into())],
+                    false,
+                )
+                .ret
+                .as_str(),
+            Some("ok")
+        );
+    }
+    let ubl = client.call_rpc("user.getUserBeforLogin", vec![], false);
+    let uid = ubl
+        .ret
+        .get_field("uid")
+        .and_then(Value::as_i64)
+        .expect("uid present") as u64;
+    assert_eq!(
+        client
+            .call_rpc("user.userLogin", vec![Value::Int(uid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    (client, uid, pid)
+}
+
+#[test]
+fn strict_e2e_iter6_ranklist_formation_s162_and_cross_guild_wal() {
+    let dir = TempDirGuard::new("iter6_all");
+    let cfg = DaemonConfig::strict_all(dir.path.clone());
+    let server = RunningServer::start(cfg.clone()).expect("start iter6 server");
+
+    // 1. S162 ("game2900162") server_id parity across tmUser.getUser, tmCrossGuild.getMemberInfo & tmTop.getFormation
+    let (mut boss, boss_uid, boss_pid) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter6_boss_b",
+        "game2900162",
+        "BossB",
+    );
+    let boss_user = boss.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(boss_user.err, "ok");
+    assert_eq!(
+        boss_user.ret.get_field("group_id").and_then(Value::as_str),
+        Some("2900162")
+    );
+    assert_eq!(
+        boss_user.ret.get_field("server_id").and_then(Value::as_i64),
+        Some(2_900_162)
+    );
+
+    // Give copper & create guild on S162
+    assert_eq!(
+        boss.call_rpc(
+            "chat.sendWorld",
+            vec![Value::String("/silver 600000000".into())],
+            false,
+        )
+        .err,
+        "ok"
+    );
+    let cr_b = boss.call_rpc(
+        "tmCrossGuild.createGuild",
+        vec![Value::String("TestB".into())],
+        false,
+    );
+    assert_eq!(cr_b.ret.get_field("ret").and_then(Value::as_str), Some("ok"));
+    let gid_b = cr_b
+        .ret
+        .get_field("info")
+        .and_then(|i| i.get_field("guild_id"))
+        .and_then(Value::as_i64)
+        .unwrap();
+
+    let minfo = boss.call_rpc(
+        "tmCrossGuild.getMemberInfo",
+        vec![Value::Int(2_900_162), Value::String(boss_pid.clone())],
+        false,
+    );
+    assert_eq!(minfo.err, "ok");
+    assert_eq!(
+        minfo.ret.get_field("server_id").and_then(Value::as_i64),
+        Some(2_900_162),
+        "tmCrossGuild.getMemberInfo.server_id must match tmUser.getUser.server_id on S162"
+    );
+
+    // 2. tmTop.getGuildPresidentInfo nested map `{ [uid] = { ... } }` & NPC guild 10001
+    let pres_npc = boss.call_rpc(
+        "tmTop.getGuildPresidentInfo",
+        vec![Value::Int(10_001)],
+        false,
+    );
+    assert_eq!(pres_npc.err, "ok");
+    let Value::Object(ref npc_outer) = pres_npc.ret else {
+        panic!("tmTop.getGuildPresidentInfo must return nested map, got {:?}", pres_npc.ret);
+    };
+    let npc_entries: Vec<(&str, &Value)> = npc_outer.iter().collect();
+    assert_eq!(npc_entries.len(), 1);
+    let npc_leader = npc_entries[0].1;
+    assert_eq!(npc_leader.get_field("uname").and_then(Value::as_str), Some("Tào Tháo"));
+    assert!(npc_leader.get_field("fight_force_max").is_some());
+    assert!(npc_leader.get_field("htid").is_some());
+
+    let pres_b = boss.call_rpc(
+        "tmTop.getGuildPresidentInfo",
+        vec![Value::Int(gid_b as i32)],
+        false,
+    );
+    assert_eq!(pres_b.err, "ok");
+    let Value::Object(ref b_outer) = pres_b.ret else {
+        panic!("tmTop.getGuildPresidentInfo must return nested map");
+    };
+    let b_leader = b_outer
+        .get(&boss_uid.to_string())
+        .expect("outer key must be leader uid");
+    assert_eq!(b_leader.get_field("uname").and_then(Value::as_str), Some("BossB"));
+    assert_eq!(b_leader.get_field("server_id").and_then(Value::as_i64), Some(2_900_162));
+
+    // 3. tmTop.getFormation heroAttr PropertyKey names (no numeric "1","4","5","9")
+    let form = boss.call_rpc(
+        "tmTop.getFormation",
+        vec![
+            Value::Int(2_900_162),
+            Value::String(boss_pid.clone()),
+            Value::Int(boss_uid as i32),
+        ],
+        false,
+    );
+    assert_eq!(form.err, "ok");
+    let Value::Object(ref all_heros) = form.ret.get_field("allHeros").expect("allHeros") else {
+        panic!("allHeros must be Object");
+    };
+    let hero_entries: Vec<(&str, &Value)> = all_heros.iter().collect();
+    assert!(!hero_entries.is_empty());
+    for (_, h) in hero_entries {
+        let attr = h.get_field("heroAttr").expect("heroAttr");
+        assert!(attr.get_field("hpBase").and_then(Value::as_i64).is_some());
+        assert!(attr.get_field("meleeDefBase").and_then(Value::as_i64).is_some());
+        assert!(attr.get_field("magicDefBase").and_then(Value::as_i64).is_some());
+        assert!(attr.get_field("generalAtkBase").and_then(Value::as_i64).is_some());
+        for legacy in ["1", "4", "5", "9"] {
+            assert!(attr.get_field(legacy).is_none(), "heroAttr must not emit numeric key {legacy}");
+        }
+    }
+
+    // 4a. Offline dismiss with 2 members across cold WAL restart
+    let (mut mem_b, _mem_b_uid, _) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter6_mem_b",
+        "game2900162",
+        "MemB",
+    );
+    assert_eq!(
+        mem_b
+            .call_rpc("tmCrossGuild.applyGuild", vec![Value::Int(gid_b as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let qid_b = boss
+        .call_rpc(
+            "tmCrossGuild.getGuildApplyList",
+            vec![Value::Int(0), Value::Int(10)],
+            false,
+        )
+        .ret
+        .get_field("data")
+        .and_then(|d| match d {
+            Value::Object(m) => m.iter().next().and_then(|(k, _)| k.parse::<i64>().ok()),
+            _ => None,
+        })
+        .expect("qid_b");
+    assert_eq!(
+        boss.call_rpc("tmCrossGuild.agreeApply", vec![Value::Int(qid_b as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    // MemB disconnects BEFORE BossB calls dismiss
+    drop(mem_b);
+    assert_eq!(
+        boss.call_rpc("tmCrossGuild.dismiss", vec![], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    drop(boss);
+
+    // 4b, 4c, 4d: Create guild with BossM, accept MemM, modify metadata + tech + dynamics, and leave AppP pending
+    let (mut boss_m, _boss_m_uid, _) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter6_boss_m",
+        "game2900161",
+        "BossM",
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc(
+                "chat.sendWorld",
+                vec![Value::String("/silver 600000000".into())],
+                false,
+            )
+            .err,
+        "ok"
+    );
+    let cr_m = boss_m.call_rpc(
+        "tmCrossGuild.createGuild",
+        vec![Value::String("OrigM".into())],
+        false,
+    );
+    let gid_m = cr_m
+        .ret
+        .get_field("info")
+        .and_then(|i| i.get_field("guild_id"))
+        .and_then(Value::as_i64)
+        .unwrap();
+
+    let (mut mem_m, _mem_m_uid, mem_m_pid) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter6_mem_m",
+        "game2900161",
+        "MemM",
+    );
+    assert_eq!(
+        mem_m
+            .call_rpc("tmCrossGuild.applyGuild", vec![Value::Int(gid_m as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let qid_m = boss_m
+        .call_rpc(
+            "tmCrossGuild.getGuildApplyList",
+            vec![Value::Int(0), Value::Int(10)],
+            false,
+        )
+        .ret
+        .get_field("data")
+        .and_then(|d| match d {
+            Value::Object(m) => m.iter().next().and_then(|(k, _)| k.parse::<i64>().ok()),
+            _ => None,
+        })
+        .expect("qid_m");
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuild.agreeApply", vec![Value::Int(qid_m as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    drop(mem_m);
+
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuild.modifyPost", vec![Value::String("PostM".into())], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuild.modifySlogan", vec![Value::String("SlogM".into())], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuild.modifyIcon", vec![Value::Int(4)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuild.modifyQQ", vec![Value::String("998877".into())], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc(
+                "tmCrossGuild.modifyPassWd",
+                vec![Value::String("000000".into()), Value::String("123456".into())],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc(
+                "tmCrossGuild.modifyName",
+                vec![Value::String("NewM".into()), Value::String("123456".into())],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc(
+                "tmCrossGuild.setMemberType",
+                vec![
+                    Value::Int(2_900_161),
+                    Value::String(mem_m_pid.clone()),
+                    Value::Int(2),
+                ],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc(
+                "tmCrossGuild.transPresident",
+                vec![Value::Int(2_900_161), Value::String(mem_m_pid.clone())],
+                false,
+            )
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m.call_rpc("tmCrossGuild.sign", vec![], false).ret.as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuildTech.levelUp", vec![Value::Int(1)], false)
+            .ret
+            .get_field("level")
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        boss_m
+            .call_rpc("tmCrossGuildTech.levelUp", vec![Value::Int(1)], false)
+            .ret
+            .get_field("level")
+            .and_then(Value::as_i64),
+        Some(2)
+    );
+
+    // Pending applicant AppP
+    let (mut app_p, _, _) = strict_login_or_create_on_server(
+        server.http_addr,
+        server.tcp_addr,
+        "iter6_app_p",
+        "game2900161",
+        "AppP",
+    );
+    assert_eq!(
+        app_p
+            .call_rpc("tmCrossGuild.applyGuild", vec![Value::Int(gid_m as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    drop(app_p);
+    drop(boss_m);
+    server.shutdown();
+
+    // Cold WAL restart on the SAME data_dir!
+    let server2 = RunningServer::start(cfg).expect("cold restart iter6 server");
+
+    // Verify 4a: MemB is NOT in dismissed TestB guild
+    let (mut mem_b2, _, _) = strict_login_or_create_on_server(
+        server2.http_addr,
+        server2.tcp_addr,
+        "iter6_mem_b",
+        "game2900162",
+        "MemB",
+    );
+    let mem_b_user = mem_b2.call_rpc("tmUser.getUser", vec![], false);
+    assert_eq!(
+        mem_b_user.ret.get_field("cross_guild_id").and_then(Value::as_i64),
+        Some(0),
+        "offline dismiss must clear cross_guild_id on cold WAL restart"
+    );
+    assert_eq!(
+        mem_b_user.ret.get_field("server_id").and_then(Value::as_i64),
+        Some(2_900_162)
+    );
+    assert_eq!(
+        mem_b2.call_rpc("tmCrossGuild.getGuildInfo", vec![], false).ret.as_str(),
+        Some("not_In_Guild"),
+        "dismissed guild must NOT resurrect for offline member"
+    );
+    assert_eq!(
+        mem_b2
+            .call_rpc("tmCrossGuild.applyGuild", vec![Value::Int(10_001)], false)
+            .ret
+            .as_str(),
+        Some("joincd")
+    );
+    drop(mem_b2);
+
+    // Verify 4b & 4c & 4d: MemM (new president), dynamics, tech_levels, and pending AppP
+    let (mut mem_m2, _, _) = strict_login_or_create_on_server(
+        server2.http_addr,
+        server2.tcp_addr,
+        "iter6_mem_m",
+        "game2900161",
+        "MemM",
+    );
+    let ginfo_m = mem_m2.call_rpc("tmCrossGuild.getGuildInfo", vec![], false);
+    assert_eq!(ginfo_m.ret.get_field("guild_name").and_then(Value::as_str), Some("NewM"));
+    assert_eq!(ginfo_m.ret.get_field("post").and_then(Value::as_str), Some("PostM"));
+    assert_eq!(ginfo_m.ret.get_field("slogan").and_then(Value::as_str), Some("SlogM"));
+    assert_eq!(ginfo_m.ret.get_field("guild_icon").and_then(Value::as_i64), Some(4));
+    assert_eq!(ginfo_m.ret.get_field("qq").and_then(Value::as_str), Some("998877"));
+    assert_eq!(ginfo_m.ret.get_field("leader_name").and_then(Value::as_str), Some("MemM"));
+    assert_eq!(ginfo_m.ret.get_field("member_num").and_then(Value::as_i64), Some(2));
+
+    let dyns = mem_m2.call_rpc("tmCrossGuild.getDynamicList", vec![], false);
+    let Value::Array { dense, .. } = dyns.ret else {
+        panic!("getDynamicList must return array");
+    };
+    assert!(dense.len() >= 5, "dynamics must survive cold WAL restart, got {}", dense.len());
+
+    let tech = mem_m2.call_rpc("tmCrossGuildTech.getInfo", vec![], false);
+    assert_eq!(
+        tech.ret
+            .get_field("1")
+            .and_then(|t| t.get_field("level"))
+            .and_then(Value::as_i64),
+        Some(2),
+        "tech_levels must survive cold WAL restart"
+    );
+
+    let applies = mem_m2.call_rpc(
+        "tmCrossGuild.getGuildApplyList",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    assert_eq!(
+        applies.ret.get_field("count").and_then(Value::as_i64),
+        Some(1),
+        "pending guild.applies must survive cold WAL restart"
+    );
+    let pending_qid = applies
+        .ret
+        .get_field("data")
+        .and_then(|d| match d {
+            Value::Object(m) => m.iter().next().and_then(|(k, _)| k.parse::<i64>().ok()),
+            _ => None,
+        })
+        .expect("pending qid");
+
+    // Verify AppP sees isApplied=true, and leader MemM can accept AppP after restart
+    let (mut app_p2, _, _) = strict_login_or_create_on_server(
+        server2.http_addr,
+        server2.tcp_addr,
+        "iter6_app_p",
+        "game2900161",
+        "AppP",
+    );
+    let glist_p = app_p2.call_rpc(
+        "tmCrossGuild.getGuildList",
+        vec![Value::Int(0), Value::Int(10)],
+        false,
+    );
+    let Value::Array { dense: g_rows, .. } = glist_p.ret.get_field("data").expect("data") else {
+        panic!("guild list data array");
+    };
+    let applied_row = g_rows
+        .iter()
+        .find(|r| r.get_field("guild_id").and_then(Value::as_i64) == Some(gid_m))
+        .expect("NewM present");
+    assert_eq!(
+        applied_row.get_field("isApplied"),
+        Some(&Value::Bool(true))
+    );
+
+    assert_eq!(
+        mem_m2
+            .call_rpc("tmCrossGuild.agreeApply", vec![Value::Int(pending_qid as i32)], false)
+            .ret
+            .as_str(),
+        Some("ok")
+    );
+    let ginfo_m2 = mem_m2.call_rpc("tmCrossGuild.getGuildInfo", vec![], false);
+    assert_eq!(ginfo_m2.ret.get_field("member_num").and_then(Value::as_i64), Some(3));
+
+    drop(app_p2);
+    drop(mem_m2);
+    server2.shutdown();
+}

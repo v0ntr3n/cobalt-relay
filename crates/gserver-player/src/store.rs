@@ -73,9 +73,11 @@ pub struct PlayerStore {
     data_dir: PathBuf,
     players_dir: PathBuf,
     accounts_path: PathBuf,
+    cross_guild_path: PathBuf,
     starter_config: StarterPackConfig,
     accounts: BTreeMap<String, Account>,
     players: BTreeMap<u64, PlayerProfile>,
+    cross_guild_state: Option<JsonValue>,
     next_uid: u64,
     wal: WriteAheadLog,
     last_recovery: RecoveryReport,
@@ -142,12 +144,21 @@ impl PlayerStore {
         }
         report.loaded_players = players.len();
 
+        let cross_guild_path = data_dir.join("cross_guilds.json");
+        let mut cross_guild_state = if cross_guild_path.exists() {
+            let txt = fs::read_to_string(&cross_guild_path)?;
+            Some(JsonValue::parse(&txt)?)
+        } else {
+            None
+        };
+
         let (wal, wal_scan) = WriteAheadLog::open_and_recover(wal_dir.join("operations.wal"))?;
         report.truncated_corrupt_wal_bytes = wal_scan.truncated_corrupt_tail_bytes;
 
         // Replay WAL records that were durably committed before a crash prevented snapshot rename
         let mut dirty_accounts = false;
         let mut dirty_player_uids = Vec::new();
+        let mut dirty_cross_guild = false;
 
         for rec in wal_scan.records {
             match rec.op {
@@ -184,6 +195,12 @@ impl PlayerStore {
                         report.replayed_wal_players += 1;
                     }
                 }
+                WalOp::SetCrossGuildState(state) => {
+                    if cross_guild_state.as_ref() != Some(&state) {
+                        cross_guild_state = Some(state);
+                        dirty_cross_guild = true;
+                    }
+                }
                 WalOp::Checkpoint { .. } => {}
             }
         }
@@ -192,9 +209,11 @@ impl PlayerStore {
             data_dir,
             players_dir,
             accounts_path,
+            cross_guild_path,
             starter_config,
             accounts,
             players,
+            cross_guild_state,
             next_uid,
             wal,
             last_recovery: report,
@@ -207,6 +226,9 @@ impl PlayerStore {
             if let Some(player) = store.players.get(&uid) {
                 store.write_player_snapshot(player)?;
             }
+        }
+        if dirty_cross_guild {
+            store.write_cross_guild_snapshot()?;
         }
 
         Ok(store)
@@ -444,13 +466,33 @@ impl PlayerStore {
         Ok(out)
     }
 
+    pub fn cross_guild_state(&self) -> Option<&JsonValue> {
+        self.cross_guild_state.as_ref()
+    }
+
+    pub fn save_cross_guild_state(&mut self, now_ts: u64, state: JsonValue) -> Result<()> {
+        self.wal
+            .append(now_ts, WalOp::SetCrossGuildState(state.clone()))?;
+        self.cross_guild_state = Some(state);
+        self.write_cross_guild_snapshot()
+    }
+
     /// Flush all snapshots and compact `operations.wal` to a single checkpoint entry.
     pub fn checkpoint(&mut self, now_ts: u64) -> Result<u64> {
         self.write_accounts_snapshot()?;
         for player in self.players.values() {
             self.write_player_snapshot(player)?;
         }
+        self.write_cross_guild_snapshot()?;
         self.wal.reset_with_checkpoint(now_ts)
+    }
+
+    fn write_cross_guild_snapshot(&self) -> Result<()> {
+        if let Some(ref state) = self.cross_guild_state {
+            let pretty = state.to_json_pretty();
+            atomic_write_bytes(&self.cross_guild_path, pretty.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn write_accounts_snapshot(&self) -> Result<()> {

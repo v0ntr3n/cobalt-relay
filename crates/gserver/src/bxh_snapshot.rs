@@ -376,8 +376,21 @@ fn sanitize_snapshot_formation(fval: &PlayerJson) -> PlayerJson {
                     .or_insert_with(|| empty_subslot_json(6));
                 hm.entry("arrSkill".to_string())
                     .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
-                hm.entry("heroAttr".to_string())
+                let attr_entry = hm
+                    .entry("heroAttr".to_string())
                     .or_insert_with(|| PlayerJson::Object(BTreeMap::new()));
+                if let PlayerJson::Object(ref mut attrs) = attr_entry {
+                    for (num_key, prop_key) in [
+                        ("1", "hpBase"),
+                        ("4", "meleeDefBase"),
+                        ("5", "magicDefBase"),
+                        ("9", "generalAtkBase"),
+                    ] {
+                        if let Some(val) = attrs.remove(num_key) {
+                            attrs.entry(prop_key.to_string()).or_insert(val);
+                        }
+                    }
+                }
             }
         }
     }

@@ -678,10 +678,10 @@ impl FormationState {
                 let base_atk = 200u64 + u64::from(hero.level) * 40 + u64::from(hero.evolve_level) * 100;
                 let base_def = 100u64 + u64::from(hero.level) * 20 + u64::from(hero.evolve_level) * 50;
                 let mut hero_attr = BTreeMap::new();
-                hero_attr.insert("1".into(), JsonValue::from(base_hp));
-                hero_attr.insert("4".into(), JsonValue::from(base_def));
-                hero_attr.insert("5".into(), JsonValue::from(base_def));
-                hero_attr.insert("9".into(), JsonValue::from(base_atk));
+                hero_attr.insert("hpBase".into(), JsonValue::from(base_hp));
+                hero_attr.insert("meleeDefBase".into(), JsonValue::from(base_def));
+                hero_attr.insert("magicDefBase".into(), JsonValue::from(base_def));
+                hero_attr.insert("generalAtkBase".into(), JsonValue::from(base_atk));
                 hm.insert("heroAttr".into(), JsonValue::Object(hero_attr));
 
                 if let Some(slot) = self.squad_slot_of(hid) {

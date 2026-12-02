@@ -25,7 +25,7 @@ use gserver_rpc_catalog::bootstrap::{
 
 use crate::bridge::{
     catalog_amf3_to_protocol, dto_to_amf3, dto_to_player_json, export_gameplay_engines_to_profile,
-    export_raffle_state_to_profile, import_gameplay_engines_from_profile,
+    export_raffle_state_to_profile, import_gameplay_engines_from_profile_with_options,
     import_raffle_state_from_profile, player_json_to_amf3, player_json_to_dto,
     profile_to_gameplay_state_with_store, sync_gameplay_back_to_profile, to_gameplay_request,
     u64_to_amf3,
@@ -119,10 +119,23 @@ impl ServerWorld {
         }
 
         // Hydrate MapiService role summaries & GameplayEngine from persisted PlayerStore!
+        let import_cg_from_profiles = store.cross_guild_state().is_none();
         let mut roles_by_pid: HashMap<String, Vec<RoleSummary>> = HashMap::new();
         for profile in Self::collect_all_persisted_profiles(&store) {
-            gp_register_and_role(&profile, &data_store, &mut gameplay, &mut roles_by_pid);
+            gp_register_and_role(
+                &profile,
+                &data_store,
+                &mut gameplay,
+                &mut roles_by_pid,
+                import_cg_from_profiles,
+            );
         }
+        if let Some(cg_json) = store.cross_guild_state() {
+            gameplay
+                .cross_guild
+                .import_world_state(&player_json_to_dto(cg_json));
+        }
+        gameplay.cross_guild.sync_players(&mut gameplay.players);
         for (pid, roles) in roles_by_pid {
             mapi.set_roles_for_pid(pid, roles);
         }
@@ -553,7 +566,14 @@ impl ServerWorld {
                                             .copy
                                             .import_player_progress(resolved_uid, &cp_dto);
                                     }
-                                    import_gameplay_engines_from_profile(&mut guard.gameplay, &prof);
+                                    let import_cg = guard.store.cross_guild_state().is_none();
+                                    let gp = &mut guard.gameplay;
+                                    import_gameplay_engines_from_profile_with_options(
+                                        gp,
+                                        &prof,
+                                        import_cg,
+                                    );
+                                    gp.cross_guild.sync_players(&mut gp.players);
                                 }
                             }
                         }
@@ -647,7 +667,14 @@ impl ServerWorld {
                             .copy
                             .import_player_progress(resolved_uid, &cp_dto);
                     }
-                    import_gameplay_engines_from_profile(&mut guard.gameplay, &prof);
+                    let import_cg = guard.store.cross_guild_state().is_none();
+                    let gp = &mut guard.gameplay;
+                    import_gameplay_engines_from_profile_with_options(
+                        gp,
+                        &prof,
+                        import_cg,
+                    );
+                    gp.cross_guild.sync_players(&mut gp.players);
                 }
 
                 if session.logged_in_uid.is_none() {
@@ -753,12 +780,22 @@ impl ServerWorld {
                 let Some(profile) = guard.store.get_player(uid) else {
                     return Self::err_reply(req, "player_missing", now_i64);
                 };
+                let live_cg_id = guard
+                    .gameplay
+                    .cross_guild
+                    .get_guild_for_player(uid)
+                    .map_or(0, |g| g.guild_id);
                 let mut user_json = profile.to_vnsg2_get_user();
                 if let PlayerJson::Object(ref mut map) = user_json {
                     // Emit `fight_force_max` as numeric so both Lua arithmetic and `tonumber()` succeed!
                     map.insert(
                         "fight_force_max".to_string(),
                         PlayerJson::UInt(profile.fight_force_max),
+                    );
+                    map.insert("cross_guild_id".to_string(), PlayerJson::from(live_cg_id));
+                    map.insert(
+                        "tm_cross_guild_id".to_string(),
+                        PlayerJson::from(live_cg_id),
                     );
                     // `hero_position_map` and `hero_partner_map` are client-side config tables
                     // built by `UserData:initConfig()` with integer keys `1..6` from
@@ -774,11 +811,21 @@ impl ServerWorld {
                 let Some(profile) = guard.store.get_player(uid) else {
                     return Self::err_reply(req, "player_missing", now_i64);
                 };
+                let live_cg_id = guard
+                    .gameplay
+                    .cross_guild
+                    .get_guild_for_player(uid)
+                    .map_or(0, |g| g.guild_id);
                 let mut user_json = profile.to_vnsg2_get_user();
                 if let PlayerJson::Object(ref mut map) = user_json {
                     map.insert(
                         "fight_force_max".to_string(),
                         PlayerJson::UInt(profile.fight_force_max),
+                    );
+                    map.insert("cross_guild_id".to_string(), PlayerJson::from(live_cg_id));
+                    map.insert(
+                        "tm_cross_guild_id".to_string(),
+                        PlayerJson::from(live_cg_id),
                     );
                     map.remove("hero_position_map");
                     map.remove("hero_partner_map");
@@ -1141,7 +1188,7 @@ impl ServerWorld {
                     .or_else(|| req.args.first().and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string();
-                let server_id_int = profile.group_id.parse::<i32>().unwrap_or(2900161);
+                let server_id_int = profile.server_id as i32;
                 let mut payload = vec![
                     ("sender_uname", Value::String(profile.uname.clone())),
                     ("sender_uid", u64_to_amf3(uid)),
@@ -2250,7 +2297,7 @@ impl ServerWorld {
                 Self::ok_reply(req, session, dto_to_amf3(&fallback_dto, true), now_i64)
             }
 
-            "top.getCrossGuildPresidentInfo" => {
+            "top.getGuildPresidentInfo" | "top.getCrossGuildPresidentInfo" => {
                 let target_gid = req
                     .args
                     .get(1)
@@ -2258,35 +2305,93 @@ impl ServerWorld {
                     .and_then(Value::as_i64)
                     .unwrap_or(0) as u64;
                 let local_profiles = Self::collect_all_persisted_profiles(&guard.store);
-                let leader = guard
-                    .gameplay
-                    .cross_guild
-                    .all_guilds()
-                    .get(&target_gid)
+                let cg_opt = guard.gameplay.cross_guild.all_guilds().get(&target_gid);
+                let leader_profile = cg_opt
                     .and_then(|cg| guard.store.get_player(cg.leader_uid).cloned())
                     .or_else(|| {
-                        local_profiles
-                            .iter()
-                            .find(|p| {
-                                let gid = if p.cross_guild_id > 0 {
-                                    p.cross_guild_id
-                                } else if p.guild_id > 0 {
-                                    p.guild_id
-                                } else {
-                                    10_000 + (p.uid % 10_000)
-                                };
-                                target_gid > 0 && gid == target_gid
-                            })
-                            .cloned()
-                    })
-                    .or_else(|| guard.store.get_player(uid).cloned());
+                        if cg_opt.is_some() {
+                            None
+                        } else {
+                            local_profiles
+                                .iter()
+                                .find(|p| {
+                                    let gid = if p.cross_guild_id > 0 {
+                                        p.cross_guild_id
+                                    } else if p.guild_id > 0 {
+                                        p.guild_id
+                                    } else {
+                                        10_000 + (p.uid % 10_000)
+                                    };
+                                    target_gid > 0 && gid == target_gid
+                                })
+                                .cloned()
+                        }
+                    });
 
-                if let Some(p) = leader {
-                    let mut entry = build_self_rank_entry(&p, Some(1));
-                    if let PlayerJson::Object(ref mut m) = entry {
-                        m.insert("fight_force_max".to_string(), PlayerJson::from(p.fight_force_max.max(p.fc)));
-                    }
-                    return Self::ok_reply(req, session, player_json_to_amf3(&entry), now_i64);
+                let (leader_uid_resolved, entry_opt): (u64, Option<PlayerJson>) =
+                    if let Some(p) = leader_profile {
+                        let mut entry = build_self_rank_entry(&p, Some(1));
+                        if let PlayerJson::Object(ref mut m) = entry {
+                            m.insert(
+                                "fight_force_max".to_string(),
+                                PlayerJson::from(p.fight_force_max.max(p.fc)),
+                            );
+                        }
+                        (p.uid, Some(entry))
+                    } else if let Some(cg) = cg_opt {
+                        let ff = cg
+                            .members
+                            .get(&cg.leader_uid)
+                            .map_or(500_000, |m| m.fight_force);
+                        let mut m = BTreeMap::new();
+                        m.insert("rank".to_string(), PlayerJson::from(1u32));
+                        m.insert("uid".to_string(), PlayerJson::from(cg.leader_uid));
+                        m.insert("pid".to_string(), PlayerJson::from(cg.leader_pid.clone()));
+                        m.insert(
+                            "server_id".to_string(),
+                            PlayerJson::from(cg.leader_serverid),
+                        );
+                        m.insert("uname".to_string(), PlayerJson::from(cg.leader_name.clone()));
+                        m.insert("utid".to_string(), PlayerJson::from(cg.leader_utid.max(1)));
+                        m.insert("htid".to_string(), PlayerJson::from(cg.leader_utid.max(1)));
+                        m.insert("level".to_string(), PlayerJson::from(cg.leader_level.max(1)));
+                        m.insert("vip".to_string(), PlayerJson::from(0u32));
+                        m.insert("fight_force".to_string(), PlayerJson::from(ff));
+                        m.insert("fight_force_max".to_string(), PlayerJson::from(ff));
+                        m.insert("quality".to_string(), PlayerJson::from(5u32));
+                        m.insert("dress_id".to_string(), PlayerJson::from(1u32));
+                        m.insert("avatar_id".to_string(), PlayerJson::from(0u32));
+                        m.insert("title_id".to_string(), PlayerJson::from(0u32));
+                        m.insert("praised_num".to_string(), PlayerJson::from(0u32));
+                        m.insert("guild_id".to_string(), PlayerJson::from(cg.guild_id));
+                        m.insert("cross_guild_id".to_string(), PlayerJson::from(cg.guild_id));
+                        m.insert("guild_name".to_string(), PlayerJson::from(cg.guild_name.clone()));
+                        (cg.leader_uid, Some(PlayerJson::Object(m)))
+                    } else if let Some(p) = guard.store.get_player(uid).cloned() {
+                        let mut entry = build_self_rank_entry(&p, Some(1));
+                        if let PlayerJson::Object(ref mut m) = entry {
+                            m.insert(
+                                "fight_force_max".to_string(),
+                                PlayerJson::from(p.fight_force_max.max(p.fc)),
+                            );
+                        }
+                        (p.uid, Some(entry))
+                    } else {
+                        (0, None)
+                    };
+
+                if let Some(entry) = entry_opt {
+                    let payload = if norm_world_method == "top.getGuildPresidentInfo" {
+                        // `RanklistProxy.lua:1079-1081` & `860-862` (`onSendGetGuildLeaderInfo`)
+                        // iterate `for uid, tab in pairs(ret) do data = tab end`!
+                        let mut outer = BTreeMap::new();
+                        outer.insert(leader_uid_resolved.to_string(), entry);
+                        player_json_to_amf3(&PlayerJson::Object(outer))
+                    } else {
+                        // `SuperMapProxy.lua:66-70` & `onSendGetPassGuildLeaderInfo` expect flat user map
+                        player_json_to_amf3(&entry)
+                    };
+                    return Self::ok_reply(req, session, payload, now_i64);
                 }
                 Self::ok_reply(req, session, Value::empty_array(), now_i64)
             }
@@ -2342,6 +2447,22 @@ impl ServerWorld {
                     let mut dirty_uids: BTreeSet<u64> =
                         outcome.peer_pushes.iter().map(|(u, _)| *u).collect();
                     dirty_uids.insert(uid);
+                    if is_mutating_cross_guild_method(&norm_world_method) {
+                        let cg_json =
+                            dto_to_player_json(&guard.gameplay.cross_guild.export_world_state());
+                        let _ = guard.store.save_cross_guild_state(now_ts, cg_json);
+                        let changed_uids: Vec<u64> = guard
+                            .gameplay
+                            .players
+                            .iter()
+                            .filter_map(|(&pu, gp)| {
+                                let stored_cg =
+                                    guard.store.get_player(pu).map_or(0, |p| p.cross_guild_id);
+                                (gp.cross_guild_id != stored_cg).then_some(pu)
+                            })
+                            .collect();
+                        dirty_uids.extend(changed_uids);
+                    }
                     for dirty_uid in dirty_uids {
                         let WorldInner {
                             ref mut store,
@@ -2519,11 +2640,40 @@ fn assemble_ordered_caller_envelopes(
     out
 }
 
+fn is_mutating_cross_guild_method(norm_method: &str) -> bool {
+    matches!(
+        norm_method,
+        "crossGuild.applyGuild"
+            | "crossGuild.cancelApply"
+            | "crossGuild.createGuild"
+            | "crossGuild.sign"
+            | "crossGuild.quitGuild"
+            | "crossGuild.dismiss"
+            | "crossGuild.agreeApply"
+            | "crossGuild.refuseApply"
+            | "crossGuild.refuseAllApply"
+            | "crossGuild.kickMember"
+            | "crossGuild.setMemberType"
+            | "crossGuild.transPresident"
+            | "crossGuild.impeach"
+            | "crossGuild.modifyPost"
+            | "crossGuild.modifySlogan"
+            | "crossGuild.modifyName"
+            | "crossGuild.modifyPassWd"
+            | "crossGuild.modifyQQ"
+            | "crossGuild.modifyIcon"
+            | "crossGuild.contribute"
+            | "crossGuild.getReward"
+            | "crossGuildTech.levelUp"
+    )
+}
+
 fn gp_register_and_role(
     profile: &PlayerProfile,
     data_store: &GameDataStore,
     gameplay: &mut GameplayEngine,
     roles_by_pid: &mut HashMap<String, Vec<RoleSummary>>,
+    import_cross_guild: bool,
 ) {
     gameplay.register_player(profile_to_gameplay_state_with_store(
         profile,
@@ -2536,7 +2686,7 @@ fn gp_register_and_role(
         let cp_dto = player_json_to_dto(&PlayerJson::Object(profile.copy_progress.clone()));
         gameplay.copy.import_player_progress(profile.uid, &cp_dto);
     }
-    import_gameplay_engines_from_profile(gameplay, profile);
+    import_gameplay_engines_from_profile_with_options(gameplay, profile, import_cross_guild);
     roles_by_pid
         .entry(profile.pid.clone())
         .or_default()

@@ -1696,7 +1696,14 @@ fn test_39_formation_position_info_slot_bound_gear_godanimal_dicts_and_other_pos
         Some(wep.item_id)
     );
     assert!(prot_other.get("arrSkill").unwrap().as_object().is_some());
-    assert!(prot_other.get("heroAttr").unwrap().as_object().is_some());
+    let hero_attr = prot_other.get("heroAttr").unwrap().as_object().unwrap();
+    assert!(hero_attr.get("hpBase").and_then(|v| v.as_u64()).is_some());
+    assert!(hero_attr.get("meleeDefBase").and_then(|v| v.as_u64()).is_some());
+    assert!(hero_attr.get("magicDefBase").and_then(|v| v.as_u64()).is_some());
+    assert!(hero_attr.get("generalAtkBase").and_then(|v| v.as_u64()).is_some());
+    for bad_key in ["1", "4", "5", "9"] {
+        assert!(hero_attr.get(bad_key).is_none(), "heroAttr must not use numeric key {bad_key}");
+    }
 }
 
 #[test]
@@ -2528,4 +2535,66 @@ fn test_transfer_sex_fields_persist_across_storage_json_roundtrip() {
     let restored = PlayerProfile::from_storage_json(&json).expect("restore profile");
     assert_eq!(restored.transfer_sex_count, 1);
     assert_eq!(restored.transfer_sex_buy_time, 1_700_000_555);
+}
+
+#[test]
+fn test_s162_group_id_derives_server_id_and_migrates_stale_snapshot() {
+    let cfg = StarterPackConfig::default();
+    let p_plain =
+        PlayerProfile::new_character(70052, "pid_52", "2900162", 1, "S162Plain", 1_700_000_000, &cfg)
+            .unwrap();
+    assert_eq!(p_plain.group_id, "2900162");
+    assert_eq!(p_plain.server_id, 2_900_162);
+    assert_eq!(
+        p_plain.to_vnsg2_get_user().get("server_id").and_then(|v| v.as_u64()),
+        Some(2_900_162)
+    );
+
+    let p_prefixed = PlayerProfile::new_character(
+        70053,
+        "pid_53",
+        "game2900162",
+        1,
+        "S162Game",
+        1_700_000_000,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(p_prefixed.group_id, "2900162");
+    assert_eq!(p_prefixed.server_id, 2_900_162);
+
+    // Simulate legacy snapshot where group_id="2900162" was saved with stale server_id=2900161
+    let mut legacy_json = p_plain.to_storage_json();
+    if let gserver_player::JsonValue::Object(ref mut m) = legacy_json {
+        m.insert("server_id".into(), gserver_player::JsonValue::from(2_900_161u32));
+    }
+    let migrated = PlayerProfile::from_storage_json(&legacy_json).expect("migrate legacy profile");
+    assert_eq!(migrated.server_id, 2_900_162);
+}
+
+#[test]
+fn test_wal_cross_guild_world_state_roundtrip() {
+    let dir = TempTestDir::new("cg_wal");
+    let cfg = StarterPackConfig::default();
+    {
+        let mut store = PlayerStore::open(&dir.path, cfg.clone()).unwrap();
+        assert!(store.cross_guild_state().is_none());
+        let mut cg_obj = std::collections::BTreeMap::new();
+        cg_obj.insert("schema_version".into(), gserver_player::JsonValue::from(1u32));
+        cg_obj.insert("next_guild_id".into(), gserver_player::JsonValue::from(10_003u64));
+        store
+            .save_cross_guild_state(1_700_000_100, gserver_player::JsonValue::Object(cg_obj))
+            .unwrap();
+        assert!(dir.path.join("cross_guilds.json").exists());
+    }
+
+    // Delete snapshot file to force WAL replay recovery from `operations.wal`
+    std::fs::remove_file(dir.path.join("cross_guilds.json")).unwrap();
+    let reopened = PlayerStore::open(&dir.path, cfg).unwrap();
+    let recovered = reopened.cross_guild_state().expect("replayed from WAL");
+    assert_eq!(
+        recovered.get("next_guild_id").and_then(|v| v.as_u64()),
+        Some(10_003)
+    );
+    assert!(dir.path.join("cross_guilds.json").exists());
 }

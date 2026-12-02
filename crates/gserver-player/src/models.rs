@@ -787,6 +787,13 @@ pub const VIP_RECHARGE_REQUIRE: [u64; 17] = [
     300_000, 500_000, 700_000, 1_000_000,
 ];
 
+/// Parses numeric server ID from `group_id` (e.g. `"2900162"` or `"game2900162"` -> `2900162`),
+/// returning `fallback` if `group_id` is non-numeric.
+pub fn parse_server_id_from_group(group_id: &str, fallback: u32) -> u32 {
+    let digits = group_id.strip_prefix("game").unwrap_or(group_id).trim();
+    digits.parse::<u32>().unwrap_or(fallback)
+}
+
 /// Computes VIP level `0..=16` from cumulative `vip_exp` per `vip.db`.
 pub fn vip_level_from_exp(vip_exp: u64) -> u32 {
     let mut lv = 0u32;
@@ -916,16 +923,18 @@ impl PlayerProfile {
         dress_info.insert(fashion_id, 1);
 
         let group_str = group_id.into();
-        let resolved_group = if group_str.is_empty() {
+        let trimmed_group = group_str.strip_prefix("game").unwrap_or(&group_str).trim();
+        let resolved_group = if trimmed_group.is_empty() {
             starter.default_group_id.clone()
         } else {
-            group_str
+            trimmed_group.to_string()
         };
+        let resolved_server_id = parse_server_id_from_group(&resolved_group, starter.server_id);
 
         let mut profile = Self {
             uid,
             pid: pid.into(),
-            server_id: starter.server_id,
+            server_id: resolved_server_id,
             group_id: resolved_group,
             uname: trimmed.to_string(),
             utid,
@@ -1903,11 +1912,15 @@ impl PlayerProfile {
         }
         act_star_sign_claimed.sort_unstable();
 
+        let group_id = r.opt_str("group_id")?.unwrap_or_else(|| "2900161".into());
+        let stored_server_id = r.opt_u32("server_id", 2_900_161)?;
+        let server_id = parse_server_id_from_group(&group_id, stored_server_id);
+
         Ok(Self {
             uid: r.req_u64("uid")?,
             pid: r.req_str("pid")?,
-            server_id: r.opt_u32("server_id", 2_900_161)?,
-            group_id: r.opt_str("group_id")?.unwrap_or_else(|| "2900161".into()),
+            server_id,
+            group_id,
             uname: r.req_str("uname")?,
             utid: r.req_u32("utid")?,
             protagonist_hid: r.req_u64("protagonist_hid")?,

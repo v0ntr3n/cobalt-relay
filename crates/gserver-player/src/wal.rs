@@ -25,6 +25,7 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 pub enum WalOp {
     UpsertAccount(Account),
     UpsertPlayer(Box<PlayerProfile>),
+    SetCrossGuildState(JsonValue),
     Checkpoint { seq: u64 },
 }
 
@@ -33,6 +34,7 @@ impl WalOp {
         match self {
             WalOp::UpsertAccount(_) => "upsert_account",
             WalOp::UpsertPlayer(_) => "upsert_player",
+            WalOp::SetCrossGuildState(_) => "set_cross_guild_state",
             WalOp::Checkpoint { .. } => "checkpoint",
         }
     }
@@ -41,6 +43,7 @@ impl WalOp {
         match self {
             WalOp::UpsertAccount(acc) => acc.to_json(),
             WalOp::UpsertPlayer(player) => player.to_storage_json(),
+            WalOp::SetCrossGuildState(state) => state.clone(),
             WalOp::Checkpoint { seq } => {
                 let mut m = BTreeMap::new();
                 m.insert("checkpoint_seq".into(), JsonValue::from(*seq));
@@ -55,6 +58,7 @@ impl WalOp {
             "upsert_player" => Ok(WalOp::UpsertPlayer(Box::new(
                 PlayerProfile::from_storage_json(payload)?,
             ))),
+            "set_cross_guild_state" => Ok(WalOp::SetCrossGuildState(payload.clone())),
             "checkpoint" => {
                 let r = JsonObjReader::new(payload, "WalCheckpoint")?;
                 Ok(WalOp::Checkpoint {

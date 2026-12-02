@@ -88,6 +88,7 @@ pub struct CrossGuildRecord {
     pub applies: BTreeMap<u64, CrossGuildApplyEntry>,
     pub dynamics: Vec<CrossGuildDynamicEntry>,
     pub next_apply_qid: u64,
+    pub state_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +192,7 @@ impl CrossGuildEngine {
                 applies: BTreeMap::new(),
                 dynamics: Vec::new(),
                 next_apply_qid: 1,
+                state_seq: 1,
             },
         );
     }
@@ -434,6 +436,7 @@ impl CrossGuildEngine {
         let guild = self.guilds.get_mut(&guild_id).expect("checked");
         let qid = guild.next_apply_qid.max(1);
         guild.next_apply_qid = qid + 1;
+        guild.state_seq = guild.state_seq.saturating_add(1);
         guild.applies.insert(
             qid,
             CrossGuildApplyEntry {
@@ -464,6 +467,7 @@ impl CrossGuildEngine {
         }
         if let Some(guild) = self.guilds.get_mut(&guild_id) {
             guild.applies.retain(|_, a| a.uid != uid);
+            guild.state_seq = guild.state_seq.saturating_add(1);
         }
         DtoValue::from("ok")
     }
@@ -573,6 +577,7 @@ impl CrossGuildEngine {
                 new_member_type: None,
             }],
             next_apply_qid: 1,
+            state_seq: 1,
         };
         if let Some(applied) = self.applied_guilds.remove(&player.uid) {
             for agid in applied {
@@ -826,6 +831,7 @@ impl CrossGuildEngine {
             uname: player.uname.clone(),
             new_member_type: None,
         });
+        guild.state_seq = guild.state_seq.saturating_add(1);
 
         let rewards: Vec<RewardEntry> = Self::SIGN_REWARD
             .iter()
@@ -875,6 +881,7 @@ impl CrossGuildEngine {
                 uname: player.uname.clone(),
                 new_member_type: None,
             });
+            guild.state_seq = guild.state_seq.saturating_add(1);
         }
         self.player_guild.remove(&player.uid);
         self.rejoin_cd
@@ -1001,6 +1008,7 @@ impl CrossGuildEngine {
             uname: entry.uname.clone(),
             new_member_type: None,
         });
+        guild.state_seq = guild.state_seq.saturating_add(1);
         let gname = guild.guild_name.clone();
         let glevel = guild.guild_level;
         let gicon = guild.guild_icon;
@@ -1044,6 +1052,7 @@ impl CrossGuildEngine {
             return DtoValue::from("no privilege");
         }
         if let Some(entry) = guild.applies.remove(&qid) {
+            guild.state_seq = guild.state_seq.saturating_add(1);
             if let Some(set) = self.applied_guilds.get_mut(&entry.uid) {
                 set.remove(&gid);
             }
@@ -1067,6 +1076,7 @@ impl CrossGuildEngine {
         }
         let uids: Vec<u64> = guild.applies.values().map(|a| a.uid).collect();
         guild.applies.clear();
+        guild.state_seq = guild.state_seq.saturating_add(1);
         for u in uids {
             if let Some(set) = self.applied_guilds.get_mut(&u) {
                 set.remove(&gid);
@@ -1119,6 +1129,7 @@ impl CrossGuildEngine {
             uname: removed.uname.clone(),
             new_member_type: None,
         });
+        guild.state_seq = guild.state_seq.saturating_add(1);
         self.player_guild.remove(&t_uid);
         self.rejoin_cd.insert(t_uid, now_ts + Self::REJOIN_CD_SECS);
         if let Some(tp) = all_players.get_mut(&t_uid) {
@@ -1185,6 +1196,7 @@ impl CrossGuildEngine {
             uname: t_uname,
             new_member_type: Some(new_type),
         });
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1246,6 +1258,7 @@ impl CrossGuildEngine {
             uname: l_name,
             new_member_type: None,
         });
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1284,6 +1297,7 @@ impl CrossGuildEngine {
             }
             guild.impeach_uids.clear();
         }
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1302,6 +1316,7 @@ impl CrossGuildEngine {
             return DtoValue::from("no privilege");
         }
         guild.post = post.chars().take(40).collect();
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1320,6 +1335,7 @@ impl CrossGuildEngine {
             return DtoValue::from("no privilege");
         }
         guild.slogan = slogan.chars().take(20).collect();
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1342,6 +1358,7 @@ impl CrossGuildEngine {
             return DtoValue::from("input_error");
         }
         guild.qq = trimmed.to_owned();
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1360,6 +1377,7 @@ impl CrossGuildEngine {
             return DtoValue::from("no privilege");
         }
         guild.guild_icon = icon_id.max(1);
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1384,6 +1402,7 @@ impl CrossGuildEngine {
             return DtoValue::from("input_error");
         }
         guild.password = new_pw.to_owned();
+        guild.state_seq = guild.state_seq.saturating_add(1);
         DtoValue::from("ok")
     }
 
@@ -1442,6 +1461,7 @@ impl CrossGuildEngine {
         if let Some(guild) = self.guilds.get_mut(&gid) {
             guild.guild_name = trimmed.to_owned();
             guild.clan_uname_change_num += 1;
+            guild.state_seq = guild.state_seq.saturating_add(1);
         }
         caller.cross_guild_name = trimmed.to_owned();
         let pushes = if cost > 0 {
@@ -1485,6 +1505,7 @@ impl CrossGuildEngine {
         member.contri_total = member.contri_total.saturating_add(gain_contri);
         guild.contri_num += 1;
         guild.curr_exp = guild.curr_exp.saturating_add(gain_exp);
+        guild.state_seq = guild.state_seq.saturating_add(1);
         player.cross_guild_coin = player.cross_guild_coin.saturating_add(gain_contri);
         let pushes = vec![PushPacket::new(
             "user.updateUser",
@@ -1515,6 +1536,7 @@ impl CrossGuildEngine {
         if !member.va_reward_type.insert(box_type.clamp(1, 4)) {
             return Ok((DtoValue::from("processed"), Vec::new()));
         }
+        guild.state_seq = guild.state_seq.saturating_add(1);
         let pushes = grant_rewards_to_player(
             player,
             &[
@@ -1564,10 +1586,381 @@ impl CrossGuildEngine {
             .entry(tech_id.max(1))
             .or_insert(0);
         *entry += 1;
+        let new_lv = *entry;
+        if let Some(guild) = self.guilds.get_mut(&gid) {
+            guild.state_seq = guild.state_seq.saturating_add(1);
+        }
         DtoValue::map([
             ("ret", DtoValue::from("ok")),
-            ("level", DtoValue::from(*entry)),
+            ("level", DtoValue::from(new_lv)),
         ])
+    }
+
+    fn member_to_dto(m: &CrossGuildMemberRecord) -> DtoValue {
+        let va_arr: Vec<DtoValue> = m
+            .va_reward_type
+            .iter()
+            .copied()
+            .map(DtoValue::from)
+            .collect();
+        DtoValue::map([
+            ("uid", DtoValue::from(m.uid)),
+            ("pid", DtoValue::from(m.pid.as_str())),
+            ("server_id", DtoValue::from(m.server_id)),
+            ("uname", DtoValue::from(m.uname.as_str())),
+            ("level", DtoValue::from(m.level)),
+            ("fight_force", DtoValue::from(m.fight_force)),
+            ("utid", DtoValue::from(m.utid)),
+            ("quality", DtoValue::from(m.quality)),
+            ("dress_id", DtoValue::from(m.dress_id)),
+            ("avatar_id", DtoValue::from(m.avatar_id)),
+            ("member_type", DtoValue::from(m.member_type)),
+            ("join_time", DtoValue::from(m.join_time)),
+            ("contri_total", DtoValue::from(m.contri_total)),
+            ("contri_type", DtoValue::from(m.contri_type)),
+            ("contri_day_bucket", DtoValue::from(m.contri_day_bucket)),
+            ("sign_num", DtoValue::from(m.sign_num)),
+            ("last_sign_day", DtoValue::from(m.last_sign_day)),
+            ("va_reward_type", DtoValue::Array(va_arr)),
+        ])
+    }
+
+    fn member_from_dto(uid_fallback: u64, create_time_fallback: u64, sm: &BTreeMap<String, DtoValue>) -> CrossGuildMemberRecord {
+        let va_reward_type: BTreeSet<u32> = sm
+            .get("va_reward_type")
+            .and_then(DtoValue::as_array)
+            .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
+            .unwrap_or_default();
+        CrossGuildMemberRecord {
+            uid: sm.get("uid").and_then(DtoValue::as_u64).unwrap_or(uid_fallback),
+            pid: sm.get("pid").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+            server_id: sm.get("server_id").and_then(DtoValue::as_u32).unwrap_or(2_900_161),
+            uname: sm.get("uname").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+            level: sm.get("level").and_then(DtoValue::as_u32).unwrap_or(1),
+            fight_force: sm.get("fight_force").and_then(DtoValue::as_u64).unwrap_or(0),
+            utid: sm.get("utid").and_then(DtoValue::as_u32).unwrap_or(1),
+            quality: sm.get("quality").and_then(DtoValue::as_u32).unwrap_or(2),
+            dress_id: sm.get("dress_id").and_then(DtoValue::as_u32).unwrap_or(1),
+            avatar_id: sm.get("avatar_id").and_then(DtoValue::as_u32).unwrap_or(0),
+            member_type: sm.get("member_type").and_then(DtoValue::as_u32).unwrap_or(3),
+            join_time: sm.get("join_time").and_then(DtoValue::as_u64).unwrap_or(create_time_fallback),
+            contri_total: sm.get("contri_total").and_then(DtoValue::as_u64).unwrap_or(0),
+            contri_type: sm.get("contri_type").and_then(DtoValue::as_u32).unwrap_or(0),
+            contri_day_bucket: sm.get("contri_day_bucket").and_then(DtoValue::as_u64).unwrap_or(0),
+            sign_num: sm.get("sign_num").and_then(DtoValue::as_u32).unwrap_or(0),
+            last_sign_day: sm.get("last_sign_day").and_then(DtoValue::as_u64).unwrap_or(0),
+            va_reward_type,
+        }
+    }
+
+    fn apply_to_dto(a: &CrossGuildApplyEntry) -> DtoValue {
+        DtoValue::map([
+            ("qid", DtoValue::from(a.qid)),
+            ("uid", DtoValue::from(a.uid)),
+            ("pid", DtoValue::from(a.pid.as_str())),
+            ("server_id", DtoValue::from(a.server_id)),
+            ("uname", DtoValue::from(a.uname.as_str())),
+            ("level", DtoValue::from(a.level)),
+            ("fight_force", DtoValue::from(a.fight_force)),
+            ("utid", DtoValue::from(a.utid)),
+            ("quality", DtoValue::from(a.quality)),
+            ("dress_id", DtoValue::from(a.dress_id)),
+            ("avatar_id", DtoValue::from(a.avatar_id)),
+            ("apply_time", DtoValue::from(a.apply_time)),
+        ])
+    }
+
+    fn apply_from_dto(val: &DtoValue) -> Option<CrossGuildApplyEntry> {
+        let m = val.as_map()?;
+        let qid = m.get("qid").and_then(DtoValue::as_u64).filter(|&q| q > 0)?;
+        let uid = m.get("uid").and_then(DtoValue::as_u64).filter(|&u| u > 0)?;
+        Some(CrossGuildApplyEntry {
+            qid,
+            uid,
+            pid: m.get("pid").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+            server_id: m.get("server_id").and_then(DtoValue::as_u32).unwrap_or(2_900_161),
+            uname: m.get("uname").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+            level: m.get("level").and_then(DtoValue::as_u32).unwrap_or(1),
+            fight_force: m.get("fight_force").and_then(DtoValue::as_u64).unwrap_or(0),
+            utid: m.get("utid").and_then(DtoValue::as_u32).unwrap_or(1),
+            quality: m.get("quality").and_then(DtoValue::as_u32).unwrap_or(2),
+            dress_id: m.get("dress_id").and_then(DtoValue::as_u32).unwrap_or(1),
+            avatar_id: m.get("avatar_id").and_then(DtoValue::as_u32).unwrap_or(0),
+            apply_time: m.get("apply_time").and_then(DtoValue::as_u64).unwrap_or(0),
+        })
+    }
+
+    fn dynamic_to_dto(d: &CrossGuildDynamicEntry) -> DtoValue {
+        let mut m = BTreeMap::new();
+        m.insert("time".to_owned(), DtoValue::from(d.time));
+        m.insert("trend_type".to_owned(), DtoValue::from(d.trend_type));
+        m.insert("uname".to_owned(), DtoValue::from(d.uname.as_str()));
+        if let Some(nt) = d.new_member_type {
+            m.insert("new_member_type".to_owned(), DtoValue::from(nt));
+        }
+        DtoValue::Map(m)
+    }
+
+    fn dynamic_from_dto(val: &DtoValue) -> Option<CrossGuildDynamicEntry> {
+        let m = val.as_map()?;
+        Some(CrossGuildDynamicEntry {
+            time: m.get("time").and_then(DtoValue::as_u64).unwrap_or(0),
+            trend_type: m.get("trend_type").and_then(DtoValue::as_u32).unwrap_or(101),
+            uname: m.get("uname").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+            new_member_type: m.get("new_member_type").and_then(DtoValue::as_u32),
+        })
+    }
+
+    fn guild_metadata_to_map(guild: &CrossGuildRecord) -> BTreeMap<String, DtoValue> {
+        let mut guild_map = BTreeMap::new();
+        guild_map.insert("guild_id".to_owned(), DtoValue::from(guild.guild_id));
+        guild_map.insert("guild_name".to_owned(), DtoValue::from(guild.guild_name.as_str()));
+        guild_map.insert("guild_level".to_owned(), DtoValue::from(guild.guild_level));
+        guild_map.insert("curr_exp".to_owned(), DtoValue::from(guild.curr_exp));
+        guild_map.insert("guild_icon".to_owned(), DtoValue::from(guild.guild_icon));
+        guild_map.insert("post".to_owned(), DtoValue::from(guild.post.as_str()));
+        guild_map.insert("slogan".to_owned(), DtoValue::from(guild.slogan.as_str()));
+        guild_map.insert("qq".to_owned(), DtoValue::from(guild.qq.as_str()));
+        guild_map.insert("password".to_owned(), DtoValue::from(guild.password.as_str()));
+        guild_map.insert("create_time".to_owned(), DtoValue::from(guild.create_time));
+        guild_map.insert("create_serverid".to_owned(), DtoValue::from(guild.create_serverid));
+        guild_map.insert("create_pid".to_owned(), DtoValue::from(guild.create_pid.as_str()));
+        guild_map.insert("leader_uid".to_owned(), DtoValue::from(guild.leader_uid));
+        guild_map.insert("leader_pid".to_owned(), DtoValue::from(guild.leader_pid.as_str()));
+        guild_map.insert("leader_serverid".to_owned(), DtoValue::from(guild.leader_serverid));
+        guild_map.insert("leader_name".to_owned(), DtoValue::from(guild.leader_name.as_str()));
+        guild_map.insert("leader_utid".to_owned(), DtoValue::from(guild.leader_utid));
+        guild_map.insert("leader_level".to_owned(), DtoValue::from(guild.leader_level));
+        guild_map.insert("clan_uname_change_num".to_owned(), DtoValue::from(guild.clan_uname_change_num));
+        guild_map.insert("contri_num".to_owned(), DtoValue::from(guild.contri_num));
+        guild_map.insert("contri_day_bucket".to_owned(), DtoValue::from(guild.contri_day_bucket));
+        guild_map.insert("is_npc".to_owned(), DtoValue::from(guild.is_npc));
+        guild_map.insert("next_apply_qid".to_owned(), DtoValue::from(guild.next_apply_qid));
+        guild_map.insert("state_seq".to_owned(), DtoValue::from(guild.state_seq));
+        guild_map.insert(
+            "impeach_uids".to_owned(),
+            DtoValue::Array(guild.impeach_uids.iter().copied().map(DtoValue::from).collect()),
+        );
+        guild_map.insert(
+            "applies".to_owned(),
+            DtoValue::Array(guild.applies.values().map(Self::apply_to_dto).collect()),
+        );
+        guild_map.insert(
+            "dynamics".to_owned(),
+            DtoValue::Array(guild.dynamics.iter().map(Self::dynamic_to_dto).collect()),
+        );
+        guild_map
+    }
+
+    pub fn export_world_state(&self) -> DtoValue {
+        let mut guilds_arr = Vec::with_capacity(self.guilds.len());
+        for guild in self.guilds.values() {
+            let mut gm = Self::guild_metadata_to_map(guild);
+            gm.insert(
+                "members".to_owned(),
+                DtoValue::Array(guild.members.values().map(Self::member_to_dto).collect()),
+            );
+            guilds_arr.push(DtoValue::Map(gm));
+        }
+
+        let mut cd_map = BTreeMap::new();
+        for (&uid, &ts) in &self.rejoin_cd {
+            if ts > 0 {
+                cd_map.insert(uid.to_string(), DtoValue::from(ts));
+            }
+        }
+
+        let mut applied_map = BTreeMap::new();
+        for (&uid, gids) in &self.applied_guilds {
+            let filtered: Vec<DtoValue> = gids
+                .iter()
+                .copied()
+                .filter(|gid| self.guilds.contains_key(gid))
+                .map(DtoValue::from)
+                .collect();
+            if !filtered.is_empty() {
+                applied_map.insert(uid.to_string(), DtoValue::Array(filtered));
+            }
+        }
+
+        let mut tech_map = BTreeMap::new();
+        for (&gid, techs) in &self.tech_levels {
+            if self.guilds.contains_key(&gid) && !techs.is_empty() {
+                let mut tm = BTreeMap::new();
+                for (&tid, &lv) in techs {
+                    tm.insert(tid.to_string(), DtoValue::from(lv));
+                }
+                tech_map.insert(gid.to_string(), DtoValue::Map(tm));
+            }
+        }
+
+        DtoValue::map([
+            ("schema_version", DtoValue::from(1u32)),
+            ("next_guild_id", DtoValue::from(self.next_guild_id)),
+            ("guilds", DtoValue::Array(guilds_arr)),
+            ("rejoin_cd", DtoValue::Map(cd_map)),
+            ("applied_guilds", DtoValue::Map(applied_map)),
+            ("tech_levels", DtoValue::Map(tech_map)),
+        ])
+    }
+
+    pub fn import_world_state(&mut self, data: &DtoValue) {
+        let Some(map) = data.as_map() else {
+            return;
+        };
+        self.guilds.clear();
+        self.player_guild.clear();
+        self.rejoin_cd.clear();
+        self.applied_guilds.clear();
+        self.tech_levels.clear();
+        self.next_guild_id = map
+            .get("next_guild_id")
+            .and_then(DtoValue::as_u64)
+            .unwrap_or(10_002)
+            .max(10_002);
+
+        if let Some(guilds_arr) = map.get("guilds").and_then(DtoValue::as_array) {
+            for gval in guilds_arr {
+                let Some(gm) = gval.as_map() else {
+                    continue;
+                };
+                let Some(gid) = gm.get("guild_id").and_then(DtoValue::as_u64).filter(|&g| g > 0) else {
+                    continue;
+                };
+                let create_time = gm.get("create_time").and_then(DtoValue::as_u64).unwrap_or(1_700_000_000);
+                let mut members = BTreeMap::new();
+                if let Some(m_arr) = gm.get("members").and_then(DtoValue::as_array) {
+                    for mval in m_arr {
+                        if let Some(mm) = mval.as_map() {
+                            let uid = mm.get("uid").and_then(DtoValue::as_u64).unwrap_or(0);
+                            if uid > 0 {
+                                let rec = Self::member_from_dto(uid, create_time, mm);
+                                self.player_guild.insert(uid, gid);
+                                members.insert(uid, rec);
+                            }
+                        }
+                    }
+                }
+                let mut applies = BTreeMap::new();
+                let mut max_qid = 0u64;
+                if let Some(a_arr) = gm.get("applies").and_then(DtoValue::as_array) {
+                    for aval in a_arr {
+                        if let Some(app) = Self::apply_from_dto(aval) {
+                            max_qid = max_qid.max(app.qid);
+                            applies.insert(app.qid, app);
+                        }
+                    }
+                }
+                let dynamics = gm
+                    .get("dynamics")
+                    .and_then(DtoValue::as_array)
+                    .map(|arr| arr.iter().filter_map(Self::dynamic_from_dto).collect())
+                    .unwrap_or_default();
+                let impeach_uids = gm
+                    .get("impeach_uids")
+                    .and_then(DtoValue::as_array)
+                    .map(|arr| arr.iter().filter_map(DtoValue::as_u64).collect())
+                    .unwrap_or_default();
+
+                let rec = CrossGuildRecord {
+                    guild_id: gid,
+                    guild_name: gm.get("guild_name").and_then(DtoValue::as_str).unwrap_or("CrossGuild").to_owned(),
+                    guild_level: gm.get("guild_level").and_then(DtoValue::as_u32).unwrap_or(1).max(1),
+                    curr_exp: gm.get("curr_exp").and_then(DtoValue::as_u64).unwrap_or(0),
+                    guild_icon: gm.get("guild_icon").and_then(DtoValue::as_u32).unwrap_or(1).max(1),
+                    post: gm.get("post").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+                    slogan: gm.get("slogan").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+                    qq: gm.get("qq").and_then(DtoValue::as_str).unwrap_or("0").to_owned(),
+                    password: gm.get("password").and_then(DtoValue::as_str).unwrap_or("000000").to_owned(),
+                    create_time,
+                    create_serverid: gm.get("create_serverid").and_then(DtoValue::as_u32).unwrap_or(2_900_161),
+                    create_pid: gm.get("create_pid").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+                    leader_uid: gm.get("leader_uid").and_then(DtoValue::as_u64).unwrap_or(0),
+                    leader_pid: gm.get("leader_pid").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+                    leader_serverid: gm.get("leader_serverid").and_then(DtoValue::as_u32).unwrap_or(2_900_161),
+                    leader_name: gm.get("leader_name").and_then(DtoValue::as_str).unwrap_or("").to_owned(),
+                    leader_utid: gm.get("leader_utid").and_then(DtoValue::as_u32).unwrap_or(1),
+                    leader_level: gm.get("leader_level").and_then(DtoValue::as_u32).unwrap_or(1),
+                    contri_num: gm.get("contri_num").and_then(DtoValue::as_u32).unwrap_or(0),
+                    contri_day_bucket: gm.get("contri_day_bucket").and_then(DtoValue::as_u64).unwrap_or(0),
+                    impeach_uids,
+                    clan_uname_change_num: gm.get("clan_uname_change_num").and_then(DtoValue::as_u32).unwrap_or(0),
+                    is_npc: gm.get("is_npc").and_then(DtoValue::as_bool).unwrap_or(gid == Self::SEEDED_NPC_GUILD_ID),
+                    members,
+                    applies,
+                    dynamics,
+                    next_apply_qid: gm
+                        .get("next_apply_qid")
+                        .and_then(DtoValue::as_u64)
+                        .unwrap_or(max_qid + 1)
+                        .max(max_qid + 1),
+                    state_seq: gm.get("state_seq").and_then(DtoValue::as_u64).unwrap_or(1).max(1),
+                };
+                self.guilds.insert(gid, rec);
+                if gid >= self.next_guild_id {
+                    self.next_guild_id = gid + 1;
+                }
+            }
+        }
+        self.seed_default_npc_guild();
+
+        if let Some(cd_map) = map.get("rejoin_cd").and_then(DtoValue::as_map) {
+            for (uid_str, ts_val) in cd_map {
+                if let (Ok(u), Some(ts)) = (uid_str.parse::<u64>(), ts_val.as_u64()) {
+                    if ts > 0 {
+                        self.rejoin_cd.insert(u, ts);
+                    }
+                }
+            }
+        }
+
+        // Rebuild applied_guilds 1:1 with surviving guilds and their applies
+        if let Some(app_map) = map.get("applied_guilds").and_then(DtoValue::as_map) {
+            for (uid_str, arr_val) in app_map {
+                if let (Ok(u), Some(arr)) = (uid_str.parse::<u64>(), arr_val.as_array()) {
+                    if self.player_guild.contains_key(&u) {
+                        continue;
+                    }
+                    let set: BTreeSet<u64> = arr
+                        .iter()
+                        .filter_map(DtoValue::as_u64)
+                        .filter(|gid| {
+                            self.guilds
+                                .get(gid)
+                                .is_some_and(|g| g.applies.values().any(|a| a.uid == u))
+                        })
+                        .collect();
+                    if !set.is_empty() {
+                        self.applied_guilds.insert(u, set);
+                    }
+                }
+            }
+        }
+        for (&gid, guild) in &mut self.guilds {
+            let player_guild = &self.player_guild;
+            guild.applies.retain(|_, a| !player_guild.contains_key(&a.uid));
+            for a in guild.applies.values() {
+                self.applied_guilds.entry(a.uid).or_default().insert(gid);
+            }
+        }
+
+        if let Some(tech_map) = map.get("tech_levels").and_then(DtoValue::as_map) {
+            for (gid_str, t_val) in tech_map {
+                if let (Ok(gid), Some(tm)) = (gid_str.parse::<u64>(), t_val.as_map()) {
+                    if self.guilds.contains_key(&gid) {
+                        let mut per_tech = BTreeMap::new();
+                        for (tid_str, lv_val) in tm {
+                            if let (Ok(tid), Some(lv)) = (tid_str.parse::<u32>(), lv_val.as_u32()) {
+                                per_tech.insert(tid, lv);
+                            }
+                        }
+                        if !per_tech.is_empty() {
+                            self.tech_levels.insert(gid, per_tech);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn export_player_state(&self, uid: u64) -> Option<DtoValue> {
@@ -1586,88 +1979,16 @@ impl CrossGuildEngine {
         out.insert("rejoin_cd".to_owned(), DtoValue::from(cd));
         out.insert("applied_guilds".to_owned(), DtoValue::Array(applied));
         if let Some(guild) = (gid > 0).then(|| self.guilds.get(&gid)).flatten() {
-            let mut guild_map = BTreeMap::new();
-            guild_map.insert("guild_id".to_owned(), DtoValue::from(guild.guild_id));
-            guild_map.insert(
-                "guild_name".to_owned(),
-                DtoValue::from(guild.guild_name.as_str()),
-            );
-            guild_map.insert("guild_level".to_owned(), DtoValue::from(guild.guild_level));
-            guild_map.insert("curr_exp".to_owned(), DtoValue::from(guild.curr_exp));
-            guild_map.insert("guild_icon".to_owned(), DtoValue::from(guild.guild_icon));
-            guild_map.insert("post".to_owned(), DtoValue::from(guild.post.as_str()));
-            guild_map.insert("slogan".to_owned(), DtoValue::from(guild.slogan.as_str()));
-            guild_map.insert("qq".to_owned(), DtoValue::from(guild.qq.as_str()));
-            guild_map.insert(
-                "password".to_owned(),
-                DtoValue::from(guild.password.as_str()),
-            );
-            guild_map.insert("create_time".to_owned(), DtoValue::from(guild.create_time));
-            guild_map.insert(
-                "create_serverid".to_owned(),
-                DtoValue::from(guild.create_serverid),
-            );
-            guild_map.insert(
-                "create_pid".to_owned(),
-                DtoValue::from(guild.create_pid.as_str()),
-            );
-            guild_map.insert("leader_uid".to_owned(), DtoValue::from(guild.leader_uid));
-            guild_map.insert(
-                "leader_pid".to_owned(),
-                DtoValue::from(guild.leader_pid.as_str()),
-            );
-            guild_map.insert(
-                "leader_serverid".to_owned(),
-                DtoValue::from(guild.leader_serverid),
-            );
-            guild_map.insert(
-                "leader_name".to_owned(),
-                DtoValue::from(guild.leader_name.as_str()),
-            );
-            guild_map.insert("leader_utid".to_owned(), DtoValue::from(guild.leader_utid));
-            guild_map.insert(
-                "leader_level".to_owned(),
-                DtoValue::from(guild.leader_level),
-            );
-            guild_map.insert(
-                "clan_uname_change_num".to_owned(),
-                DtoValue::from(guild.clan_uname_change_num),
-            );
-            guild_map.insert("contri_num".to_owned(), DtoValue::from(guild.contri_num));
-            guild_map.insert(
-                "contri_day_bucket".to_owned(),
-                DtoValue::from(guild.contri_day_bucket),
-            );
+            let mut guild_map = Self::guild_metadata_to_map(guild);
+            if let Some(techs) = self.tech_levels.get(&gid) {
+                let mut tm = BTreeMap::new();
+                for (&tid, &lv) in techs {
+                    tm.insert(tid.to_string(), DtoValue::from(lv));
+                }
+                guild_map.insert("tech_levels".to_owned(), DtoValue::Map(tm));
+            }
             if let Some(m) = guild.members.get(&uid) {
-                let va_arr: Vec<DtoValue> = m
-                    .va_reward_type
-                    .iter()
-                    .copied()
-                    .map(DtoValue::from)
-                    .collect();
-                guild_map.insert(
-                    "self_member".to_owned(),
-                    DtoValue::map([
-                        ("uid", DtoValue::from(m.uid)),
-                        ("pid", DtoValue::from(m.pid.as_str())),
-                        ("server_id", DtoValue::from(m.server_id)),
-                        ("uname", DtoValue::from(m.uname.as_str())),
-                        ("level", DtoValue::from(m.level)),
-                        ("fight_force", DtoValue::from(m.fight_force)),
-                        ("utid", DtoValue::from(m.utid)),
-                        ("quality", DtoValue::from(m.quality)),
-                        ("dress_id", DtoValue::from(m.dress_id)),
-                        ("avatar_id", DtoValue::from(m.avatar_id)),
-                        ("member_type", DtoValue::from(m.member_type)),
-                        ("join_time", DtoValue::from(m.join_time)),
-                        ("contri_total", DtoValue::from(m.contri_total)),
-                        ("contri_type", DtoValue::from(m.contri_type)),
-                        ("contri_day_bucket", DtoValue::from(m.contri_day_bucket)),
-                        ("sign_num", DtoValue::from(m.sign_num)),
-                        ("last_sign_day", DtoValue::from(m.last_sign_day)),
-                        ("va_reward_type", DtoValue::Array(va_arr)),
-                    ]),
-                );
+                guild_map.insert("self_member".to_owned(), Self::member_to_dto(m));
             }
             out.insert("guild".to_owned(), DtoValue::Map(guild_map));
         }
@@ -1780,7 +2101,12 @@ impl CrossGuildEngine {
                 .get("contri_day_bucket")
                 .and_then(DtoValue::as_u64)
                 .unwrap_or(0);
+            let incoming_seq = gm
+                .get("state_seq")
+                .and_then(DtoValue::as_u64)
+                .unwrap_or(0);
 
+            let is_new = !self.guilds.contains_key(&gid);
             let entry = self.guilds.entry(gid).or_insert_with(|| CrossGuildRecord {
                 guild_id: gid,
                 guild_name: guild_name.clone(),
@@ -1793,11 +2119,11 @@ impl CrossGuildEngine {
                 password: password.clone(),
                 create_time,
                 create_serverid,
-                create_pid,
+                create_pid: create_pid.clone(),
                 leader_uid,
-                leader_pid,
+                leader_pid: leader_pid.clone(),
                 leader_serverid,
-                leader_name,
+                leader_name: leader_name.clone(),
                 leader_utid,
                 leader_level,
                 contri_num,
@@ -1809,77 +2135,64 @@ impl CrossGuildEngine {
                 applies: BTreeMap::new(),
                 dynamics: Vec::new(),
                 next_apply_qid: 1,
+                state_seq: incoming_seq.max(1),
             });
-            entry.guild_name = guild_name;
-            entry.guild_level = guild_level;
-            entry.curr_exp = curr_exp;
-            entry.guild_icon = guild_icon;
-            entry.post = post;
-            entry.slogan = slogan;
-            entry.qq = qq;
-            entry.password = password;
-            entry.clan_uname_change_num = clan_uname_change_num;
-            entry.contri_num = contri_num;
-            entry.contri_day_bucket = contri_day_bucket;
+
+            if is_new || incoming_seq >= entry.state_seq {
+                entry.guild_name = guild_name;
+                entry.guild_level = guild_level;
+                entry.curr_exp = curr_exp;
+                entry.guild_icon = guild_icon;
+                entry.post = post;
+                entry.slogan = slogan;
+                entry.qq = qq;
+                entry.password = password;
+                entry.leader_uid = leader_uid;
+                entry.leader_pid = leader_pid;
+                entry.leader_serverid = leader_serverid;
+                entry.leader_name = leader_name;
+                entry.leader_utid = leader_utid;
+                entry.leader_level = leader_level;
+                entry.clan_uname_change_num = clan_uname_change_num;
+                entry.contri_num = contri_num;
+                entry.contri_day_bucket = contri_day_bucket;
+                entry.state_seq = incoming_seq.max(entry.state_seq);
+
+                if let Some(d_arr) = gm.get("dynamics").and_then(DtoValue::as_array) {
+                    entry.dynamics = d_arr.iter().filter_map(Self::dynamic_from_dto).collect();
+                }
+                if let Some(a_arr) = gm.get("applies").and_then(DtoValue::as_array) {
+                    let mut applies = BTreeMap::new();
+                    let mut max_q = 0u64;
+                    for aval in a_arr {
+                        if let Some(app) = Self::apply_from_dto(aval) {
+                            max_q = max_q.max(app.qid);
+                            applies.insert(app.qid, app);
+                        }
+                    }
+                    entry.applies = applies;
+                    entry.next_apply_qid = gm
+                        .get("next_apply_qid")
+                        .and_then(DtoValue::as_u64)
+                        .unwrap_or(max_q + 1)
+                        .max(max_q + 1);
+                }
+                if let Some(imp_arr) = gm.get("impeach_uids").and_then(DtoValue::as_array) {
+                    entry.impeach_uids = imp_arr.iter().filter_map(DtoValue::as_u64).collect();
+                }
+                if let Some(tm) = gm.get("tech_levels").and_then(DtoValue::as_map) {
+                    let mut per_tech = BTreeMap::new();
+                    for (tid_str, lv_val) in tm {
+                        if let (Ok(tid), Some(lv)) = (tid_str.parse::<u32>(), lv_val.as_u32()) {
+                            per_tech.insert(tid, lv);
+                        }
+                    }
+                    self.tech_levels.insert(gid, per_tech);
+                }
+            }
 
             if let Some(sm) = gm.get("self_member").and_then(DtoValue::as_map) {
-                let va_reward_type: BTreeSet<u32> = sm
-                    .get("va_reward_type")
-                    .and_then(DtoValue::as_array)
-                    .map(|a| a.iter().filter_map(DtoValue::as_u32).collect())
-                    .unwrap_or_default();
-                let mem = CrossGuildMemberRecord {
-                    uid,
-                    pid: sm
-                        .get("pid")
-                        .and_then(DtoValue::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    server_id: sm
-                        .get("server_id")
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(2_900_161),
-                    uname: sm
-                        .get("uname")
-                        .and_then(DtoValue::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    level: sm.get("level").and_then(DtoValue::as_u32).unwrap_or(1),
-                    fight_force: sm
-                        .get("fight_force")
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(0),
-                    utid: sm.get("utid").and_then(DtoValue::as_u32).unwrap_or(1),
-                    quality: sm.get("quality").and_then(DtoValue::as_u32).unwrap_or(2),
-                    dress_id: sm.get("dress_id").and_then(DtoValue::as_u32).unwrap_or(1),
-                    avatar_id: sm.get("avatar_id").and_then(DtoValue::as_u32).unwrap_or(0),
-                    member_type: sm
-                        .get("member_type")
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(3),
-                    join_time: sm
-                        .get("join_time")
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(create_time),
-                    contri_total: sm
-                        .get("contri_total")
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(0),
-                    contri_type: sm
-                        .get("contri_type")
-                        .and_then(DtoValue::as_u32)
-                        .unwrap_or(0),
-                    contri_day_bucket: sm
-                        .get("contri_day_bucket")
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(0),
-                    sign_num: sm.get("sign_num").and_then(DtoValue::as_u32).unwrap_or(0),
-                    last_sign_day: sm
-                        .get("last_sign_day")
-                        .and_then(DtoValue::as_u64)
-                        .unwrap_or(0),
-                    va_reward_type,
-                };
+                let mem = Self::member_from_dto(uid, create_time, sm);
                 entry.members.insert(uid, mem);
             }
             self.player_guild.insert(uid, gid);

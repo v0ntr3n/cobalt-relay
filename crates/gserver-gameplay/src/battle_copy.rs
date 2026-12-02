@@ -5923,10 +5923,10 @@ impl ArenaEngine {
                     arr_skill.insert(hero.rage_skill_id.to_string(), DtoValue::from(1u32));
                 }
                 let mut hero_attr = BTreeMap::new();
-                hero_attr.insert("1".to_owned(), DtoValue::from(hero.max_hp.max(1_000)));
-                hero_attr.insert("4".to_owned(), DtoValue::from(hero.pdef.max(100)));
-                hero_attr.insert("5".to_owned(), DtoValue::from(hero.mdef.max(100)));
-                hero_attr.insert("9".to_owned(), DtoValue::from(hero.atk.max(200)));
+                hero_attr.insert("hpBase".to_owned(), DtoValue::from(hero.max_hp.max(1_000)));
+                hero_attr.insert("meleeDefBase".to_owned(), DtoValue::from(hero.pdef.max(100)));
+                hero_attr.insert("magicDefBase".to_owned(), DtoValue::from(hero.mdef.max(100)));
+                hero_attr.insert("generalAtkBase".to_owned(), DtoValue::from(hero.atk.max(200)));
 
                 hm.insert("equip".to_owned(), DtoValue::Map(BTreeMap::new()));
                 hm.insert("spirit".to_owned(), empty_subslots(6));
@@ -9870,6 +9870,92 @@ mod unit_tests {
         assert_eq!(cg2.dismiss(p1.uid, &mut all_players, TS + 4), DtoValue::from("ok"));
         assert_eq!(
             cg2.get_guild_info(p1.uid, &all_players, TS + 4),
+            DtoValue::from("not_In_Guild")
+        );
+    }
+
+    #[test]
+    fn test_build_other_formation_dto_uses_property_key_names() {
+        let p = PlayerState::new(9101, "FormCheck", 1);
+        let mut all_players = BTreeMap::new();
+        all_players.insert(p.uid, p.clone());
+        let arena = ArenaEngine::new();
+        let dto = arena.build_other_formation_dto(&p.uid.to_string(), &p, &all_players);
+        let all_heros = dto.get("allHeros").and_then(DtoValue::as_map).unwrap();
+        assert!(!all_heros.is_empty());
+        for hero_val in all_heros.values() {
+            let attr = hero_val.get("heroAttr").and_then(DtoValue::as_map).unwrap();
+            assert!(attr.get("hpBase").and_then(DtoValue::as_u64).is_some());
+            assert!(attr.get("meleeDefBase").and_then(DtoValue::as_u64).is_some());
+            assert!(attr.get("magicDefBase").and_then(DtoValue::as_u64).is_some());
+            assert!(attr.get("generalAtkBase").and_then(DtoValue::as_u64).is_some());
+            for legacy in ["1", "4", "5", "9"] {
+                assert!(attr.get(legacy).is_none(), "legacy key {legacy} must not exist");
+            }
+        }
+    }
+
+    #[test]
+    fn test_cross_guild_world_state_and_stale_member_seq_guard() {
+        use crate::cross_guild::CrossGuildEngine;
+        let mut p1 = PlayerState::new(9201, "Leader", 1);
+        p1.copper = 600_000_000;
+        p1.server_id = "game2900162".into();
+        let p2 = PlayerState::new(9202, "Member", 2);
+        let p3 = PlayerState::new(9203, "Applicant", 1);
+
+        let mut all_players = BTreeMap::new();
+        all_players.insert(p1.uid, p1.clone());
+        all_players.insert(p2.uid, p2.clone());
+        all_players.insert(p3.uid, p3.clone());
+
+        let mut cg = CrossGuildEngine::new();
+        cg.create_guild(&mut p1, "InitG", TS).unwrap();
+        let gid = p1.cross_guild_id;
+        assert_eq!(cg.apply_guild(&p2, gid, TS), DtoValue::from("ok"));
+        assert_eq!(cg.agree_apply(p1.uid, 1, &mut all_players, TS + 1).0, DtoValue::from("ok"));
+
+        // Capture stale snapshot for p2 BEFORE p1 modifies guild metadata
+        let stale_p2 = cg.export_player_state(p2.uid).unwrap();
+
+        assert_eq!(cg.modify_post(p1.uid, "UpdatedPost"), DtoValue::from("ok"));
+        assert_eq!(cg.modify_slogan(p1.uid, "UpdatedSlog"), DtoValue::from("ok"));
+        assert_eq!(cg.modify_icon(p1.uid, 5), DtoValue::from("ok"));
+        assert_eq!(cg.modify_name(&mut p1, "NewG", "000000", TS + 2).0, DtoValue::from("ok"));
+        assert_eq!(
+            cg.tech_level_up(p1.uid, 1).get("level").and_then(DtoValue::as_u32),
+            Some(1)
+        );
+        assert_eq!(cg.apply_guild(&p3, gid, TS + 3), DtoValue::from("ok"));
+
+        // Per-player import with stale p2 imported AFTER fresh p1 must NOT clobber NewG
+        let fresh_p1 = cg.export_player_state(p1.uid).unwrap();
+        let mut cg_seq = CrossGuildEngine::new();
+        cg_seq.import_player_state(p1.uid, &fresh_p1);
+        cg_seq.import_player_state(p2.uid, &stale_p2);
+        let info_seq = cg_seq.get_guild_info(p2.uid, &all_players, TS + 4);
+        assert_eq!(info_seq.get("guild_name").and_then(DtoValue::as_str), Some("NewG"));
+        assert_eq!(info_seq.get("post").and_then(DtoValue::as_str), Some("UpdatedPost"));
+        assert_eq!(info_seq.get("guild_icon").and_then(DtoValue::as_u32), Some(5));
+        assert_eq!(cg_seq.get_tech_info(p1.uid).get("1").and_then(|v| v.get("level")).and_then(DtoValue::as_u32), Some(1));
+
+        // World-state roundtrip preserves dynamics, tech_levels, and pending applies
+        let world_snap = cg.export_world_state();
+        let mut cg_world = CrossGuildEngine::new();
+        cg_world.import_world_state(&world_snap);
+        assert_eq!(cg_world.get_guild_apply_list(p1.uid, 0, 10).get("count").and_then(DtoValue::as_u32), Some(1));
+        let dyns = cg_world.get_dynamic_list(p1.uid);
+        assert!(dyns.as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(
+            cg_world.get_tech_info(p1.uid).get("1").and_then(|v| v.get("level")).and_then(DtoValue::as_u32),
+            Some(1)
+        );
+        assert_eq!(cg_world.dismiss(p1.uid, &mut all_players, TS + 5), DtoValue::from("ok"));
+        let world_after_dismiss = cg_world.export_world_state();
+        let mut cg_after_dismiss = CrossGuildEngine::new();
+        cg_after_dismiss.import_world_state(&world_after_dismiss);
+        assert_eq!(
+            cg_after_dismiss.get_guild_info(p2.uid, &all_players, TS + 6),
             DtoValue::from("not_In_Guild")
         );
     }

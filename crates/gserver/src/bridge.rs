@@ -338,7 +338,11 @@ pub fn profile_to_gameplay_state_with_store(
     gp.cross_guild_id = profile.cross_guild_id;
     gp.online_accum_secs = profile.online_accum_time.max(gp.online_accum_secs);
     gp.chat_ban_until = profile.ban_chat_time;
-    gp.server_id = format!("game{}", profile.group_id);
+    let clean_gid = profile
+        .group_id
+        .strip_prefix("game")
+        .unwrap_or(&profile.group_id);
+    gp.server_id = format!("game{clean_gid}");
     gp.server_open_time = profile.server_open_time.clone();
     gp.gm_enabled = true;
 
@@ -1005,6 +1009,17 @@ pub fn import_gameplay_engines_from_profile(
     gameplay: &mut GameplayEngine,
     profile: &PlayerProfile,
 ) {
+    import_gameplay_engines_from_profile_with_options(gameplay, profile, true);
+}
+
+/// Restores persisted per-player `GameplayEngine` subsystem snapshots from `profile.raffle_state`,
+/// optionally skipping `gp_cross_guild` when the authoritative world-level `cross_guilds.json` / WAL
+/// snapshot is present.
+pub fn import_gameplay_engines_from_profile_with_options(
+    gameplay: &mut GameplayEngine,
+    profile: &PlayerProfile,
+    import_cross_guild: bool,
+) {
     let uid = profile.uid;
     if let Some(v) = profile.raffle_state.get("gp_arena") {
         gameplay.arena.import_player_state(uid, &player_json_to_dto(v));
@@ -1087,10 +1102,12 @@ pub fn import_gameplay_engines_from_profile(
             .super_map
             .import_player_state(uid, &player_json_to_dto(v));
     }
-    if let Some(v) = profile.raffle_state.get("gp_cross_guild") {
-        gameplay
-            .cross_guild
-            .import_player_state(uid, &player_json_to_dto(v));
-        gameplay.cross_guild.sync_players(&mut gameplay.players);
+    if import_cross_guild {
+        if let Some(v) = profile.raffle_state.get("gp_cross_guild") {
+            gameplay
+                .cross_guild
+                .import_player_state(uid, &player_json_to_dto(v));
+            gameplay.cross_guild.sync_players(&mut gameplay.players);
+        }
     }
 }
