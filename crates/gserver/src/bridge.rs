@@ -623,8 +623,16 @@ pub fn sync_gameplay_back_to_profile(
         gp.tm_treasure_shop_coin,
     );
 
-    profile.execution_time = gp.execution_time.max(now_ts);
-    profile.energy_time = gp.energy_time.max(now_ts);
+    profile.execution_time = if gp.execution_time > 0 {
+        gp.execution_time
+    } else {
+        now_ts
+    };
+    profile.energy_time = if gp.energy_time > 0 {
+        gp.energy_time
+    } else {
+        now_ts
+    };
     profile.ban_chat_time = gp.chat_ban_until;
     profile.cross_guild_id = gp.cross_guild_id;
 

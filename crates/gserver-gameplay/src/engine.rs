@@ -363,7 +363,9 @@ impl GameplayEngine {
 
     /// Dispatches any supported `vnsg2` or `game_TM` gameplay RPC method for `uid`.
     pub fn dispatch(&mut self, uid: u64, req: &RpcRequest, now_ts: u64) -> DispatchOutcome {
-        if !self.players.contains_key(&uid) {
+        if let Some(player) = self.players.get_mut(&uid) {
+            player.tick_stamina_recovery(now_ts);
+        } else {
             return DispatchOutcome {
                 response: RpcResponse::error(req, "user_not_found", now_ts),
                 client_pushes: Vec::new(),

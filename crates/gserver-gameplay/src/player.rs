@@ -1046,6 +1046,55 @@ pub struct PlayerState {
 impl PlayerState {
     pub const COPPER_CAP: i64 = 2_000_000_000;
 
+    /// Recover natural `execution` (+1 per 360s up to cap) and `energy` (+1 per 900s up to cap)
+    /// to stay in sync with client timers (`UserData:initExecutionTime` / `initEnergyTime`).
+    pub fn tick_stamina_recovery(&mut self, now_ts: u64) {
+        const EXEC_INTERVAL: u64 = 360;
+        const ENERGY_INTERVAL: u64 = 900;
+
+        let exec_cap = self.execution_max.max(150);
+        if now_ts > self.execution_time && self.execution_time > 0 {
+            if self.execution < exec_cap {
+                let ticks = (now_ts - self.execution_time) / EXEC_INTERVAL;
+                if ticks > 0 {
+                    let next_exec = self
+                        .execution
+                        .saturating_add(ticks.min(u32::MAX as u64) as u32)
+                        .min(exec_cap);
+                    self.execution = next_exec;
+                    self.execution_time = if next_exec >= exec_cap {
+                        now_ts
+                    } else {
+                        self.execution_time + ticks * EXEC_INTERVAL
+                    };
+                }
+            } else {
+                self.execution_time = now_ts;
+            }
+        }
+
+        let energy_cap = self.energy_max.max(50);
+        if now_ts > self.energy_time && self.energy_time > 0 {
+            if self.energy < energy_cap {
+                let ticks = (now_ts - self.energy_time) / ENERGY_INTERVAL;
+                if ticks > 0 {
+                    let next_energy = self
+                        .energy
+                        .saturating_add(ticks.min(u32::MAX as u64) as u32)
+                        .min(energy_cap);
+                    self.energy = next_energy;
+                    self.energy_time = if next_energy >= energy_cap {
+                        now_ts
+                    } else {
+                        self.energy_time + ticks * ENERGY_INTERVAL
+                    };
+                }
+            } else {
+                self.energy_time = now_ts;
+            }
+        }
+    }
+
     /// Exact `vip.db` (`1000..=1016`) cumulative NB (`vip_exp`) thresholds for VIP `0..=16`.
     pub const VIP_RECHARGE_REQUIRE: [u64; 17] = [
         0, 60, 300, 1_000, 3_000, 5_000, 10_000, 20_000, 40_000, 60_000, 100_000, 150_000, 200_000,
