@@ -171,8 +171,44 @@ fn is_valid_hero_template_id(htid: u32) -> bool {
             || gserver_data::find_inherited_tier_skill_entry(htid).is_some())
 }
 
+static STAGE_MONSTERS_TABLE: std::sync::OnceLock<std::collections::HashMap<u32, Vec<(u32, u32)>>> =
+    std::sync::OnceLock::new();
+
+fn stage_monsters_table() -> &'static std::collections::HashMap<u32, Vec<(u32, u32)>> {
+    STAGE_MONSTERS_TABLE.get_or_init(|| {
+        let mut map = std::collections::HashMap::with_capacity(4800);
+        for line in include_str!("data/stage_monsters.tsv").lines() {
+            let Some((sid_str, units_str)) = line.split_once('\t') else {
+                continue;
+            };
+            let Ok(sid) = sid_str.trim().parse::<u32>() else {
+                continue;
+            };
+            let mut units = Vec::new();
+            for pair in units_str.split(',') {
+                if let Some((h_str, p_str)) = pair.split_once(':') {
+                    if let (Ok(h), Ok(p)) = (h_str.parse::<u32>(), p_str.parse::<u32>()) {
+                        units.push((h, p));
+                    }
+                }
+            }
+            if !units.is_empty() {
+                map.insert(sid, units);
+            }
+        }
+        map
+    })
+}
+
 /// Resolves authentic monster `htid` pairs (`>= 100_001` in `monster.db` table `monster`) for a campaign stronghold.
 pub fn stage_monster_htids(copy_id: u32) -> (u32, u32) {
+    if let Some(entries) = stage_monsters_table().get(&copy_id) {
+        if entries.len() >= 2 {
+            return (entries[0].0, entries[1].0);
+        } else if let Some(&(first, _)) = entries.first() {
+            return (first, first);
+        }
+    }
     match copy_id {
         100_001 => (100_001, 100_002),
         100_101 => (1_010_111, 1_010_113),
@@ -186,6 +222,25 @@ pub fn stage_monster_htids(copy_id: u32) -> (u32, u32) {
             (VALID_MONSTER_HTIDS[idx1], VALID_MONSTER_HTIDS[idx2])
         }
     }
+}
+
+/// Builds the authentic enemy squad (`team2`) for any campaign / elite / daily / TM stage
+/// from the official `copy.db` + `copy_small.db` + `timeMachine_copy.db` + `team.db` tables.
+pub fn build_stage_team2(copy_id: u32, hid_base: u64, monster_lv: u32) -> Vec<CombatUnit> {
+    if let Some(entries) = stage_monsters_table().get(&copy_id) {
+        return entries
+            .iter()
+            .enumerate()
+            .map(|(idx, &(htid, pos))| {
+                CombatUnit::monster(hid_base + idx as u64, htid, pos, monster_lv)
+            })
+            .collect();
+    }
+    let (m1, m2) = stage_monster_htids(copy_id);
+    vec![
+        CombatUnit::monster(hid_base, m1, 0, monster_lv),
+        CombatUnit::monster(hid_base + 1, m2, 1, monster_lv),
+    ]
 }
 
 /// Combat unit snapshot used by the deterministic simulator and `battleInfo.arrTeam*` DTO builder.
@@ -1430,11 +1485,7 @@ impl CopyCampaignEngine {
         };
 
         let team1 = extract_player_combat_units(player);
-        let (m_htid1, m_htid2) = stage_monster_htids(copy_id);
-        let team2 = vec![
-            CombatUnit::monster(90_000_001, m_htid1, 0, monster_lv),
-            CombatUnit::monster(90_000_002, m_htid2, 1, monster_lv),
-        ];
+        let team2 = build_stage_team2(copy_id, 90_000_001, monster_lv);
 
         let drops = vec![
             RewardEntry::Copper(1_500 + i64::from(stage_idx) * 250),
@@ -2630,11 +2681,7 @@ impl DailyCopyEngine {
         let brid = copy_engine.alloc_brid();
         let tier = (point_id % 100).max(1);
         let team1 = extract_player_combat_units(player);
-        let (m1, m2) = stage_monster_htids(point_id);
-        let team2 = vec![
-            CombatUnit::monster(91_000_001, m1, 0, tier * 3),
-            CombatUnit::monster(91_000_002, m2, 1, tier * 3),
-        ];
+        let team2 = build_stage_team2(point_id, 91_000_001, tier * 3);
         let drops = Self::point_rewards(copy_type_id, point_id);
         let u1 = build_user_battle_dto_with_utid(
             player.uid,
