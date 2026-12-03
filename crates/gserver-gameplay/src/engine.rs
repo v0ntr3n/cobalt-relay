@@ -1421,15 +1421,77 @@ impl GameplayEngine {
                 | "timeMachineCopy.resetAtk"
                 | "timeMachineCopy.resetAtkNum"
                 | "timeMachineCopy.oneKeyResetAtk" => {
-                    let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
-                    let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
-                    let player = self.players.get_mut(&uid).unwrap();
-                    self.copy
-                        .reset_attack_count_ext(player, chapter_id, copy_id, now_ts, is_tm)
-                        .map(|(ret, pushes)| {
-                            client_pushes.extend(pushes);
-                            ret
-                        })
+                    // Real Lua `copy.oneKeyResetAtk` sends `{ copyList }` where `copyList` is an array
+                    // of `{ chapterId, copyId }` pairs. Existing tests send scalar `(chapter_id, copy_id)`.
+                    let mut batch_pairs: Vec<(u32, u32)> = Vec::new();
+                    let is_batch = matches!(
+                        req.args.first(),
+                        Some(DtoValue::Array(_) | DtoValue::Map(_))
+                    );
+                    if let Some(first) = req.args.first() {
+                        let entries: Vec<&DtoValue> = match first {
+                            DtoValue::Array(items) => items.iter().collect(),
+                            DtoValue::Map(map) => map.values().collect(),
+                            _ => Vec::new(),
+                        };
+                        for entry in entries {
+                            let pair_vals: Vec<&DtoValue> = match entry {
+                                DtoValue::Array(items) => items.iter().collect(),
+                                DtoValue::Map(map) => map.values().collect(),
+                                _ => Vec::new(),
+                            };
+                            if pair_vals.len() >= 2 {
+                                let ch = parse_positive_id_arg_or_default(Some(pair_vals[0]), 0);
+                                let cp = parse_positive_id_arg_or_default(Some(pair_vals[1]), 0);
+                                if ch > 0 && cp > 0 {
+                                    batch_pairs.push((ch, cp));
+                                }
+                            }
+                        }
+                    }
+                    if is_batch {
+                        if batch_pairs.is_empty() {
+                            Ok(DtoValue::map([
+                                ("ret", DtoValue::from("ok")),
+                                ("reset_num", DtoValue::from(0u32)),
+                            ]))
+                        } else {
+                            let player = self.players.get_mut(&uid).unwrap();
+                            let mut last_ret = DtoValue::map([
+                                ("ret", DtoValue::from("ok")),
+                                ("reset_num", DtoValue::from(0u32)),
+                            ]);
+                            let mut res_err: Option<&'static str> = None;
+                            for (chapter_id, copy_id) in batch_pairs {
+                                match self.copy.reset_attack_count_ext(
+                                    player, chapter_id, copy_id, now_ts, is_tm,
+                                ) {
+                                    Ok((ret, pushes)) => {
+                                        client_pushes.extend(pushes);
+                                        last_ret = ret;
+                                    }
+                                    Err(e) => {
+                                        res_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            match res_err {
+                                Some(e) => Err(e),
+                                None => Ok(last_ret),
+                            }
+                        }
+                    } else {
+                        let chapter_id = parse_positive_id_arg_or_default(req.args.first(), 1001);
+                        let copy_id = parse_positive_id_arg_or_default(req.args.get(1), 100101);
+                        let player = self.players.get_mut(&uid).unwrap();
+                        self.copy
+                            .reset_attack_count_ext(player, chapter_id, copy_id, now_ts, is_tm)
+                            .map(|(ret, pushes)| {
+                                client_pushes.extend(pushes);
+                                ret
+                            })
+                    }
                 }
                 rpc::COPY_FETCH_PRIZE
                 | rpc::COPY_GET_PRIZE
