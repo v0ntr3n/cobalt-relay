@@ -5364,7 +5364,9 @@ impl Default for ArenaEngine {
 }
 
 impl ArenaEngine {
-    pub const BASE_DAILY_LIMIT: u32 = 10;
+    /// Matches `arena.db` (`arena_config.begin_times = 20`, `arena_config.buy_times = 5`).
+    pub const BASE_DAILY_LIMIT: u32 = 20;
+    pub const BUY_TIMES_PER_PACK: u32 = 5;
 
     const GUARD_HTIDS: [u32; 15] = [
         401, 201, 101, 301, 204, 106, 312, 406, 107, 207, 304, 403, 116, 314, 310,
@@ -5623,7 +5625,9 @@ impl ArenaEngine {
         };
         let used = self.attacks_used.get(&player.uid).copied().unwrap_or(0);
         let bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
-        if used >= Self::BASE_DAILY_LIMIT.saturating_add(bought) {
+        let max_today =
+            Self::BASE_DAILY_LIMIT.saturating_add(bought.saturating_mul(Self::BUY_TIMES_PER_PACK));
+        if used >= max_today {
             return Err("attack_limit_reached");
         }
 
@@ -5754,7 +5758,8 @@ impl ArenaEngine {
         let n = count.clamp(1, 5);
         let used = self.attacks_used.get(&player.uid).copied().unwrap_or(0);
         let bought = self.attacks_bought.get(&player.uid).copied().unwrap_or(0);
-        let max_today = Self::BASE_DAILY_LIMIT.saturating_add(bought);
+        let max_today =
+            Self::BASE_DAILY_LIMIT.saturating_add(bought.saturating_mul(Self::BUY_TIMES_PER_PACK));
         if used.saturating_add(n) > max_today {
             return Err("attack_limit_reached");
         }
@@ -10850,13 +10855,13 @@ mod unit_tests {
         let mut copy = CopyCampaignEngine::new();
         let mut arena = ArenaEngine::new();
 
-        // Exhaust 8 of 10 free daily attempts via challenge, then 3-sweep must be rejected cleanly
+        // Exhaust 18 of 20 free daily attempts via challenge, then 3-sweep must be rejected cleanly
         let mut my_pos = arena
             .enter_arena(&p)
             .get("position")
             .and_then(DtoValue::as_u32)
             .unwrap();
-        for _ in 0..8 {
+        for _ in 0..18 {
             let target = if my_pos == 1 { 2 } else { my_pos - 1 };
             let (ch_ret, _, _) = arena.challenge(&mut p, target, &mut copy, TS).unwrap();
             my_pos = ch_ret
@@ -10869,9 +10874,9 @@ mod unit_tests {
             arena.sweep(&mut p, sweep_target, 3, TS).unwrap_err(),
             "attack_limit_reached"
         );
-        // 2-sweep consumes remaining 2 free attempts (10/10)
+        // 2-sweep consumes remaining 2 free attempts (20/20)
         assert!(arena.sweep(&mut p, sweep_target, 2, TS).is_ok());
-        // 11th challenge and 1-sweep both fail until extra times are bought
+        // 21st challenge and 1-sweep both fail until extra times are bought
         assert_eq!(
             arena.challenge(&mut p, sweep_target, &mut copy, TS).unwrap_err(),
             "attack_limit_reached"
@@ -10881,10 +10886,10 @@ mod unit_tests {
             "attack_limit_reached"
         );
 
-        // Buying 2 extra times grants exactly 2 more challenges
-        let (buy_ret, _) = arena.buy_atk_num(&mut p, 2, TS).unwrap();
-        assert_eq!(buy_ret.get("buy_num").and_then(DtoValue::as_u32), Some(2));
-        for _ in 0..2 {
+        // Buying 1 extra pack grants exactly 5 more challenges (`arena.db` buy_times = 5)
+        let (buy_ret, _) = arena.buy_atk_num(&mut p, 1, TS).unwrap();
+        assert_eq!(buy_ret.get("buy_num").and_then(DtoValue::as_u32), Some(1));
+        for _ in 0..5 {
             let target = if my_pos == 1 { 2 } else { my_pos - 1 };
             let (ch_ret, _, _) = arena.challenge(&mut p, target, &mut copy, TS).unwrap();
             my_pos = ch_ret
