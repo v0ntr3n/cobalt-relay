@@ -34,8 +34,7 @@ for _cand in [
             sys.path.insert(0, str(_cand))
         break
 
-from lib.mapi_client import MapiClient  # type: ignore  # noqa: E402
-from lib.rpc_client import Amf3RpcClient  # type: ignore  # noqa: E402
+from lib.rpc_client import Amf3RpcClient, full_http_and_tcp_login  # type: ignore  # noqa: E402
 
 # Official `top.get` tabs from `RanklistConst.lua:268` (`NET_RANK_ARRAY[1]`)
 OFFICIAL_TOP_TABS: List[str] = [
@@ -225,18 +224,14 @@ def main() -> int:
     elif args.mapi_url:
         if not args.username or not args.password:
             ap.error("--mapi-url requires --username and --password")
-        mapi = MapiClient(args.mapi_url)
-        _, _, hash_info = mapi.account_login_and_gethash(args.username, args.password, group_id=args.group_id)
-        host = args.host or str(hash_info.get("host") or "127.0.0.1")
-        port = args.port or int(hash_info.get("port") or 8160)
-        rpc = Amf3RpcClient(host, port)
-        rpc.connect()
+        mapi, rpc, _info = full_http_and_tcp_login(
+            args.mapi_url,
+            username=args.username,
+            password=args.password,
+            group_id=args.group_id,
+            create_if_missing=False,
+        )
         try:
-            rpc.login_from_hash_info(hash_info)
-            users = rpc.call("user.getUsers", [])
-            if users.err == "ok" and isinstance(users.ret, list) and users.ret:
-                uid = int(users.ret[0]["uid"])
-                rpc.call("user.userLogin", [uid])
             snapshot = pull_via_rpc(rpc, tabs, args.world_limit, args.max_formations, args.delay)
         finally:
             rpc.close()
