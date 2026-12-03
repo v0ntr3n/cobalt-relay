@@ -3378,6 +3378,45 @@ fn offer_from_static_row(idx: u32, row: StaticWareRow) -> ShopOffer {
     }
 }
 
+static SHOP_WARES_TABLE: std::sync::OnceLock<
+    std::collections::HashMap<(u32, bool, u32), StaticWareRow>,
+> = std::sync::OnceLock::new();
+
+fn shop_wares_table() -> &'static std::collections::HashMap<(u32, bool, u32), StaticWareRow> {
+    SHOP_WARES_TABLE.get_or_init(|| {
+        let mut map = std::collections::HashMap::with_capacity(4096);
+        for line in include_str!("data/shop_wares.tsv").lines() {
+            let mut it = line.split('\t');
+            let (
+                Some(st),
+                Some(tm),
+                Some(id),
+                Some(rt),
+                Some(tid),
+                Some(qty),
+                Some(pt),
+                Some(pr),
+                Some(lim),
+            ) = (
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u8>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u64>().ok()),
+                it.next().and_then(|s| s.parse::<i32>().ok()),
+            )
+            else {
+                continue;
+            };
+            map.insert((st, tm != 0, id), (id, rt, tid, qty, pt, pr, lim, 0, 0, 0));
+        }
+        map
+    })
+}
+
 fn catalog_rows_for_shop(shop_type: u32, is_time_machine: bool) -> &'static [StaticWareRow] {
     match (shop_type, is_time_machine) {
         (7, true) => WARE_TM_TOWER_7,
@@ -3751,14 +3790,44 @@ impl ShopEngine {
             {
                 return Err("stale_goods_key");
             }
-            let found = sheet
-                .offers
-                .iter()
-                .find(|o| {
-                    (o.idx == idx && (offer_id == 0 || o.id == offer_id))
-                        || (offer_id != 0 && idx == offer_id && o.id == offer_id)
-                })
-                .ok_or("offer_not_found")?;
+            let found_pos = sheet.offers.iter().position(|o| {
+                (o.idx == idx && (offer_id == 0 || o.id == offer_id))
+                    || (offer_id != 0 && (idx == offer_id || idx == 0) && o.id == offer_id)
+                    || (offer_id != 0 && o.id == offer_id)
+            });
+            let found = if let Some(pos) = found_pos {
+                &sheet.offers[pos]
+            } else {
+                // Lazy-materialize authentic DB shop wares (e.g. Shop Vinh Dự reward tab
+                // ids 101..123, or any fixed-tab item from shop.db / timeMachine_shop.db)
+                // that weren't in the initial 8-slot preview sheet.
+                let lookup_id = if offer_id != 0 { offer_id } else { idx };
+                let table = shop_wares_table();
+                let static_row = table
+                    .get(&(shop_type, is_time_machine, lookup_id))
+                    .or_else(|| {
+                        if is_time_machine {
+                            table.get(&(shop_type, false, lookup_id))
+                        } else {
+                            None
+                        }
+                    })
+                    .copied()
+                    .ok_or("offer_not_found")?;
+                let next_idx = if idx != 0 && !sheet.offers.iter().any(|o| o.idx == idx) {
+                    idx
+                } else {
+                    sheet
+                        .offers
+                        .iter()
+                        .map(|o| o.idx)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                };
+                sheet.offers.push(offer_from_static_row(next_idx, static_row));
+                sheet.offers.last().expect("just pushed offer")
+            };
             let max_buy = found.effective_max_buy(vip, sheet.is_multi);
             if max_buy != u32::MAX && found.bought.saturating_add(buy_num) > max_buy {
                 return Err("exceed_buy_limit");
