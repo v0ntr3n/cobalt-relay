@@ -226,7 +226,7 @@ def main() -> int:
         if not args.username or not args.password:
             ap.error("--mapi-url requires --username and --password")
         mapi = MapiClient(args.mapi_url)
-        _, hash_info = mapi.account_login_and_gethash(args.username, args.password, group_id=args.group_id)
+        _, _, hash_info = mapi.account_login_and_gethash(args.username, args.password, group_id=args.group_id)
         host = args.host or str(hash_info.get("host") or "127.0.0.1")
         port = args.port or int(hash_info.get("port") or 8160)
         rpc = Amf3RpcClient(host, port)
