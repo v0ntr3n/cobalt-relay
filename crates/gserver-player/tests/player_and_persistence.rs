@@ -303,6 +303,8 @@ fn test_07_vnsg2_get_user_wire_schema_invariants() {
 
     let upd = p.to_vnsg2_user_update();
     assert_eq!(upd.get("copper").and_then(|v| v.as_u64()), Some(5_000_000));
+    assert!(upd.get("fc").is_none(), "user.updateUser must not clobber client-computed userdata.fc");
+    assert!(upd.get("fight_force_max").is_none(), "user.updateUser must not downgrade client fight_force_max");
 
     // 3. `server_open_time` MUST be 14-char string (`string.sub(self.server_open_time, 3, 14)`)
     let sot = obj

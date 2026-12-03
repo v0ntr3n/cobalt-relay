@@ -1379,12 +1379,11 @@ impl PlayerProfile {
         self.insert_currency_wire_fields(&mut m);
         m.insert("execution_time".into(), JsonValue::from(self.execution_time));
         m.insert("energy_time".into(), JsonValue::from(self.energy_time));
-        m.insert("fc".into(), JsonValue::from(self.fc));
+        // Note: do NOT emit `fc` or `fight_force_max` in incremental `user.updateUser` pushes.
+        // The client computes authoritative `userdata.fc` locally via `AttrCalculateUtil:getTotalFc()`;
+        // sending the server's simplified `self.fc` here overwrites `userdata.fc` in `UserData:onUpdateUser`,
+        // causing bogus LC jumps (e.g. during hero decompose `showFcTip()`) and corrupting displayed LC.
         m.insert("fight_force".into(), JsonValue::from(self.fc));
-        m.insert(
-            "fight_force_max".into(),
-            JsonValue::from(self.fight_force_max.min(MAX_LUA_SAFE_INT)),
-        );
         m.insert(
             "hero_bag_buy_times".into(),
             JsonValue::from(self.hero_bag_buy_times),
